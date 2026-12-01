@@ -794,15 +794,34 @@ fn is_approval_affirmative(trimmed: &str) -> bool {
     matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+/// What the input flow treats as the Enter key: the keyboard's
+/// `KeyCode::Enter` — and the same key's fallback shape,
+/// `Char('\u{23CE}')` (`⏎`, "return symbol"), which macOS delivers when
+/// Enter is pressed with the fn key held (or through a caron dead-key
+/// chord). crossterm carries that glyph as an ordinary character press,
+/// so without this classification it fell through to the dispatch's Char
+/// arm and was typed into the line instead of submitting the prompt
+/// ("input not executed, just newline"). A press counts; any modifiers
+/// ride (fn does not surface in them, and Shift+Enter keeps its shipped
+/// meaning), but a Release never does. Pure, so the gate is
+/// unit-testable without a TTY.
+fn is_prompt_enter_event(key_event: &KeyEvent) -> bool {
+    matches!(key_event.code, KeyCode::Enter | KeyCode::Char('\u{23CE}'))
+        && key_event.kind != crossterm::event::KeyEventKind::Release
+}
+
 /// Whether the mid-turn (Pending) editing arm serves the key through the
 /// shared editor dispatch: any press except `Tab` — the completion the arm
-/// above serves — and `Enter`. Enter is dropped here rather than passed on:
-/// the dispatch's Enter arm consumes the buffer (`submit()` takes the line),
-/// and a refusal after that would drop the text the user keeps through the
-/// turn (R7.3, R7.5). Pure, so the gate is unit-testable without a TTY.
+/// above serves — and Enter in every shape `is_prompt_enter_event` names
+/// (the plain key and the ⏎ glyph alike). Enter is dropped here rather
+/// than passed on: the dispatch's Enter arm consumes the buffer
+/// (`submit()` takes the line), and a refusal after that would drop the
+/// text the user keeps through the turn (R7.3, R7.5). Pure, so the gate
+/// is unit-testable without a TTY.
 fn pending_edit_dispatch_key(key_event: &KeyEvent) -> bool {
     key_event.kind != crossterm::event::KeyEventKind::Release
-        && !matches!(key_event.code, KeyCode::Tab | KeyCode::Enter)
+        && !matches!(key_event.code, KeyCode::Tab)
+        && !is_prompt_enter_event(key_event)
 }
 
 /// What `run_display_task` runs on: the agent's event stream, the idle
@@ -1061,8 +1080,12 @@ fn handle_key(
     let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
 
     match key_event.code {
-        KeyCode::Enter => {
-            // A bare Enter (an Enter-only input) is ignored: the guard
+        KeyCode::Enter | KeyCode::Char('\u{23CE}') if is_prompt_enter_event(&key_event) => {
+            // Enter in its shapes (`is_prompt_enter_event` names them: the
+            // plain key and the fn+Enter ⏎ glyph macOS delivers instead)
+            // reaches only this arm, so the fallback glyph can never fall
+            // through to the Char arm and be typed into the line. A bare
+            // Enter (an Enter-only input) is ignored: the guard
             // sits at the editor's Enter arm, before `submit()`, so the
             // empty submit touches no state — no history write, no queue
             // effect, no redraw side effects — in every prompt state this
@@ -1969,7 +1992,8 @@ async fn run_input_loop_raw(
                             && key_event.kind != crossterm::event::KeyEventKind::Release
                         {
                             let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
-                            let back_to_live = matches!(key_event.code, KeyCode::Esc | KeyCode::Enter)
+                            let back_to_live = matches!(key_event.code, KeyCode::Esc)
+                                || is_prompt_enter_event(&key_event)
                                 || (ctrl
                                     && matches!(key_event.code, KeyCode::Char('c') | KeyCode::Char('d')));
                             if back_to_live {
@@ -2055,7 +2079,8 @@ async fn run_input_loop_raw(
                             // (`submit()` takes the line), and a refusal after
                             // that would drop the text the user must keep
                             // through the turn (R7.3, R7.5) — the key is
-                            // dropped here instead, so the line and its caret
+                            // dropped here instead, the ⏎-glyph fn+Enter
+                            // shape included, so the line and its caret
                             // stand exactly as they were.
                             else if pending_edit_dispatch_key(&key_event) {
                                 if let Some(action) =
@@ -2082,8 +2107,9 @@ async fn run_input_loop_raw(
                                         }
                                         // Unreachable while Pending (Ctrl-C and
                                         // Esc were served above, and this arm
-                                        // excludes Tab and Enter): the
-                                        // dispatch cannot produce it here.
+                                        // excludes Tab and Enter in every
+                                        // shape): the dispatch cannot produce
+                                        // it here.
                                         KeyAction::Submit(line) => {
                                             let _ = line;
                                         }
@@ -3791,9 +3817,23 @@ mod tests {
         // completion arm above; Release events are ignored everywhere.
         assert!(!pending_edit_dispatch_key(&key(KeyCode::Enter, false)));
         assert!(!pending_edit_dispatch_key(&key(KeyCode::Tab, false)));
+        // The fn+Enter ⏎-glyph shape is Enter for the gate too: barred
+        // exactly like the plain key, whatever modifier rides it (fn never
+        // surfaces in crossterm's set; Shift+Enter is barred like Enter).
+        assert!(!pending_edit_dispatch_key(&key(
+            KeyCode::Char('\u{23CE}'),
+            false
+        )));
+        assert!(!pending_edit_dispatch_key(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT
+        )));
         let mut release = key(KeyCode::Char('a'), false);
         release.kind = crossterm::event::KeyEventKind::Release;
         assert!(!pending_edit_dispatch_key(&release));
+        let mut glyph_release = key(KeyCode::Char('\u{23CE}'), false);
+        glyph_release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(!pending_edit_dispatch_key(&glyph_release));
     }
 
     #[test]
@@ -3821,10 +3861,125 @@ mod tests {
             let _ = handle_key(key(KeyCode::Enter, false), &mut s, &[]);
         }
         assert!(!gate, "Enter mid-turn must be dropped before the dispatch");
+        // The ⏎-glyph fn+Enter shape is barred identically: the gate treats
+        // it as Enter mid-turn, so the buffer it protects never sees the
+        // dispatch's Char insert either.
+        let glyph = key(KeyCode::Char('\u{23CE}'), false);
+        let glyph_gate = pending_edit_dispatch_key(&glyph);
+        if glyph_gate {
+            let _ = handle_key(glyph, &mut s, &[]);
+        }
+        assert!(!glyph_gate);
         assert_eq!(s.line, "hi");
         assert_eq!(s.cursor, 2);
         assert_eq!(s.history_index, None);
         assert_eq!(s.saved_draft, None);
+    }
+
+    // --- The prompt's Enter classification (plain key / fn+Enter ⏎ glyph) ---
+
+    #[test]
+    fn is_prompt_enter_event_accepts_the_plain_enter_press() {
+        // `KeyEvent::new` carries kind Press: the keyboard's own Enter shape.
+        assert!(is_prompt_enter_event(&key(KeyCode::Enter, false)));
+        // A Shift+Enter press is still the Enter key: the gate names the
+        // key, not the modifiers (mid-turn the gate bars it like Enter; at
+        // a ready prompt the dispatch submits, as Shift+Enter always did).
+        assert!(is_prompt_enter_event(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT
+        )));
+    }
+
+    #[test]
+    fn is_prompt_enter_event_accepts_the_fn_enter_return_glyph_press() {
+        // macOS fn+Enter (and caron dead-key chords) key down as U+23CE ⏎
+        // instead of KeyCode::Enter; crossterm delivers it as an ordinary
+        // Char press, which the dispatch's Char arm would have typed into
+        // the line. The gate names it the Enter it is.
+        assert!(is_prompt_enter_event(&key(
+            KeyCode::Char('\u{23CE}'),
+            false
+        )));
+    }
+
+    #[test]
+    fn is_prompt_enter_event_accepts_every_press_class_kind_shape() {
+        // crossterm 0.27's kinds are Press, Repeat and Release: the gate
+        // counts every press-class kind — a Repeat is the same key held, the
+        // guard is the file's `!= Release` convention (Windows pairs press
+        // and release for one physical press), and Release alone is refused.
+        let mut repeat = key(KeyCode::Enter, false);
+        repeat.kind = crossterm::event::KeyEventKind::Repeat;
+        assert!(is_prompt_enter_event(&repeat));
+        let mut repeat_glyph = key(KeyCode::Char('\u{23CE}'), false);
+        repeat_glyph.kind = crossterm::event::KeyEventKind::Repeat;
+        assert!(is_prompt_enter_event(&repeat_glyph));
+    }
+
+    #[test]
+    fn is_prompt_enter_event_refuses_every_other_key_and_shape() {
+        // Every other key is not Enter, pressed or released; the two Enter
+        // shapes are Enter only when pressed (a Release must never submit —
+        // Windows pairs press and release for one physical press).
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('\r'),
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Esc,
+            KeyCode::Down,
+        ] {
+            let mut e = key(code, false);
+            assert!(!is_prompt_enter_event(&e));
+            e.kind = crossterm::event::KeyEventKind::Release;
+            assert!(!is_prompt_enter_event(&e));
+        }
+        let mut enter_release = key(KeyCode::Enter, false);
+        enter_release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(!is_prompt_enter_event(&enter_release));
+        let mut glyph_release = key(KeyCode::Char('\u{23CE}'), false);
+        glyph_release.kind = crossterm::event::KeyEventKind::Release;
+        assert!(!is_prompt_enter_event(&glyph_release));
+    }
+
+    #[test]
+    fn fn_enter_glyph_submits_the_prompt_instead_of_typing_return() {
+        // The defect this classification exists for: at a ready prompt (the
+        // editor dispatch), the fn+Enter keydown macOS emits as the ⏎ glyph
+        // U+23CE must submit the typed line — the shipped dispatch had no
+        // Enter arm for it and its Char arm inserted the glyph instead,
+        // leaving the input un-executed ("単に改行されるだけ").
+        let mut s = InputState::new();
+        s.insert_char('h');
+        s.insert_char('i');
+        let action = handle_key(key(KeyCode::Char('\u{23CE}'), false), &mut s, &[]);
+        assert!(
+            matches!(action, Some(KeyAction::Submit(l)) if l == "hi"),
+            "fn+Enter (the ⏎ glyph) must submit, not type the glyph"
+        );
+        assert_eq!(s.line, "");
+        // An empty line at the glyph keeps the bare-Enter no-op: no submit,
+        // no history effect, nothing inserted.
+        let mut empty = InputState::new();
+        assert!(handle_key(key(KeyCode::Char('\u{23CE}'), false), &mut empty, &[]).is_none());
+        assert_eq!(empty.line, "");
+        assert_eq!(empty.history_index, None);
+    }
+
+    #[test]
+    fn mid_turn_gate_refuses_the_fn_enter_glyph_like_enter() {
+        // Mid-turn the glyph shape is barred exactly like Enter: it never
+        // reaches the dispatch, so nothing is inserted and nothing submits
+        // (R7.3: the text the user keeps through the turn stands untouched).
+        let mut s = InputState::new();
+        s.insert_char('h');
+        s.insert_char('i');
+        let glyph = key(KeyCode::Char('\u{23CE}'), false);
+        assert!(is_prompt_enter_event(&glyph));
+        assert!(!pending_edit_dispatch_key(&glyph));
+        assert_eq!(s.line, "hi");
+        assert_eq!(s.cursor, 2);
     }
 
     // --- Forced return to the prompt (Esc during a turn) ---
