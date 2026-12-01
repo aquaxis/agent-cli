@@ -4,6 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) fo
 
 ## [Unreleased]
 
+## [0.57.0]
+
+### Fixed
+
+- **The prompt submits when Enter arrives as the return glyph.** On macOS, Enter pressed with `fn` held (and caron-dead-key chords) keys down as the return-symbol glyph U+23CE, which crossterm carries as an ordinary `KeyCode::Char('\u{23CE}')` press — so the editor dispatch's `Char` arm typed `⏎` into the line instead of submitting, and the prompt was "not executed, just newline". A pure classifier (`is_prompt_enter_event`, beside `is_cancel_key`) now names both Enter shapes (the plain key and the glyph, any kind but Release, modifiers riding) and the three gates that previously hard-coded `KeyCode::Enter` route through it: the editor dispatch's Enter arm, the scrolled overlay's return-to-live gate, and the mid-turn `pending_edit_dispatch_key` barrier (so a turn keeps holding the buffer no matter which shape Enter takes). Every other key keeps the `Char` passthrough, so an unrecognized future shape degrades to a visible glyph in the buffer rather than a wedged loop; six new regression tests cover the classifier, the ready-prompt submit and the mid-turn gate.
+
 ## [0.56.0]
 
 ### Changed
