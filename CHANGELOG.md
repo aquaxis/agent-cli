@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) fo
 
 ## [Unreleased]
 
+## [0.58.0]
+
+### Added
+
+- **Codex CLI can use its resident app-server JSON wire.** Set `app_server = true` (or `transport = "app-server"`) to run a resident `codex app-server --listen stdio://` child, resume Codex threads across turns, and stream text deltas as they arrive. Existing `codex exec` transports remain available. Exec-only settings that have no app-server protocol equivalent are rejected when this mode is selected.
+  - Docs updated: `README.md`, `README_ja.md`, `doc/config.md`, `doc/providers/codex-cli.md`, `example/config.example.toml`, and the `DEFAULT_CONFIG` template in `src/config.rs`.
+
 ## [0.57.0]
 
 ### Fixed
