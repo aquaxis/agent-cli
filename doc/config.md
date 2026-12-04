@@ -210,8 +210,10 @@ Two consequences worth knowing before choosing a mode:
 
 ### `[provider.codex-cli]`
 
-Drives the locally installed **Codex CLI** (`codex exec`) as a backend — the
-codex sibling of `[provider.claude-cli]`. It takes no `api_key_env`,
+Drives the locally installed **Codex CLI** as a backend — the codex sibling of
+`[provider.claude-cli]`. By default it uses per-turn `codex exec` processes;
+`app_server = true` selects a resident `codex app-server --listen stdio://`
+child using JSON-RPC over stdio. It takes no `api_key_env`,
 `base_url`, or `request_timeout_secs`: authentication belongs to Codex itself
 (e.g. a ChatGPT login). Every key below is optional, and the whole section may
 be omitted. See [`doc/providers/codex-cli.md`](providers/codex-cli.md).
@@ -220,18 +222,21 @@ be omitted. See [`doc/providers/codex-cli.md`](providers/codex-cli.md).
 |------|----|------|------|
 | `bin` | string | `"codex"` | Executable. A value containing a path separator is used as-is; otherwise it is resolved on `PATH`. A missing binary is a startup error |
 | `model` | string | (Codex's own) | `-m` |
-| `transport` | string | `"items"` | `"items"` — `--json`, events as they arrive (turn-grain: whole texts per completed item); `"oneshot"` — no `--json`, reply read from `--output-last-message` once the turn ends |
-| `session` | string | `"persistent"` | `"persistent"` — the first turn's `thread.started` thread id is resumed with `codex exec resume`; `"ephemeral"` — `--ephemeral`, each conversation stands alone |
-| `sandbox` | string | `"workspace-write"` | `-s`. Codex's own default is read-only, which would block every delegated tool, so the backend default is `workspace-write`; `read-only` / `workspace-write` / `danger-full-access` |
+| `app_server` | bool | `false` | `true` selects the resident JSON-RPC app-server wire; equivalent to `transport = "app-server"` |
+| `transport` | string | `"items"` | `"items"` — `--json`, events as they arrive (turn-grain: whole texts per completed item); `"oneshot"` — no `--json`, reply read from `--output-last-message` once the turn ends; `"app-server"` — resident JSON-RPC wire |
+| `session` | string | `"persistent"` | `"persistent"` — resumes the Codex thread (`codex exec resume` or JSON `thread/resume`); `"ephemeral"` — `--ephemeral` in exec mode, or a fresh thread each turn in app-server mode |
+| `sandbox` | string | `"workspace-write"` | `-s` in exec mode; app-server `thread/start` parameter. Codex's own default is read-only, which would block every delegated tool, so the backend default is `workspace-write`; `read-only` / `workspace-write` / `danger-full-access` |
 | `add_dir` | array | `[]` | Repeated `--add-dir`: additional directories codex may write |
 | `approval_policy` | string | unset | `-c approval_policy=...` |
 | `bypass_sandbox_and_approvals` | bool | `false` | `--dangerously-bypass-approvals-and-sandbox` (overrides `-s`; unattended use at your own risk) |
 | `skip_git_repo_check` | bool | `true` | `--skip-git-repo-check`. Without it codex refuses to run outside a trusted git directory; set `false` to honor codex's own trust gate |
-| `turn_timeout_secs` | int | `900` | Per-turn wall clock. On expiry the child is killed and the recorded thread is dropped, so the next turn re-enters fresh |
+| `turn_timeout_secs` | int | `900` | Per-turn deadline. In exec mode the child is killed; in app-server mode it is the resident child's per-turn inactivity deadline |
 | `extra_args` | array | `[]` | Extra CLI flags appended verbatim before the `resume` subcommand / prompt |
 
 Unknown values for `transport` or `session` are rejected at startup with the
-accepted set listed.
+accepted set listed. App-server mode rejects exec-only options (`add_dir`,
+`skip_git_repo_check`, `bypass_sandbox_and_approvals`, and `extra_args`) because
+the JSON protocol has no corresponding parameters.
 
 Two consequences worth knowing before choosing this backend:
 

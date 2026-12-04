@@ -41,7 +41,9 @@ thinking    = true
 # extra_args         = []                # passed through verbatim
 
 [provider.codex-cli]
-# Drives the locally installed OpenAI Codex CLI (`codex exec`) as a backend.
+# Drives the locally installed OpenAI Codex CLI as a backend. Set
+# app_server = true to use a resident `codex app-server --listen stdio://`
+# child and its JSON-RPC protocol instead of per-turn `codex exec` processes.
 # No API key: it uses whatever authentication Codex itself already has (e.g. a
 # ChatGPT login). Delegation only — codex runs its own tools inside its own
 # sandbox; agent-cli's tools cannot be offered to it.
@@ -50,6 +52,7 @@ thinking    = true
 # transport  = "items"              # "items" (--json item stream) | "oneshot"
 #                                   # ("oneshot" buffers the whole turn and
 #                                   # yields the final reply once, via -o)
+# app_server = false                # true: resident app-server JSON-RPC wire
 # session    = "persistent"         # "persistent" (resume the codex thread)
 #                                   # | "ephemeral" (--ephemeral, sessionless)
 # sandbox           = "workspace-write"  # -s read-only|workspace-write|danger-full-access
@@ -467,6 +470,15 @@ pub struct ProviderEntry {
     /// set `false` to honor codex's own trust gate.
     #[serde(default)]
     pub skip_git_repo_check: Option<bool>,
+    /// codex-cli only: JSON access through a resident
+    /// `codex app-server --listen stdio://` child instead of the per-turn
+    /// `codex exec` child. Opt-in; `None`/absent => `false` (the exec wire is
+    /// unchanged). Selecting it alone also switches the transport to
+    /// `app-server`; the exec-only knobs (`transport`, `skip_git_repo_check`,
+    /// `bypass_sandbox_and_approvals`, non-empty `add_dir`/`extra_args`) have
+    /// no counterpart in the JSON protocol and are rejected in this mode.
+    #[serde(default)]
+    pub app_server: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

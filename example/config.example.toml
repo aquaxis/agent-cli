@@ -51,7 +51,8 @@ thinking    = true
 # [provider.codex-cli]
 # bin        = "codex"              # executable name (resolved via PATH) or path
 # model      = "gpt-5.6-terra"      # -m; omit to use Codex's own default
-# transport  = "items"              # "items" (--json item stream) | "oneshot"
+# app_server = false                # true: resident Codex app-server JSON-RPC
+# transport  = "items"              # "items" (--json) | "oneshot" | "app-server"
 #                                   # ("oneshot" buffers the whole turn and
 #                                   #  yields the final reply once, via -o)
 # session    = "persistent"         # "persistent" (resume the codex thread)
@@ -63,6 +64,7 @@ thinking    = true
 # skip_git_repo_check = true            # --skip-git-repo-check
 # turn_timeout_secs = 900
 # extra_args        = []                 # passed through verbatim
+# In app-server mode, exec-only options above must be unset or empty.
 
 # --- OpenAI (Codex) ---
 # [provider.codex]

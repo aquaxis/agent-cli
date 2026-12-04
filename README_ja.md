@@ -112,10 +112,11 @@ Claude Code 側がツールを実行するため、agent-cli のツールレジ�
 起動し、`claude-cli` と同様にプロバイダー抽象に適合させます。委譲
 （Codex が自身のサンドボックス内でツールを実行し、ツール使用とセッション動作は
 `claude-cli` と同じ）と、Codex 自身のスレッド ID によるセッション維持、API キー不要
-（Codex 自身の認証—ChatGPT ログイン等—をそのまま使う）が特徴です。`claude-cli` が
-トークン単位でストリーミングするのに対し、codex-cli はターン単位のアイテム配信：
-`item.completed` ごとにテキスト全体が届きます。トランスポートは `items`（デフォルト、
-`--json`）と `oneshot`（`-o`、ターン終了時に応答全体）の2種。Codex にゲートウェイ
+（Codex 自身の認証—ChatGPT ログイン等—をそのまま使う）が特徴です。通常の
+`codex-cli` はターン単位のアイテム配信で、`item.completed` ごとにテキスト全体が届きます。
+トランスポートは `items`（デフォルト、`--json`）、`oneshot`（`-o`、ターン終了時に応答全体）、
+または `app_server = true` による JSON wire（常駐 `codex app-server --listen stdio://`、
+JSON-RPC over stdio、トークン単位のテキスト配信）です。Codex にゲートウェイ
 モードはありません（`--tools ""` の相当物なし — codex の子は自身のエージェントを
 実行するため）。また system-prompt の専用フラグもなく、ペルソナはターンペイロードに
 乗ります。
@@ -126,14 +127,17 @@ Claude Code 側がツールを実行するため、agent-cli のツールレジ�
 kind = "codex-cli"
 
 [provider.codex-cli]
-transport = "items"        # ターン単位のアイテムストリーム（--json、デフォルト）
+# transport = "items"       # ターン単位のアイテムストリーム（--json、デフォルト）
 session   = "persistent"   # codex exec resume <thread_id> がセッションを維持
 sandbox   = "workspace-write"  # -s; codex 自身のデフォルトは read-only
+
+# または JSON wire:
+# app_server = true         # transport の設定を外す。常駐 JSON-RPC プロセス
 ```
 
 | 機能 | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
-| ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（`transport = "items"`） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
+| ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（`items`、app-server はトークン差分） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
 | ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行 | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
 | 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✗ | ✗ |
 

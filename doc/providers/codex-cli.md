@@ -30,26 +30,48 @@ kind = "codex-cli"
 
 [provider.codex-cli]
 bin       = "codex"        # executable name (resolved via PATH) or full path
-model     = "gpt-5.6-terra"  # -m; omit for Codex's own default
-transport = "items"        # "items" (--json item stream) | "oneshot"
+model     = "gpt-5.6-terra"  # -m / thread param; omit for Codex's own default
+app_server = false         # true: JSON wire to a resident codex app-server
+# transport = "items"       # "items" (--json) | "oneshot" | "app-server"
 session   = "persistent"   # "persistent" | "ephemeral"
-sandbox   = "workspace-write"  # -s: read-only | workspace-write | danger-full-access
+sandbox   = "workspace-write"  # -s / thread param: read-only | workspace-write | danger-full-access
 turn_timeout_secs = 900
-# add_dir                        = []  # --add-dir, repeated per entry
-# approval_policy                = "never"  # -c approval_policy=...
-# bypass_sandbox_and_approvals   = false    # --dangerously-bypass-approvals-and-sandbox
-# skip_git_repo_check            = true     # --skip-git-repo-check
-# extra_args                     = []       # passed through verbatim
+# add_dir                        = []  # --add-dir, repeated per entry (exec mode only)
+# approval_policy                = "never"  # -c approval_policy=... / thread param
+# bypass_sandbox_and_approvals   = false    # --dangerously-bypass-approvals-and-sandbox (exec mode only)
+# skip_git_repo_check            = true     # --skip-git-repo-check (exec mode only)
+# extra_args                     = []       # passed through verbatim (exec mode only)
 ```
 
 Every key is optional. The whole section may be omitted, in which case the
 defaults above apply.
 
+### App-server mode (`app_server = true`)
+
+Setting `app_server = true` (or the equivalent `transport = "app-server"`)
+swaps the per-turn `codex exec` spawn for one **resident**
+`codex app-server --listen stdio://` child that speaks JSON (JSON-RPC 2.0 over
+stdio). agent-cli sends `initialize` once per link, then per turn
+`thread/start` (first turn or `session = "ephemeral"`) / `thread/resume`
+(persistent session) followed by `turn/start`, and maps the server's
+notifications onto the event stream — including token-grain text deltas
+(`item/agentMessage/delta`), which the exec wire does not provide.
+
+Config mapping in this mode: `sandbox`, `model`, and `approval_policy` ride
+the `thread/start` params; `session` picks `thread/resume` vs. a fresh thread;
+`turn_timeout_secs` is the per-turn inactivity deadline of the resident child.
+The exec-only knobs (`transport` values other than `app-server` itself,
+`add_dir`, `skip_git_repo_check`, `bypass_sandbox_and_approvals`,
+`extra_args`) have **no counterpart in the JSON protocol** — a section that
+sets them alongside `app_server = true` is rejected at startup with a conflict
+error listing the offending keys. Drop them to run the JSON wire.
+
 | Key | Default | Effect |
 |-----|---------|--------|
 | `bin` | `"codex"` | Executable. A value containing a path separator is used as-is; otherwise it is looked up on `PATH`. A missing binary fails at startup. |
 | `model` | unset | `-m`. Also settable with `agent-cli run --model`. Omit to use Codex's own default (its `~/.codex/config.toml`). |
-| `transport` | `"items"` | `"items"` streams `--json` items as they happen (turn-grain, not token-grain); `"oneshot"` buffers the whole turn and yields the final reply once, read back from the `-o/--output-last-message` file, which is deleted after the turn. |
+| `app_server` | `false` | `true` selects the JSON wire (see the section above): one resident `codex app-server` child, token-grain streaming. Equivalent to `transport = "app-server"`. Conflicts with the exec-only knobs. |
+| `transport` | `"items"` | `"items"` streams `--json` items as they happen (turn-grain, not token-grain); `"oneshot"` buffers the whole turn and yields the final reply once, read back from the `-o/--output-last-message` file, which is deleted after the turn; `"app-server"` is the JSON wire (same as `app_server = true`). |
 | `session` | `"persistent"` | `"persistent"` opens a thread on the first turn and resumes it (`codex exec resume <thread_id>`) afterwards; `"ephemeral"` adds `--ephemeral` every turn so Codex persists no session files and each conversation stands alone. |
 | `sandbox` | `"workspace-write"` | `-s`. Codex's own default is `read-only`, which would block the tools delegation needs, so the backend overrides it. |
 | `add_dir` | `[]` | `--add-dir`, one flag per entry: additional directories Codex may write. |
@@ -73,16 +95,18 @@ tool list, so agent-cli's tools cannot be offered to it.
 
 ## Process model
 
-Every turn is one `codex exec` spawn; there is **no resident child**. The
-prompt rides stdin (the `-` marker) in the `items` transport and the argv tail
-in `oneshot`; either way the pipe is closed once written, because a held-open
-stdin keeps the run waiting for a prompt that never completes.
+Exec mode (`app_server` unset/false): every turn is one `codex exec` spawn;
+there is **no resident child**. The prompt rides stdin (the `-` marker) in the
+`items` transport and the argv tail in `oneshot`; either way the pipe is closed
+once written, because a held-open stdin keeps the run waiting for a prompt that
+never completes.
 
 | transport / session | Behaviour |
 |---|---|
 | `items` + `persistent` | First turn: `codex exec --json ... -`, whose `thread.started` line pins the thread id. Later turns: `codex exec --json ... resume <thread_id> -`, sending only the user turns Codex has not seen — the transcript is never re-sent, Codex holds the history. |
 | `items` + `ephemeral` | `codex exec --json ... --ephemeral -` every turn; the conversation is flattened and re-sent each time; nothing persists. |
 | `oneshot` (either session) | One child per turn, the whole turn buffered, the reply read back from the `-o` file; sessionless by design — no thread id is ever seen. |
+| `app-server` | One **resident** `codex app-server --listen stdio://` child spawned lazily on the first turn, shared by every turn. `initialize` opens the link; each turn is `thread/start` / `thread/resume` + `turn/start` with notifications streamed back. Text arrives token-grain (`item/agentMessage/delta`). The child is killed when `agent-cli` exits; a turn whose `turn/start` wait cannot be resolved — a deadline with no matched answer (timeout / dead stream / out-of-order reply) or a mid-turn read failure — kills and reopens it. A **matched** JSON-RPC refusal keeps the link. |
 
 The child is killed when `agent-cli` exits or a turn times out, so no orphan
 process is left behind.
@@ -99,7 +123,7 @@ gate) never discards a perfectly good thread.
 
 | Feature | Support | Notes |
 |---------|---------|-------|
-| Streaming | ✓ (`transport = "items"`) | Item-granular: text arrives **whole per completed item**, not as token deltas — `oneshot` delivers the reply at end of turn |
+| Streaming | ✓ (`transport = "items"`) | Exec mode: item-granular, text arrives **whole per completed item**, not token deltas; `oneshot` delivers the reply at end of turn. **`app-server` streams token-grain** text (`item/agentMessage/delta`) — the closest to claude-cli's streaming. |
 | Tool use | ✗ as agent-cli tools | Tools are Codex's own, executed inside it; agent-cli's registry cannot be handed to the child (no `--tools ""` counterpart) |
 | Thinking | ✗ | Not surfaced by the probed CLI |
 | Approval prompt | ✗ | Codex owns permission decisions; control with `sandbox`/`approval_policy`/`bypass_sandbox_and_approvals` |
@@ -142,5 +166,7 @@ agent-cli selftest --provider codex-cli
 | `codex-cli: turn timed out` | Turn exceeded `turn_timeout_secs` | Raise the limit, or shorten the task |
 | `codex-cli: ended without a result` | The CLI refused the invocation, or the turn failed mid-stream | Read the quoted stderr tail; check the model name and `extra_args` |
 | `no rollout found for thread id ...` | The recorded thread was lost (deleted sessions, `--ephemeral`) | Nothing to fix: the next turn re-enters fresh automatically |
+| `app_server = true conflicts with exec-only config: ...` | Exec-only knobs (`add_dir`, `extra_args`, …) set alongside the JSON wire | Drop the listed keys: the resident server's protocol has no counterparts for them |
+| `app-server link lost mid-turn` / `sent an unparsable line` | The resident server died or its JSON stream got corrupt | Nothing to fix: the next turn respawns the clean server and re-enters |
 | `writing is blocked by read-only sandbox` | `sandbox = "read-only"` (Codex's own default) | Set `sandbox = "workspace-write"` |
 | `Not inside a trusted directory` | `skip_git_repo_check = false` and the working directory is not trusted | Trust the directory (`codex`), or set `skip_git_repo_check = true` |
