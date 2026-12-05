@@ -94,6 +94,16 @@ pub(super) struct PromptRenderer {
     /// the caller surrenders the region, so nothing stray survives a notice
     /// print or a submit.
     pub(super) spare_rows: u16,
+    /// The peers' band face (as plain composed text, [`Role::Peer`] styling
+    /// applied at paint time) the last render of this renderer actually placed
+    /// on the screen. The input loop's at-rest band beat compares its fresh
+    /// composition against this — the truth on screen — so a beat that changes
+    /// nothing repaints nothing. Kept here beside the bookkeeping that decides
+    /// the erase: [`Self::render`] re-records it on every paint of these rows
+    /// and every wipe of the region (`reset`/`clear_block`) empties it, so the
+    /// next beat's comparison starts from what is really drawn now. Cache-only:
+    /// never written to the record.
+    pub(super) peer_face: Vec<String>,
 }
 
 impl PromptRenderer {
@@ -103,6 +113,7 @@ impl PromptRenderer {
             peer_rows: 0,
             hint_rows: 0,
             spare_rows: 0,
+            peer_face: Vec::new(),
         }
     }
 
@@ -114,6 +125,7 @@ impl PromptRenderer {
         self.peer_rows = 0;
         self.hint_rows = 0;
         self.spare_rows = 0;
+        self.peer_face.clear();
     }
 
     pub(super) fn terminal_width() -> usize {
@@ -144,6 +156,7 @@ impl PromptRenderer {
             self.peer_rows = 0;
             self.hint_rows = 0;
             self.spare_rows = 0;
+            self.peer_face.clear();
             return;
         }
         // The whole tracked region — plus the owned blank rows above it when
@@ -163,6 +176,7 @@ impl PromptRenderer {
         self.peer_rows = 0;
         self.hint_rows = 0;
         self.spare_rows = 0;
+        self.peer_face.clear();
         let _ = stdout.flush();
     }
 
@@ -282,6 +296,9 @@ impl PromptRenderer {
             let _ = stdout.execute(Print("\r\n"));
         }
         self.peer_rows = peer_lines.len() as u16;
+        // The beat's cache: what this paint actually shows, the input loop's
+        // at-rest band beat compares against it.
+        self.peer_face = peer_lines.to_vec();
 
         // 2.5 The running turn's elapsed row: display-only, printed
         //     above the block's rows — the row the live screen stands directly

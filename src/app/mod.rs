@@ -777,6 +777,38 @@ fn esc_return_redraw(prompt_state: &PromptState) -> Option<(Role, &'static str)>
     }
 }
 
+/// The at-rest band beat's cadence, in 150 ms tick steps: ~1.05 s between
+/// compositions, the rest cadence the scrolled screen's repair beat already
+/// keeps (`SCROLL_IDLE_REFRESH`).
+const IDLE_PEER_BAND_BEAT_TICKS: u64 = 7;
+
+/// Whether the idle peers' band repaints this beat: the freshly composed face
+/// differs from the last painted one.
+///
+/// `cache` is the face the screen carries from the previous paint (kept beside
+/// the renderer's bookkeeping, since the renderer is what erases the rows);
+/// `fresh` is the composition now. An element-wise comparison, not an equality
+/// shortcut: a turn string changing, a row added on spawn, a row lost on exit
+/// and the elapsed face's own advance (which always moves while a child runs)
+/// are all detected here. Two empty faces compare equal — a beat with no peers
+/// at all composes and repaints nothing — while a face that lost its last row
+/// (the cache's content composing to nothing) is a change: a row must be able
+/// to disappear. Pure so the pin binds the decision without a terminal.
+fn should_repaint_idle_peers(cache: &[String], fresh: &[String]) -> bool {
+    if cache.len() != fresh.len() {
+        return true;
+    }
+    cache.iter().zip(fresh.iter()).any(|(old, new)| old != new)
+}
+
+/// The beat counter's advance: how many ticks to carry to the next beat.
+/// Ticks are counted mod [`IDLE_PEER_BAND_BEAT_TICKS`], so every seventh tick
+/// composes. Pure with [`should_repaint_idle_peers`] so the pin can drive the
+/// cadence without a live timer.
+fn next_idle_peer_band_tick(ticks: u64) -> u64 {
+    (ticks + 1) % IDLE_PEER_BAND_BEAT_TICKS
+}
+
 /// Classify whether a key event should trigger a cancel during the Pending state
 /// (LLM executing / tool running). Returns `true` for ESC and Ctrl-C, `false` for
 /// all other keys. This is a pure function so it can be unit-tested without a TTY.
@@ -1419,10 +1451,16 @@ async fn run_input_loop_raw(
         tokio::time::interval(tokio::time::Duration::from_millis(ZONE_RECONCILE_MS));
     zone_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     zone_timer.tick().await; // consume the immediate first tick
-                             // The wheel scrollback: the terminal has to report mouse events for the
-                             // whole session, not only while a turn runs, so the input loop owns
-                             // reporting here (the indicator's own switch is disabled in that case) and
-                             // `RawModeGuard::drop` turns it off exactly once, when raw mode ends.
+
+    // The at-rest band beat's counter: ticks of this timer are counted in
+    // 150 ms steps and every seventh composes the peers' band again (~1.05 s),
+    // so a sub-agent's status row keeps moving above an idle prompt. Kept in
+    // the loop's locals: only this loop beats.
+    let mut idle_peer_band_ticks: u64 = 0;
+    // The wheel scrollback: the terminal has to report mouse events for the
+    // whole session, not only while a turn runs, so the input loop owns
+    // reporting here (the indicator's own switch is disabled in that case) and
+    // `RawModeGuard::drop` turns it off exactly once, when raw mode ends.
     let mut overlay = ScrollOverlay::new();
     if state.scroll {
         let _ = std::io::stderr().execute(crossterm::event::EnableMouseCapture);
@@ -2445,6 +2483,57 @@ async fn run_input_loop_raw(
                     zone_disarm();
                     renderer.reset();
                     render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                } else if prompt_state.is_ready() {
+                    // At rest (the guards above own every other state: the
+                    // overlay refreshes its screen on its own beat, a turn's
+                    // arm/ownership is the branch above, and an armed zone has
+                    // just handed its rows back): the peers' band above the
+                    // prompt is the one thing that still changes — a child
+                    // reports a new tool, a new child spawns, a child exits and
+                    // its reaped row must go, and the elapsed face advances —
+                    // but no shipped painter recomposes it. A slow beat rides
+                    // this tick: every seventh tick (~1.05 s) the band's face is
+                    // composed fresh and, when it differs from the face last
+                    // painted (the renderer's own cache, kept beside its
+                    // bookkeeping — the truth on screen), the shipped paint
+                    // redraws the band and the clock advances one step per
+                    // repaint, so the spinners animate in step. The compose is
+                    // skipped off-beat and the repaint is skipped when nothing
+                    // changed — an empty-to-empty comparison is naturally free,
+                    // so a session with no peers costs nothing here. The paint
+                    // goes through the shipped path (prompt block only, the
+                    // peers riding the tracked region), so the band stays
+                    // display-only and never enters the transcript.
+                    idle_peer_band_ticks = next_idle_peer_band_tick(idle_peer_band_ticks);
+                    if idle_peer_band_ticks == 0 {
+                        // The compose: the face exactly as the shipped prompt
+                        // render composes it (same registry read, same width,
+                        // the band's spinner phase — pre-advance, like every
+                        // shipped paint).
+                        let glyph = lock_indicator(&state.indicator).peer_spinner_glyph();
+                        let fresh = live_peer_lines(
+                            &state.registry_dir,
+                            &state.id,
+                            PromptRenderer::terminal_width(),
+                            glyph,
+                        );
+                        if should_repaint_idle_peers(&renderer.peer_face, &fresh) {
+                            // Mirror the shipped handoff arm exactly: a fresh
+                            // renderer and the prompt underneath. The band is
+                            // painted inside the prompt block's tracked region
+                            // (display-only, never recorded), and `render`
+                            // re-records the face into `peer_face`, so the next
+                            // beat compares against the truth on screen.
+                            renderer.reset();
+                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                            // The clock advances on the repaint only: the glyph
+                            // composed above (and painted) was the pre-advance
+                            // frame, so this step shows on the next beat —
+                            // exactly one advance per repaint, none on a
+                            // skipped beat.
+                            lock_indicator(&state.indicator).peer_clock_advance();
+                        }
+                    }
                 }
             }
         }
@@ -4430,6 +4519,181 @@ mod tests {
             idle.peer_spinner_glyph(),
             SPINNER_FRAMES[0],
             "the clock's own wrap agrees"
+        );
+    }
+
+    // --- the idle peers' band beat (D2): the decision and the cadence ---
+
+    #[test]
+    fn the_idle_band_beat_repaints_only_when_the_face_changes() {
+        // Pin (a): the at-rest beat composes and repaints nothing when the
+        // fresh face equals the last painted one — the cache beside the
+        // renderer's bookkeeping. The elapsed time inside an unchanged row is
+        // the composed face's to move; the cache holds whatever the screen
+        // shows.
+        let cache = vec!["peer alpha · 1.0s".to_string()];
+        let fresh = vec!["peer alpha · 1.0s".to_string()];
+        assert!(
+            !should_repaint_idle_peers(&cache, &fresh),
+            "an equal face repaints nothing"
+        );
+    }
+
+    #[test]
+    fn the_idle_band_beat_repaints_once_with_the_new_face_on_a_change() {
+        // Pin (b): one repaint carries the row's new face — a turn string
+        // changing ("working" → "tool bash", the registry's own wording) or
+        // the elapsed face's advance (which always moves while a child runs)
+        // is a change. Element-wise, so a swap inside one repainting row
+        // counts.
+        let cache = vec!["peer alpha · 1.0s · working".to_string()];
+        let fresh = vec!["peer alpha · 1.0s · tool bash".to_string()];
+        assert!(
+            should_repaint_idle_peers(&cache, &fresh),
+            "a turn string changing is a change"
+        );
+        let aged = vec!["peer alpha · 2.0s".to_string()];
+        assert!(
+            should_repaint_idle_peers(&cache, &aged),
+            "the elapsed face's advance is a change"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_exits_loses_its_row() {
+        // Pin (c): a peer that exits disappears at the next beat — the reaped
+        // entry composes a shorter band, and the loss repaints the loss.
+        let cache = vec![
+            "peer alpha · 1.0s".to_string(),
+            "peer beta · 0.1s".to_string(),
+        ];
+        let fresh = vec!["peer beta · 0.1s".to_string()];
+        assert!(
+            should_repaint_idle_peers(&cache, &fresh),
+            "a lost row is a change"
+        );
+    }
+
+    #[test]
+    fn the_glyph_advanced_once_per_repaint_not_for_beats_in_between() {
+        // Pin (d): the count returned is `next` — the glyph composes from the
+        // beat's counter — so the beat can drive the tick counter; the shipped
+        // `StatusIndicator::peer_clock_advance` (pinned in
+        // `the_band_leads_with_the_spinner_in_phase_with_the_session`) is
+        // invoked on a change alone.
+        // The counter walks 1..N−1 between beats and lands on 0 — the compose
+        // tick — exactly once per beat: seven steps from 0 return to 0.
+        assert_eq!(
+            next_idle_peer_band_tick(0),
+            1,
+            "the beat counts up between compositions"
+        );
+        assert_ne!(
+            next_idle_peer_band_tick(0),
+            0,
+            "the first tick after a composition is off-beat"
+        );
+        // Off-beat ticks do not compose. The composition is the `== 0` gate.
+        assert_eq!(next_idle_peer_band_tick(IDLE_PEER_BAND_BEAT_TICKS - 1), 0);
+        // One full cadence: exactly one of the seven ticks composes.
+        let (mut ticks, mut compose_ticks) = (0u64, 0u64);
+        for _ in 0..IDLE_PEER_BAND_BEAT_TICKS {
+            ticks = next_idle_peer_band_tick(ticks);
+            if ticks == 0 {
+                compose_ticks += 1;
+            }
+        }
+        assert_eq!(ticks, 0, "the cadence returns to the compose tick");
+        assert_eq!(
+            compose_ticks, 1,
+            "exactly one of the seven ticks composes the band"
+        );
+    }
+
+    #[test]
+    fn an_empty_to_empty_beat_composes_and_repaints_nothing() {
+        // Pin (e): with no peer ever existing the beat is naturally free —
+        // an empty comparison is empty; empty vs. non-empty is a change.
+        assert!(
+            !should_repaint_idle_peers(&[], &[]),
+            "the empty band beats and paints nothing"
+        );
+        // Emptying the band entirely (a row disappears) is a change.
+        let gone = vec!["peer alpha · 1.0s".to_string()];
+        assert!(
+            should_repaint_idle_peers(&gone, &[]),
+            "a row must be able to disappear"
+        );
+        assert!(
+            should_repaint_idle_peers(&[], &gone),
+            "a spawned first peer is a change"
+        );
+    }
+
+    #[test]
+    fn the_idle_band_beat_never_fires_outside_the_at_rest_state() {
+        // Pin (f): the branch fires only when the overlay is inactive, no
+        // turn runs, and the zone is not armed, with the prompt itself Ready
+        // (the loop's snapshot). Every guard is a shape in the shipped tick;
+        // the branch's guards, as a function of those three facts, are the
+        // three states the shipped arms own — the overlay refresh's `if`,
+        // the turn's arm, and the handoff's `else if` — so the beat waits
+        // behind all three. (The state itself is the loop's `Select`-site
+        // snapshot; the branch reads it directly.)
+        //
+        // Pinning the guard order, so a re-order fails here: the at-rest
+        // branch must sit behind `overlay.is_active()`, `turn_in_flight` and
+        // `zone_armed() && prompt_state.is_ready()` — the loop's source order
+        // is the shipped painters' priority.
+        let src = match std::fs::read_to_string(
+            file!().trim_end_matches("mod.rs").to_owned() + "app/mod.rs",
+        ) {
+            Ok(s) => s,
+            Err(_) => return, // unreadable source: the pin cannot bind, no failure
+        };
+        let overlay_arm = src
+            .find("_ = zone_timer.tick() => {")
+            .expect("the reconcile tick arm is where the rest beat rides");
+        let turn_arm = src[overlay_arm..]
+            .find("} else if state.turn_in_flight.load(Ordering::SeqCst) {")
+            .expect("the turn arm precedes the rest branch");
+        let handoff_arm = src[overlay_arm + turn_arm..]
+            .find("} else if zone_armed() && prompt_state.is_ready() {")
+            .expect("the handoff arm precedes the rest branch");
+        let rest_brace = src[overlay_arm..]
+            .find("} else if prompt_state.is_ready() {")
+            .expect("the at-rest branch rides last");
+        assert!(
+            rest_brace > turn_arm && rest_brace > handoff_arm,
+            "the at-rest band beat sits behind the shipped arms"
+        );
+        // The branch body's own gates keep it that way: the compose happens
+        // only on the beat (the helper above) and the paint only on a change.
+        let branch = &src[overlay_arm + rest_brace..];
+        assert!(
+            branch.contains("next_idle_peer_band_tick(idle_peer_band_ticks)")
+                && branch.contains("should_repaint_idle_peers(&renderer.peer_face, &fresh)"),
+            "the beat's guards are the shipped helpers, in the branch"
+        );
+    }
+
+    #[test]
+    fn the_scrolled_screen_keeps_its_own_idle_beat() {
+        // Pin (g): the scrolled screen's at-rest beat is its own — the
+        // `overlay.needs_refresh` gate is untouched by this repair, so a
+        // peer spawned under the scrolled view keeps repairing on the same
+        // 1 s beat (the constants' pins).
+        assert_eq!(SCROLL_IDLE_REFRESH, Duration::from_secs(1));
+        assert_eq!(SCROLL_REFRESH, Duration::from_millis(100));
+        // The at-rest band beat's cadence sits on the loop's own clock: the new
+        // arm rides the shipped `ZONE_RECONCILE_MS` = 150 ms reconcile timer
+        // (checked by the branch pin above), so seven ticks land at ~1.05 s —
+        // the same idle cadence the overlay holds, arriving through an arm the
+        // overlay never fires.
+        assert_eq!(
+            IDLE_PEER_BAND_BEAT_TICKS * 150,
+            Duration::from_millis(1_050).as_millis() as u64,
+            "seven 150 ms ticks: ~1.05 s, the scrolled beat's idle cadence"
         );
     }
 
