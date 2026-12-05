@@ -4,6 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) fo
 
 ## [Unreleased]
 
+## [0.59.0]
+
+### Fixed
+
+- **A still-running sub-agent's status keeps updating after the agent's own turn completes.** The sub-agent status band under an idle prompt had no periodic recomposition: the zone beat paints only while a turn runs, the indicator's tick early-returns at rest, and every prompt render is event-driven — so after the parent's turn ended, a child still working kept its last painted row until the user typed something. The input loop's 150 ms reconcile tick now carries an at-rest branch (no overlay, no turn, no armed zone, prompt Ready) that composes the peers' band fresh every seventh tick (~1.05 s, matching the scrolled screen's own 1 s rest cadence) and repaints through the shipped handoff only when the composed face differs from the last painted one (`PromptRenderer.peer_face`): a tool change, a row lost on exit, or the elapsed face's advance reaches the screen with no user input. Off-beat ticks, unchanged faces and an empty-to-empty comparison cost nothing; the band stays display-only.
+
 ## [0.58.0]
 
 ### Added
