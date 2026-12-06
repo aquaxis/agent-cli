@@ -187,7 +187,7 @@ pub(super) fn run_row_rows(running: bool) -> u16 {
 }
 
 /// The scrolled screen's pinned block, read top-down as one plan: the live
-/// subagents' joined status row (one row always), the running turn's elapsed
+/// subagents' status rows (one row per live child), the running turn's elapsed
 /// row, the scroll marker, then the prompt span's own rows at the bottom. Rows
 /// are block-relative, so the pin binds the order without a terminal.
 ///
@@ -228,7 +228,7 @@ pub(super) fn scrolled_block_plan(
 
 /// The scrolled screen's pinned block, counted once: the prompt span's rows,
 /// the running turn's elapsed row above them, the scroll marker's row above
-/// that and the live subagents' row (the single joined row, additive to the
+/// that and the live subagents' rows (one per live child, additive to the
 /// block). The suggestion
 /// row takes the same additive slot when the drawer counts it — the mouse arms
 /// leave it out, so their budget stays a subset of the drawer's true count in
@@ -287,58 +287,57 @@ pub(super) fn bottom_block_rows(
 }
 
 /// The peers' status face: every live direct child of this session composed
-/// into ONE terminal row — the faces joined with ` | ` (space pipe space),
-/// oldest first, so the newest stands nearest the block end — naming each peer,
-/// its operating time and — when the peer reports one (through its registry
-/// entry) — its processing content. Pure over the children list, so the pins
-/// compose the row without a registry. The content's absence degrades that
-/// face to the name-and-operating-time one.
+/// onto its OWN terminal row — one row per child, no shared row and no join —
+/// stacking oldest-first (the spawn order), so the newest stands nearest the
+/// block end — each row naming the peer, its operating time and — when the
+/// peer reports one (through its registry entry) — its processing content.
+/// Pure over the children list, so the pins compose the rows without a
+/// registry. The content's absence degrades that child's face to the
+/// name-and-operating-time one.
 ///
 /// `glyph`, when the caller resolves one, is the Terminal Spinner every face
 /// leads with while the child runs (`<spinner> peer <name> · <elapsed>[ ·
-/// <turn>]`). The caller resolves it from the same spinner clock the row rides
+/// <turn>]`). The caller resolves it from the same spinner clock the rows ride
 /// (the run's frame when a turn runs, the beat-advanced display-only clock when
-/// idle), so the spinner row on the screen animates in phase; `None` composes
-/// the row without the leading glyph.
+/// idle), so the spinner rows on the screen animate in phase; `None` composes
+/// the rows without the leading glyph.
 ///
-/// The row is one line come what may: the name and the turn pass through
-/// `flatten_one_line` (newlines and control characters become spaces) before
-/// the join, and the joined faces are cut with `truncate_display` to
-/// `width.saturating_sub(1)` columns — the budget the truncation keeps for
+/// Every row is one terminal line come what may: each child's name and turn
+/// pass through `flatten_one_line` on their own (newlines and control
+/// characters become spaces, per face — no child's report can spill over or
+/// corrupt a neighbouring row), and each face is cut with `truncate_display`
+/// to `width.saturating_sub(1)` columns — the budget the truncation keeps for
 /// itself. An empty children list composes no rows at all.
 pub(super) fn peer_status_rows(
     children: &[(String, std::time::Duration, Option<String>)],
     width: usize,
     glyph: Option<char>,
 ) -> Vec<String> {
-    if children.is_empty() {
-        return Vec::new();
-    }
-    let faces = children.iter().map(|(name, age, turn)| {
-        let name = crate::editor::flatten_one_line(name);
-        let turn = turn
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(crate::editor::flatten_one_line);
-        match turn {
-            Some(t) => format!(
-                "{}peer {name} · {} · {t}",
-                glyph_prefix(glyph),
-                format_elapsed(*age)
-            ),
-            None => format!(
-                "{}peer {name} · {}",
-                glyph_prefix(glyph),
-                format_elapsed(*age)
-            ),
-        }
-    });
-    let row = faces.collect::<Vec<_>>().join(" | ");
-    vec![crate::editor::truncate_display(
-        &row,
-        width.saturating_sub(1),
-    )]
+    let budget = width.saturating_sub(1);
+    children
+        .iter()
+        .map(|(name, age, turn)| {
+            let name = crate::editor::flatten_one_line(name);
+            let turn = turn
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(crate::editor::flatten_one_line);
+            let face = match turn {
+                Some(t) => format!(
+                    "{}peer {name} · {} · {t}",
+                    glyph_prefix(glyph),
+                    format_elapsed(*age)
+                ),
+                None => format!(
+                    "{}peer {name} · {}",
+                    glyph_prefix(glyph),
+                    format_elapsed(*age)
+                ),
+            };
+            crate::editor::truncate_display(&face, budget)
+        })
+        .collect()
 }
 
 /// The face's leading spinner: the caller's glyph and a separating space, or
@@ -356,9 +355,9 @@ pub(super) fn live_children_states(
     self_id: &crate::id::AgentId,
 ) -> Vec<(String, std::time::Duration, Option<String>)> {
     let mut children = crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default();
-    // The one composed row stacks from the row just above the block (or the
-    // clock) that holds the bottom; the sort keeps the oldest face first in
-    // the join — the newest nearest the block end.
+    // The band's rows stack from the row just above the block (or the clock)
+    // that holds the bottom; the sort keeps the oldest child's row on top —
+    // the newest nearest the block end.
     children.sort_by_key(|a| a.started_at);
     children
         .into_iter()
@@ -376,10 +375,10 @@ pub(super) fn peer_display_name(e: &crate::ipc::registry::RegistryEntry) -> Stri
     e.name.clone().unwrap_or_else(|| e.id.to_string())
 }
 
-/// The peer line the live screen's bottom band carries now, as painted text:
+/// The peer lines the live screen's bottom band carries now, as painted text:
 /// the registry read and the composition in one call. `glyph` is the Terminal
-/// Spinner the running row carries (R3.1); `SPINNER_FRAMES[0]` keeps the pure
-/// row the pins assert byte-for-byte equal to the shipped one.
+/// Spinner the running rows carry (R3.1); `SPINNER_FRAMES[0]` keeps the pure
+/// rows the pins assert byte-for-byte equal to the shipped ones.
 pub(super) fn live_peer_lines(
     registry_dir: &Path,
     self_id: &crate::id::AgentId,

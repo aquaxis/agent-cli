@@ -4230,7 +4230,7 @@ mod tests {
     #[test]
     fn a_peer_row_carries_the_processing_content_when_the_registry_has_it() {
         // The content pin: the face grows the processing content beside the
-        // operating time, the single joined row cut to the width.
+        // operating time, the single child's own row cut to the width.
         let rows = peer_status_rows(
             &[(
                 "worker".to_string(),
@@ -4254,7 +4254,7 @@ mod tests {
             rows[0].starts_with(SPINNER_FRAMES[1]),
             "the status row leads with the spinner: {rows:?}"
         );
-        // The whole joined face is one row cut to the width budget.
+        // The wide pin: the child's own face is its own row, cut to the width.
         let wide = peer_status_rows(
             &[(
                 "w".to_string(),
@@ -4305,14 +4305,14 @@ mod tests {
     }
 
     #[test]
-    fn the_peer_row_keeps_its_join_order() {
-        // The join-order pin over the display's real read path:
+    fn the_peer_rows_keep_the_spawn_order() {
+        // The order pin over the display's real read path:
         // `live_children_states` sorts the registry's children
-        // oldest-first — the spawn order itself — so the composed row holds
-        // the oldest face first and the newest nearest the block end. The
-        // directory is written newest-first and the names are set against the
-        // age order, so a sort by the registry's read order or by name fails
-        // this pin.
+        // oldest-first — the spawn order itself — so the composed rows stack
+        // in that order: the oldest child's row on top, the newest's row
+        // nearest the block end. The directory is written newest-first and
+        // the names are set against the age order, so a sort by the
+        // registry's read order or by name fails this pin.
         let tmp = TempDir::new().unwrap();
         let parent = AgentId::new();
         let entry = |name: &str, started_at: chrono::DateTime<chrono::Utc>| {
@@ -4351,12 +4351,28 @@ mod tests {
             states[0].1 > states[1].1,
             "the ages agree with the order: {states:?}"
         );
-        // The one composed row follows the same order (the oldest face first,
-        // the newest nearest the block end).
+        // The composed rows follow the same order, one row per child: the
+        // oldest child's row first (nearest the block's top), the newest's
+        // row nearest the block end. Each row carries exactly its own peer's
+        // face — never the other's.
         let rows = peer_status_rows(&states, 80, Some(SPINNER_FRAMES[0]));
-        assert_eq!(rows.len(), 1, "the children share one row: {rows:?}");
-        let (zed, apple) = rows[0].split_once(" | ").expect("the pair is joined");
-        assert!(zed.contains("zed") && apple.contains("apple"), "{rows:?}");
+        assert_eq!(rows.len(), 2, "one row per live child: {rows:?}");
+        assert!(
+            rows[0].starts_with(SPINNER_FRAMES[0]) && rows[0].contains("zed"),
+            "the oldest child's row is first: {rows:?}"
+        );
+        assert!(
+            rows[0].contains("30.") && !rows[0].contains("apple"),
+            "the first row is zed's own face alone: {rows:?}"
+        );
+        assert!(
+            rows[1].starts_with(SPINNER_FRAMES[0]) && rows[1].contains("apple"),
+            "the newest child's row is last: {rows:?}"
+        );
+        assert!(
+            !rows[1].contains("zed"),
+            "the last row is apple's own face alone: {rows:?}"
+        );
     }
 
     #[test]
@@ -4387,9 +4403,10 @@ mod tests {
 
     #[test]
     fn second_subagent_gets_its_own_row_and_finished_one_is_removed() {
-        // The join pin: two live children share ONE row in the spawn order,
-        // their faces separated by ` | `. (The name keeps the shipped test's
-        // story: the second subagent is in the line, the finished one is not.)
+        // The per-child pin: two live children compose TWO rows — one row per
+        // child, in the spawn order, each row exactly its own peer's face.
+        // (The name keeps the shipped test's story: the second subagent has
+        // its own row on the band, and the finished one's row is gone.)
         let two = peer_status_rows(
             &[
                 ("alpha".to_string(), std::time::Duration::from_secs(1), None),
@@ -4398,17 +4415,18 @@ mod tests {
             80,
             Some(SPINNER_FRAMES[0]),
         );
-        assert_eq!(two.len(), 1, "one live row, however many children: {two:?}");
+        assert_eq!(two.len(), 2, "one row per live child: {two:?}");
         assert_eq!(
-            two[0],
-            format!(
-                "{} peer alpha · 1.0s | {} peer beta · 2.0s",
-                SPINNER_FRAMES[0], SPINNER_FRAMES[0]
-            ),
-            "the faces compose in the spawn order: {two:?}"
+            two,
+            vec![
+                format!("{} peer alpha · 1.0s", SPINNER_FRAMES[0]),
+                format!("{} peer beta · 2.0s", SPINNER_FRAMES[0]),
+            ],
+            "each child's own face on its own row, in the spawn order: {two:?}"
         );
         // The reap decides removal: a finished child is simply not in the
-        // registry read's output, so the rows contract covers its absence.
+        // registry read's output, so its row is gone entirely — the survivor
+        // composes its own row alone.
         let gone = peer_status_rows(
             &[("beta".to_string(), std::time::Duration::from_secs(2), None)],
             80,
@@ -4455,10 +4473,12 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_child_never_pushes_the_joined_row_past_the_width_budget() {
-        // The wide pin: a face carrying full-width CJK, joined behind a first
-        // face, keeps the whole composed row inside the `width − 1` columns —
-        // the cut lands on a column boundary, so the row stays one line's worth.
+    fn a_wide_child_keeps_its_own_row_inside_the_width_budget() {
+        // The wide pin: a face carrying full-width CJK is cut on its own row —
+        // inside the `width − 1` columns, on a column boundary, and never over
+        // into its neighbour's row. The CJK child reports a wide turn so its
+        // own face overflows the 30-column width; the first child's narrow
+        // face is untouched beside it.
         let rows = peer_status_rows(
             &[
                 (
@@ -4469,15 +4489,28 @@ mod tests {
                 (
                     "広い名前".to_string(),
                     std::time::Duration::from_secs(2),
-                    None,
+                    Some("遅い書き込み".repeat(6)),
                 ),
             ],
             30,
             Some(SPINNER_FRAMES[3]),
         );
-        assert_eq!(rows.len(), 1, "two children, one row: {rows:?}");
-        let cols = crate::editor::str_display_width(&rows[0]);
-        assert!(cols <= 29, "the row fits the budget at {cols} columns");
+        assert_eq!(rows.len(), 2, "one row per live child: {rows:?}");
+        assert_eq!(
+            rows[0],
+            format!("{} peer peer-1 · 1.0s", SPINNER_FRAMES[3]),
+            "the narrow face is untouched beside the wide one: {rows:?}"
+        );
+        assert!(
+            rows[1]
+                .starts_with(&format!("{} peer 広い名前 · 2.0s · ", SPINNER_FRAMES[3])),
+            "the wide row opens with the child's own face: {rows:?}"
+        );
+        let cols = crate::editor::str_display_width(&rows[1]);
+        assert!(
+            rows[1].ends_with('…') && cols <= 29,
+            "the wide face is cut to the budget, on a column boundary: {cols}"
+        );
     }
 
     #[test]
