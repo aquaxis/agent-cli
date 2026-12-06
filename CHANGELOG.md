@@ -2,6 +2,12 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.68.0]
+
+### Fixed
+
+- **The `--exit-when-idle` help and docs match what each spawn path does.** The flag's `--help` text, `doc/usage.md` and `doc/config.md` claimed that `agent-cli spawn` launches its peers with `--exit-when-idle` by default and that `[spawn] exit_when_idle` applies to every spawn path. The behaviour is unchanged; the texts now state it. Command-line `agent-cli spawn` passes only its own arguments to the child, so the peer gets `--exit-when-idle` only when the flag is given and otherwise keeps waiting for prompts. The `spawn` tool follows `[spawn] exit_when_idle` (default `true`), and a call's own `exit_when_idle` argument overrides it per launch. The REPL's `/spawn` always sets the flag. The doc comments on `SpawnConfig` and `SpawnLimits` no longer mention a CLI flag overriding the config key.
+
 ## [0.67.0]
 
 ### Fixed
