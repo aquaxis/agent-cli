@@ -20,11 +20,12 @@ pub struct SpawnLimits {
     /// How deep a chain of spawned agents may go. An agent at this depth may
     /// not spawn, so 0 also forbids it.
     pub max_depth: u32,
-    /// Whether the peers the spawn paths launch end their own session when
-    /// their work is done (`--exit-when-idle`). The default is `true`: a
-    /// fire-and-forget spawn that stands by forever would leak a process per
-    /// spawn; an explicit tool argument or CLI flag overrides it per launch,
-    /// and `[spawn] exit_when_idle` governs the configuration.
+    /// `[spawn] exit_when_idle`, carried with the limits: whether the peers
+    /// the `spawn` tool launches end their own session when their work is
+    /// done (`--exit-when-idle`). The default is `true`: a fire-and-forget
+    /// spawn that stands by forever would leak a process per spawn; the tool
+    /// call's own argument overrides it per launch. `agent-cli spawn` passes
+    /// the flag only when it is given, and `/spawn` always sets it.
     pub exit_when_idle: bool,
 }
 

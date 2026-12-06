@@ -44,7 +44,7 @@ agent-cli [--config <path>] <subcommand>
 | `--persona <path>` | Explicit persona file path |
 | `--group <id>` | Group this agent joins; detached children inherit it. Overrides the `[runtime] group` config key. See [Groups](#groups) |
 | `--auto-approve-tools` | Skip y/N approval for tool invocations |
-| `--exit-when-idle` | `serve`/`spawn`: end the session after the last queued input. Spawned peers get it by default (`[spawn] exit_when_idle`) |
+| `--exit-when-idle` | `serve`/`spawn`: end the session after the last queued input. `agent-cli spawn` launches its peer with it only when the flag is given; without it the peer keeps waiting for prompts. `[spawn] exit_when_idle` applies to the `spawn` tool, not to this command |
 
 `spawn` and `serve` accept the same options as `run` (`--name` / `--group` / `--provider` / `--model` / `--persona` / `--auto-approve-tools` / `--exit-when-idle`).
 

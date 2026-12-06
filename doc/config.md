@@ -388,7 +388,7 @@ How far an agent may go in creating agents of its own with the `spawn` tool (see
 |------|----|------|------|
 | `max_children` | integer | `4` | Live direct children one agent may have. A child that has exited frees its slot. `0` disables autonomous spawning |
 | `max_depth` | integer | `2` | Generations of tool-spawned agents: with `2`, a root spawns a child and that child spawns a grandchild, which may not spawn further. `0` disables autonomous spawning |
-| `exit_when_idle` | bool | `true` | Peers launched by `agent-cli spawn`, `/spawn` or the `spawn` tool end their own session once their queue is quiet (`--exit-when-idle`). Unlike the two keys above this applies to every spawn path, not only the tool; the tool's `exit_when_idle` argument overrides it per launch |
+| `exit_when_idle` | bool | `true` | Peers launched by the `spawn` tool end their own session once their queue is quiet (`--exit-when-idle`); the tool's `exit_when_idle` argument overrides it per launch. Like the two keys above it does not reach the other paths: `agent-cli spawn` launches its peer with `--exit-when-idle` only when the flag is given, and `/spawn` always sets it |
 
 ```toml
 [spawn]

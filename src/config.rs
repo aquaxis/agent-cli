@@ -840,11 +840,12 @@ pub struct SpawnConfig {
     /// 0 also disables autonomous spawning.
     #[serde(default = "default_max_depth")]
     pub max_depth: u32,
-    /// Whether the peers this configuration's `spawn` paths launch end their
-    /// own session when their work is done (`--exit-when-idle`). The default
-    /// is `true` — a fire-and-forget spawn that stands by forever would leak
-    /// a process per spawn — and the explicit tool argument and CLI flag can
-    /// still override it per launch.
+    /// Whether the peers the `spawn` tool launches end their own session when
+    /// their work is done (`--exit-when-idle`). The default is `true` — a
+    /// fire-and-forget spawn that stands by forever would leak a process per
+    /// spawn — and the tool call's own `exit_when_idle` argument can still
+    /// override it per launch. `agent-cli spawn` does not read it (its peer
+    /// gets the flag only when the flag is given) and `/spawn` always sets it.
     #[serde(default = "default_spawn_exit_when_idle")]
     pub exit_when_idle: bool,
 }

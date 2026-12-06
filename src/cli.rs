@@ -163,9 +163,9 @@ pub struct RunArgs {
 
     /// Serve mode: end the session when the work is done — after the last
     /// processed input, when no further input is queued. `agent-cli spawn`
-    /// and the `spawn` tool set this for the peers they launch by default;
-    /// without it a headless agent keeps waiting for the next prompt exactly
-    /// as before.
+    /// launches its peer with this only when the flag is given; without it
+    /// the peer keeps waiting for the next prompt. The `spawn` tool follows
+    /// `[spawn] exit_when_idle` (on by default) and `/spawn` always sets it.
     #[arg(long, global = true)]
     pub exit_when_idle: bool,
 }
