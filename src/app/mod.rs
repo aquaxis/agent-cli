@@ -66,8 +66,10 @@ fn raw_println(raw: bool, msg: &str) {
         let _ = std::io::stdout().write_all(out.as_bytes());
         let _ = std::io::stdout().write_all(b"\r\n");
         let _ = std::io::stdout().flush();
+        seam_note_line(msg);
     } else {
         println!("{}", msg);
+        seam_poison();
     }
 }
 
@@ -85,6 +87,7 @@ fn raw_print_str(raw: bool, msg: &str) {
         print!("{}", msg);
         let _ = std::io::stdout().flush();
     }
+    seam_poison();
 }
 
 /// Print a string to stderr, replacing LF with CR+LF, then append CR+LF.
@@ -98,8 +101,10 @@ fn raw_eprintln(raw: bool, msg: &str) {
         let _ = std::io::stderr().write_all(out.as_bytes());
         let _ = std::io::stderr().write_all(b"\r\n");
         let _ = std::io::stderr().flush();
+        seam_note_line(msg);
     } else {
         eprintln!("{}", msg);
+        seam_poison();
     }
 }
 
@@ -116,6 +121,7 @@ fn raw_eprint(raw: bool, msg: &str) {
     } else {
         eprint!("{}", msg);
     }
+    seam_poison();
 }
 
 /// Shared state referenced by REPL command handlers.
@@ -1451,9 +1457,11 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
     // `prompt_state` rather than inside it so the `select!` arm below can poll
     // it while the other arms still read the state.
     let mut shell_run: Option<crate::shell::ShellRun> = None;
-    // A `/send --ask` waiting for its peer's answer on a background task; its
-    // arm below prints the outcome (answer or the disambiguated failure).
-    let mut ask_run: Option<crate::tools::send_to::PeerAsk> = None;
+    // Every `/send --ask` waiting for its peer's answer on a background task;
+    // its arm below prints each outcome (answer or the disambiguated failure)
+    // as it arrives. A new ask joins the set: it never displaces one still
+    // pending, whose answer would otherwise be dropped with its receiver.
+    let mut pending_asks = crate::tools::send_to::PendingAsks::default();
     // The typed prompt's buffer stowed while a tool-approval prompt owns the
     // input line (R7.6): the mid-turn text the user typed is never dropped —
     // it is stowed here and unstowed when the approval is answered.
@@ -1755,30 +1763,26 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
             // own task, and this arm reports the outcome — the peer's answer
             // or the disambiguated failure — the moment it is known, without
             // holding the loop away from anything else you type meanwhile.
-            ask_outcome = async {
-                match ask_run.as_mut() {
-                    Some(run) => run.next().await,
-                    None => std::future::pending::<Option<std::result::Result<String, String>>>().await,
-                }
-            }, if ask_run.is_some() => {
+            (ask_peer, ask_outcome) = pending_asks.next(), if !pending_asks.is_empty() => {
                 // The outcome prints above the prompt block, never from the
                 // idle prompt's caret: clear the block (the peers' band
                 // included) first, or its rows are stranded above the line.
-                renderer.clear_block(&mut stdout, false);
+                // The surrender's hold keeps the prompt on its row below it.
+                let hold = renderer.surrender(&mut stdout);
                 match ask_outcome {
                     Some(Ok(text)) => {
-                        raw_println(true, &state.theme.out(Role::Info, &format!("[peer reply] {text}")));
+                        raw_println(true, &state.theme.out(Role::Info, &format!("[peer reply] {ask_peer}: {text}")));
                     }
                     Some(Err(why)) => {
-                        raw_eprintln(true, &state.theme.err(Role::Failure, &format!("[send] {why}")));
+                        raw_eprintln(true, &state.theme.err(Role::Failure, &format!("[send] {ask_peer}: {why}")));
                     }
                     // The runner is gone with nothing to say (its receiver was
-                    // dropped with the loop): treat it as the end of the ask.
+                    // dropped with the loop): treat it as the end of that ask.
+                    // `next` already took the finished ask out of the set.
                     None => {}
                 }
-                ask_run = None;
                 if !prompt_state.is_pending() {
-                    renderer.reset();
+                    renderer.reset_holding(hold);
                     render_prompt(&mut overlay, &mut renderer, &mut stdout, if prompt_state.is_awaiting_approval() { Role::Confirm } else { Role::PromptSymbol }, if prompt_state.is_awaiting_approval() { APPROVAL_PROMPT } else { PROMPT }, &state, &input_state).await;
                 }
             }
@@ -1799,10 +1803,12 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                 match notice {
                     Some(line) if zone_armed() => raw_eprintln(true, &line),
                     Some(line) => {
-                        renderer.clear_block(&mut stdout, false);
+                        // The surrender's hold keeps the prompt on its row:
+                        // freed rows the line does not refill become spare.
+                        let hold = renderer.surrender(&mut stdout);
                         raw_eprintln(true, &line);
                         if prompt_state.is_ready() || prompt_state.is_awaiting_approval() {
-                            renderer.reset();
+                            renderer.reset_holding(hold);
                             render_prompt(&mut overlay, &mut renderer, &mut stdout, if prompt_state.is_awaiting_approval() { Role::Confirm } else { Role::PromptSymbol }, if prompt_state.is_awaiting_approval() { APPROVAL_PROMPT } else { PROMPT }, &state, &input_state).await;
                         }
                     }
@@ -2303,7 +2309,11 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                                     }
 
                                     // Echo the submitted line, then move to next line
-                                    renderer.finish_line(&mut stdout, &state.theme, prompt_line_role(&line, state.shell.enabled), PROMPT, &line);
+                                    // The echo's hold: what the surrender freed
+                                    // above the prompt row net of the echo. A
+                                    // repaint with no turn starting hands it to
+                                    // `reset_holding` so the prompt keeps its row.
+                                    let echo_hold = renderer.finish_line(&mut stdout, &state.theme, prompt_line_role(&line, state.shell.enabled), PROMPT, &line);
 
                                     // Only a line typed here can be a shell
                                     // command: a peer's prompt never reaches
@@ -2318,6 +2328,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                                     }
                                     if matches!(classified, crate::shell::Line::ShellUsage) {
                                         raw_eprintln(true, &state.theme.err(Role::Info, "usage: !<command>  (runs it in the shell)"));
+                                        renderer.reset_holding(echo_hold);
                                         render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
                                         continue;
                                     }
@@ -2339,19 +2350,31 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                                             }
                                             CommandResult::Continue => {
                                                 // Redraw prompt after command
+                                                renderer.reset_holding(echo_hold);
                                                 render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
                                             }
                                             // The ask runs on its own task; the
                                             // dedicated select arm below prints the
-                                            // outcome when it arrives.
+                                            // outcome when it arrives. No turn
+                                            // starts and the prompt stays Ready, so
+                                            // the prompt (and the peers' band that
+                                            // `finish_line` surrendered with it)
+                                            // repaints now, below the echo and the
+                                            // `[send] asked …` line, exactly like
+                                            // `Continue` — left to the idle beat,
+                                            // the band and the prompt were gone for
+                                            // up to a beat (~1.05 s).
                                             CommandResult::SpawnedAsk(run) => {
-                                                ask_run = Some(run);
+                                                pending_asks.push(run);
+                                                renderer.reset_holding(echo_hold);
+                                                render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
                                             }
                                         }
                                         continue;
                                     }
                                     if trimmed.is_empty() {
                                         // Blank line: just redraw prompt
+                                        renderer.reset_holding(echo_hold);
                                         render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
                                         continue;
                                     }
@@ -2468,10 +2491,10 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                         Role::Info
                     };
                     let msg = format!("[clip] {}", outcome.message());
-                    renderer.clear_block(&mut stdout, false);
+                    let hold = renderer.surrender(&mut stdout);
                     raw_eprintln(true, &state.theme.err(role, &msg));
                     if !prompt_state.is_pending() {
-                        renderer.reset();
+                        renderer.reset_holding(hold);
                         render_prompt(
                             &mut overlay,
                             &mut renderer,
@@ -4879,6 +4902,76 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_command_that_starts_no_turn_repaints_the_prompt_and_band_at_once() {
+        // `finish_line` surrenders the whole tracked region (the peers' band
+        // included) to echo the submitted line. A slash command that starts
+        // no turn leaves the loop Ready, so its dispatch arm must repaint the
+        // prompt itself: the idle beat only notices the emptied `peer_face`
+        // on its next seventh tick, and until then the band and the prompt
+        // are gone (the live `/send --ask` gap). `Continue` always did;
+        // `SpawnedAsk` stored the runner and painted nothing. Bound on the
+        // shipped source (a live render sequence is not asserted: the zone
+        // flag is process-global and parallel tests arm it).
+        let src = include_str!("mod.rs");
+        let dispatch = src
+            .find("match handle_repl_command(rest, &input_tx, &state, true).await {")
+            .expect("the raw loop's slash dispatch");
+        let arm_body = |pat: &str| -> &str {
+            let start = dispatch + src[dispatch..].find(pat).expect("the dispatch arm");
+            let end = start
+                + src[start..]
+                    .find("\n                                            }")
+                    .expect("the arm's closing brace");
+            &src[start..end]
+        };
+        let ask = arm_body("CommandResult::SpawnedAsk(run) => {");
+        assert!(
+            ask.contains("pending_asks.push(run);"),
+            "the bound slice is the SpawnedAsk arm, and it adds the ask to the \
+             pending set rather than replacing a single slot"
+        );
+        assert!(
+            !ask.contains("= Some(run)"),
+            "a new ask never displaces one still pending"
+        );
+        assert!(
+            ask.contains("render_prompt("),
+            "a spawned ask leaves the prompt Ready: the prompt and band repaint at once"
+        );
+        assert!(
+            !ask.contains("renderer.reset()") && !ask.contains("zone_arm("),
+            "no turn starts: no reset (finish_line already re-zeroed the region) and no zone arm"
+        );
+        let cont = arm_body("CommandResult::Continue => {");
+        assert!(
+            cont.contains("render_prompt("),
+            "Continue repaints as shipped"
+        );
+        // The ask's outcome lands above the repainted band with the notice
+        // pattern: clear (surrendering the spare rows — `surrender` runs
+        // `clear_block(false)`), print, reset (holding the prompt's row),
+        // render.
+        let outcome = src
+            .find("pending_asks.next(), if !pending_asks.is_empty() => {")
+            .expect("the ask outcome arm");
+        let body = &src[outcome
+            ..outcome
+                + src[outcome..]
+                    .find("// `next` already took the finished ask")
+                    .unwrap()
+                + 400];
+        let clear = body
+            .find("renderer.surrender(&mut stdout);")
+            .expect("the outcome surrenders the region first");
+        let print = body.find("[peer reply]").expect("then prints");
+        let reset = body
+            .find("renderer.reset_holding(hold);")
+            .expect("then resets");
+        let render = body.find("render_prompt(").expect("then renders");
+        assert!(clear < print && print < reset && reset < render);
+    }
+
+    #[test]
     fn an_idle_info_is_a_notice_for_the_input_loop() {
         // A peer's report lands while the prompt sits idle: printed by the
         // display task, its CRLF scrolls the tracked block behind the
@@ -4958,12 +5051,19 @@ mod tests {
         // parallel tests arm).
         let src = include_str!("mod.rs");
         for (start, line) in [
-            ("ask_outcome = async {", "[peer reply]"),
-            ("notice = async {", "raw_eprintln(true, &line);"),
+            // The ask arm binds its outcome from the pending set in its
+            // pattern, so the arm is told by that pattern, not by an
+            // `async` block of its own.
+            ("(ask_peer, ask_outcome) = pending_asks.next(), if", "[peer reply]"),
+            // The zone-armed arm prints without a surrender (the armed zone
+            // owns the screen), so the print is the one that follows the
+            // surrender.
+            ("Some(line) => {\n                        // The surrender's hold keeps the prompt on its row:", "raw_eprintln(true, &line);"),
         ] {
             let arm = src.find(start).expect("the arm");
             let print = arm + src[arm..].find(line).expect("the arm's print");
-            let clear = src[arm..print].find("renderer.clear_block(&mut stdout, false);");
+            // `surrender` is `clear_block(false)` plus the hold's bookkeeping.
+            let clear = src[arm..print].find("renderer.surrender(&mut stdout);");
             assert!(
                 clear.is_some(),
                 "{start}: the block is cleared before {line}"
@@ -5324,6 +5424,255 @@ mod tests {
         assert_eq!(spare_after_clear(true, 3), 3, "render keeps the spare");
         assert_eq!(spare_after_clear(true, 0), 0);
         assert_eq!(spare_after_clear(false, 3), 0, "surrender absorbs it");
+    }
+
+    /// Replays a surrendering print at rest through the shipped pure helpers
+    /// and returns `(old prompt row, new prompt row, spare after the render,
+    /// top of the next surrender's climb)`, rows counted from the top of the
+    /// owned blank rows (the row the surrender's climb lands on, where the
+    /// print starts). Before: `spare` blank rows, `peers` band rows, `hint`
+    /// rows above the span, the prompt on the row after them, the input
+    /// wrapped `wrapped` rows below it with the cursor there. The print takes
+    /// `printed` rows; the render paints `new_peers` band rows and no hint.
+    fn replay_surrender(
+        spare: u16,
+        peers: u16,
+        hint: u16,
+        wrapped: u16,
+        printed: u16,
+        new_peers: u16,
+    ) -> (u16, u16, u16, u16) {
+        let old_prompt = spare + peers + hint;
+        // `surrender`: the freed rows, then `clear_block(false)` climbs from
+        // the cursor (prompt row + wrapped) to row 0.
+        let freed = surrender_freed(peers, hint, spare);
+        let cursor_row = hint + wrapped;
+        assert_eq!(
+            old_prompt + wrapped - clear_climb(false, peers, cursor_row, spare),
+            0,
+            "the surrender climbs to the top of the owned rows, no further"
+        );
+        // The print, then `reset_holding`: the seed is `hint_rows`.
+        let at = printed;
+        let seed = anchor_hold(freed, u64::from(printed));
+        // `render`: `old_above = peer_rows + hint_rows` = the seed; its own
+        // `clear_block(true)` climbs nothing (both erase counters are zero).
+        assert_eq!(clear_climb(true, 0, 0, 0), 0);
+        let (down, up) = hint_anchor(seed, new_peers, 0);
+        assert_eq!(up, 0, "a fresh region owns no spare to climb over");
+        let spare_after = spare_after_anchor(seed, new_peers, 0);
+        let new_prompt = at + down + new_peers;
+        // The next surrender climbs the band, the cursor's rows and the spare.
+        let next_top = new_prompt + wrapped - clear_climb(false, new_peers, wrapped, spare_after);
+        (old_prompt, new_prompt, spare_after, next_top)
+    }
+
+    #[test]
+    fn a_surrendering_print_that_frees_more_than_it_fills_holds_the_prompt_row() {
+        // The live defect: one spare row from an earlier shrink, a 2-row band
+        // shrinking to 1 in the same beat a 1-row notice lands. The surrender
+        // frees 3 rows above the prompt, the notice refills 1 and the new band
+        // 1: the prompt must stay on its row and the leftover row become spare
+        // (shipped: the whole block sat one row higher).
+        let (old, new, spare, next_top) = replay_surrender(1, 2, 0, 0, 1, 1);
+        assert_eq!(new, old, "the prompt holds its row");
+        assert_eq!(spare, 1, "the unfilled freed row is owned spare");
+        assert_eq!(next_top, 1, "the next erase stops right below the notice");
+        // Two shrinks piled up spare rows before the notice.
+        let (old, new, spare, next_top) = replay_surrender(2, 1, 0, 0, 1, 1);
+        assert_eq!((new, spare, next_top), (old, 1, 1));
+        // A hint row and a wrapped input count right: the hint row is freed,
+        // the wrapped rows below the prompt row are not.
+        let (old, new, spare, next_top) = replay_surrender(1, 2, 1, 2, 1, 2);
+        assert_eq!((new, spare, next_top), (old, 1, 1));
+        // The whole envelope: freed beyond printed + the new band always
+        // holds the row exactly, and the next erase never climbs into what
+        // was printed (or the log above it).
+        for spare in 0..4 {
+            for peers in 0..4 {
+                for hint in 0..2 {
+                    for printed in 1..5 {
+                        for new_peers in 0..4 {
+                            let freed = spare + peers + hint;
+                            let (old, new, sp, top) =
+                                replay_surrender(spare, peers, hint, 1, printed, new_peers);
+                            assert_eq!(top, printed, "the next erase stops below the print");
+                            if freed > printed + new_peers {
+                                assert_eq!(
+                                    new, old,
+                                    "held: {spare} {peers} {hint} {printed} {new_peers}"
+                                );
+                                assert_eq!(sp, freed - printed - new_peers);
+                            } else {
+                                assert_eq!(sp, 0, "nothing to hold: no spare");
+                                assert_eq!(new, printed + new_peers, "the block grows downward");
+                                assert!(new >= old, "never above its old row");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_surrendering_print_that_fills_the_freed_rows_grows_the_block_downward() {
+        // Freed ≤ printed + new band: no move down, nothing recorded spare.
+        // 1 band row freed, a 1-row notice, the band still 1 row: the prompt
+        // goes one row lower (the notice took a row), exactly as shipped.
+        let (old, new, spare, _) = replay_surrender(0, 1, 0, 0, 1, 1);
+        assert_eq!((old, new, spare), (1, 2, 0));
+        // The seed itself: what the print did not refill, saturating, and
+        // nothing at all for a print the seam could not measure (poisoned).
+        assert_eq!(anchor_hold(3, 1), 2);
+        assert_eq!(anchor_hold(3, 3), 0);
+        assert_eq!(anchor_hold(1, 4), 0);
+        assert_eq!(
+            anchor_hold(5, 1 << 32),
+            0,
+            "an unmeasured print holds nothing"
+        );
+        assert_eq!(anchor_hold(5, u64::from(u16::MAX) + 1), 0);
+        assert_eq!(surrender_freed(2, 1, 3), 6);
+        assert!(
+            surrender_freed(2, 1, 3) <= clear_climb(false, 2, 1 + 2, 3),
+            "the input's wrapped rows are climbed but not freed above the prompt"
+        );
+    }
+
+    #[test]
+    fn printed_rows_counts_the_rows_a_line_really_occupies() {
+        assert_eq!(printed_rows("", 80), Some(1), "an empty line is one row");
+        assert_eq!(printed_rows("[info] hi", 80), Some(1));
+        assert_eq!(
+            printed_rows(&"x".repeat(80), 80),
+            Some(1),
+            "exactly the width"
+        );
+        assert_eq!(printed_rows(&"x".repeat(81), 80), Some(2), "wraps");
+        assert_eq!(printed_rows(&"x".repeat(160), 80), Some(2));
+        assert_eq!(printed_rows("a\nb", 80), Some(2), "an embedded newline");
+        assert_eq!(printed_rows("a\n\nb", 80), Some(3));
+        assert_eq!(
+            printed_rows(&"界".repeat(41), 80),
+            Some(2),
+            "wide characters count 2"
+        );
+        assert_eq!(
+            printed_rows(&crate::theme::paint(Role::Info, &"x".repeat(80)), 80),
+            Some(1),
+            "the styling adds no columns"
+        );
+        assert_eq!(printed_rows("a\tb", 80), None, "a tab is not measurable");
+        assert_eq!(
+            printed_rows("a\rb", 80),
+            None,
+            "a bare CR is not measurable"
+        );
+        assert_eq!(printed_rows("x", 0), Some(1));
+    }
+
+    #[test]
+    fn every_surrendering_print_at_rest_holds_the_prompt_row() {
+        // The notice, the ask's outcome and the `[clip]` line surrender the
+        // region and repaint the prompt with no turn starting and no zone
+        // hand-off: each must go through the shared hold (`surrender` before
+        // the print, `reset_holding` before the repaint), never the bare
+        // clear/reset pair that let the prompt climb. Bound on the shipped
+        // source (a live render sequence reads the process-global zone flag
+        // parallel tests arm).
+        let src = include_str!("mod.rs");
+        let tests = src.find("#[cfg(test)]").expect("the tests module");
+        let live = &src[..tests];
+        for (start, print) in [
+            (
+                "pending_asks.next(), if !pending_asks.is_empty() => {",
+                "[peer reply]",
+            ),
+            (
+                "}, if notice_rx.is_some() && !overlay.is_active() => {",
+                "raw_eprintln(true, &line);",
+            ),
+            (
+                "if let Some(outcome) = copied {",
+                "raw_eprintln(true, &state.theme.err(role, &msg));",
+            ),
+        ] {
+            let arm = live.find(start).expect("the arm");
+            let print_at = arm + live[arm..].find(print).expect("the arm's print");
+            let render_at = print_at
+                + live[print_at..]
+                    .find("render_prompt(")
+                    .expect("the repaint");
+            let before = &live[arm..print_at];
+            let after = &live[print_at..render_at];
+            assert!(
+                before.contains("let hold = renderer.surrender(&mut stdout);"),
+                "{start}: surrender"
+            );
+            assert!(
+                !before.contains("renderer.clear_block("),
+                "{start}: no bare clear"
+            );
+            assert!(
+                after.contains("renderer.reset_holding(hold);"),
+                "{start}: held reset"
+            );
+            assert!(
+                !after.contains("renderer.reset();"),
+                "{start}: no bare reset"
+            );
+        }
+        // The submit echo: its hold reaches every repaint that starts no turn
+        // (a slash command's `Continue` and `SpawnedAsk`, a blank line, the
+        // `!` usage line), and not the paths whose turn arms the zone.
+        let submit = live
+            .find("let echo_hold = renderer.finish_line(")
+            .expect("the submit echo keeps its hold");
+        let dispatch =
+            &live[submit..submit + live[submit..].find("KeyAction::ClearLine =>").unwrap()];
+        for arm in [
+            "CommandResult::Continue => {",
+            "CommandResult::SpawnedAsk(run) => {",
+            "// Blank line: just redraw prompt",
+            "usage: !<command>",
+        ] {
+            let at = dispatch.find(arm).expect("the arm");
+            let render = at + dispatch[at..].find("render_prompt(").unwrap();
+            assert!(
+                dispatch[at..render].contains("renderer.reset_holding(echo_hold);"),
+                "{arm}: the echo's hold"
+            );
+        }
+        for arm in ["CommandResult::SubmittedPrompt => {", "prompt_state = PromptState::Pending;\n                                    // The four-region"] {
+            let at = dispatch.find(arm).expect("the turn arm");
+            let render = at + dispatch[at..].find("render_prompt(").unwrap();
+            assert!(!dispatch[at..render].contains("reset_holding"), "a turn drops the hold");
+        }
+        // The renderer half: the armed zone holds nothing, and the seam
+        // counts what the raw print helpers put on the live screen.
+        let prompt = include_str!("prompt.rs");
+        let surrender = &prompt[prompt.find("pub(super) fn surrender(").unwrap()..];
+        assert!(surrender[..400].contains("let freed = if zone_armed() {\n            0"));
+        let holding = &prompt[prompt.find("pub(super) fn reset_holding(").unwrap()..];
+        assert!(holding[..300]
+            .contains("if !zone_armed() {\n            self.hint_rows = anchor_hold("));
+        for helper in ["fn raw_println(", "fn raw_eprintln("] {
+            let at = live.find(helper).unwrap();
+            let body = &live[at..at + live[at..].find("\n}\n").unwrap()];
+            assert!(
+                body.contains("seam_note_line(msg);"),
+                "{helper} counts its rows"
+            );
+        }
+        for helper in ["fn raw_print_str(", "fn raw_eprint("] {
+            let at = live.find(helper).unwrap();
+            let body = &live[at..at + live[at..].find("\n}\n").unwrap()];
+            assert!(
+                body.contains("seam_poison();"),
+                "{helper}: a partial line is unmeasured"
+            );
+        }
     }
 
     #[test]

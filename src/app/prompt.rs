@@ -128,6 +128,42 @@ impl PromptRenderer {
         self.peer_face.clear();
     }
 
+    /// Surrender the tracked region for an out-of-band print at rest (a
+    /// notice, an ask's outcome, a `[clip]` line) and remember where the
+    /// prompt stood. `clear_block(false)` climbs over the owned blank rows,
+    /// the band and the rows above the prompt span, so the next print lands
+    /// right below the log; the returned [`Hold`] carries how many rows that
+    /// freed above the prompt row, and [`Self::reset_holding`] turns what the
+    /// print did not refill into an anchor for the next render. Armed, the
+    /// zone owns the screen: nothing was freed.
+    pub(super) fn surrender(&mut self, stdout: &mut std::io::Stdout) -> Hold {
+        let freed = if zone_armed() {
+            0
+        } else {
+            surrender_freed(self.peer_rows, self.hint_rows, self.spare_rows)
+        };
+        self.clear_block(stdout, false);
+        Hold {
+            freed,
+            mark: seam_rows(),
+        }
+    }
+
+    /// `reset` after a surrendering print, keeping the prompt on its row:
+    /// the rows `hold` freed that the print (counted by the raw print seam
+    /// since the surrender) did not refill are seeded as the anchor's "old
+    /// above" (`hint_rows`, which feeds `render`'s shrink anchor but never
+    /// the erase — `clear_climb` reads `peer_rows + cursor_row`, both zero
+    /// here). The next render then moves down by what remains beyond its own
+    /// band and records it as spare, exactly as a shrink at rest does; a
+    /// band at least that tall grows downward as before. Armed, plain reset.
+    pub(super) fn reset_holding(&mut self, hold: Hold) {
+        self.reset();
+        if !zone_armed() {
+            self.hint_rows = anchor_hold(hold.freed, seam_rows().wrapping_sub(hold.mark));
+        }
+    }
+
     pub(super) fn terminal_width() -> usize {
         terminal::size()
             .map(|(w, _)| w as usize)
@@ -183,7 +219,11 @@ impl PromptRenderer {
     /// Finalize a submitted line: clear the in-progress (cursor-positioned)
     /// render, then re-emit `prompt` + the submitted `line` as a static, fully
     /// visible line followed by a newline — like a normal shell echoing input on
-    /// Enter. Leaves the cursor at column 0 of a fresh line.
+    /// Enter. Leaves the cursor at column 0 of a fresh line. Returns the
+    /// surrender's [`Hold`] net of the echo's rows: a caller that repaints the
+    /// prompt with no turn starting (a slash command, a blank line) hands it
+    /// to [`Self::reset_holding`] so the prompt keeps its row; a caller that
+    /// starts a turn drops it.
     pub(super) fn finish_line(
         &mut self,
         stdout: &mut std::io::Stdout,
@@ -191,7 +231,7 @@ impl PromptRenderer {
         prompt_role: Role,
         prompt: &str,
         line: &str,
-    ) {
+    ) -> Hold {
         use crossterm::style::Print;
         // The armed zone: the echo belongs to the record and the beat
         // surfaces it — writing here would cut into or scroll the standing
@@ -201,12 +241,12 @@ impl PromptRenderer {
             let styled_prompt = theme.out(prompt_role, prompt);
             let styled_line = theme.out(Role::InputText, line);
             crate::scroll::record_line(&format!("{styled_prompt}{styled_line}"));
-            return;
+            return Hold::NONE;
         }
         // Remove the interactive render (cursor may be mid-line) before echoing.
         // The region is surrendered here: the spare rows are absorbed, so the
         // echo lands directly below the log.
-        self.clear_block(stdout, false);
+        let mut hold = self.surrender(stdout);
         let styled_prompt = theme.out(prompt_role, prompt);
         let styled_line = theme.out(Role::InputText, line);
         // The echo is what stays on screen — the block being edited is not.
@@ -217,6 +257,14 @@ impl PromptRenderer {
         let _ = stdout.execute(Print("\r\n"));
         self.cursor_row = 0;
         let _ = stdout.flush();
+        // The echo bypasses the seam, so its rows come off the hold here; an
+        // echo whose rows cannot be measured (a control character) holds
+        // nothing.
+        hold.freed = match printed_rows(&format!("{prompt}{line}"), Self::terminal_width()) {
+            Some(rows) => anchor_hold(hold.freed, u64::from(rows)),
+            None => 0,
+        };
+        hold
     }
 
     /// Render `prompt` + the editor buffer, wrapping correctly and positioning the
@@ -441,4 +489,92 @@ pub(super) fn spare_after_anchor(old_above: u16, new_above: u16, spare: u16) -> 
     } else {
         spare - (new_above - old_above).min(spare)
     }
+}
+
+/// What a surrendering print at rest freed above the prompt row, and where
+/// the raw print seam's row count stood right after the surrender (see
+/// [`PromptRenderer::surrender`] and [`PromptRenderer::reset_holding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Hold {
+    pub(super) freed: u16,
+    pub(super) mark: u64,
+}
+
+impl Hold {
+    /// Nothing freed: the armed zone's surrender, or a caller with no hold.
+    pub(super) const NONE: Hold = Hold { freed: 0, mark: 0 };
+}
+
+/// Rows a surrendering `clear_block(false)` frees above the prompt's first
+/// row: the owned blank rows, the band and the rows the last render placed
+/// between them and the span (elapsed row, marker, hint — `hint_rows`). The
+/// climb itself (`clear_climb`) also counts the input's wrapped rows down to
+/// the cursor via `cursor_row`, but those stand at or below the prompt row
+/// and are not freed above it. Pure, paired with [`clear_climb`].
+pub(super) fn surrender_freed(peer_rows: u16, hint_rows: u16, spare: u16) -> u16 {
+    peer_rows.saturating_add(hint_rows).saturating_add(spare)
+}
+
+/// The anchor seed after a surrendering print: the freed rows the print did
+/// not refill. Seeded as the next render's `old_above`, `hint_anchor` moves
+/// down by whatever exceeds the new block-above height (the prompt keeps its
+/// row, the remainder becomes spare) and moves nothing when the new band is
+/// at least as tall (the block grows downward). A print the seam could not
+/// measure (`printed` beyond `u16::MAX`, the poison) holds nothing: an
+/// undercounted print would sink the block below its old row and record
+/// spare rows the screen does not have. Pure.
+pub(super) fn anchor_hold(freed: u16, printed: u64) -> u16 {
+    match u16::try_from(printed) {
+        Ok(printed) => freed.saturating_sub(printed),
+        Err(_) => 0,
+    }
+}
+
+/// Physical rows `msg` occupies when printed from column 0 followed by
+/// CR+LF on a terminal `width` columns wide, with each `\n` turned into
+/// CR+LF (the raw print seam's own rewriting): every line takes at least one
+/// row and wraps at the width. The SGR styling adds no columns. `None` when
+/// the text carries another control character (a bare CR, a tab, a cursor
+/// escape), whose effect on the rows is not knowable here. Pure.
+pub(super) fn printed_rows(msg: &str, width: usize) -> Option<u16> {
+    let width = width.max(1);
+    let plain = crate::theme::strip_sgr(msg);
+    let mut rows = 0u32;
+    for seg in plain.split('\n') {
+        if seg.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        let cols = crate::editor::str_display_width(seg);
+        rows += cols.div_ceil(width).max(1) as u32;
+    }
+    u16::try_from(rows).ok()
+}
+
+/// The raw print seam's running count of physical rows it advanced the live
+/// screen by. `raw_println` / `raw_eprintln` add each line's measured rows;
+/// a print the seam cannot measure (a partial line, an unmeasurable line)
+/// adds [`SEAM_POISON`], so any hold spanning it reads as unknown.
+static SEAM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Added to [`SEAM_ROWS`] by an unmeasurable print: a delta past `u16::MAX`
+/// makes [`anchor_hold`] hold nothing.
+const SEAM_POISON: u64 = 1 << 32;
+
+/// The seam's row count now (compared with a [`Hold`]'s mark).
+pub(super) fn seam_rows() -> u64 {
+    SEAM_ROWS.load(Ordering::SeqCst)
+}
+
+/// Count a complete line the seam just put on the live screen.
+pub(super) fn seam_note_line(msg: &str) {
+    let add = printed_rows(msg, PromptRenderer::terminal_width())
+        .map(u64::from)
+        .unwrap_or(SEAM_POISON);
+    SEAM_ROWS.fetch_add(add, Ordering::SeqCst);
+}
+
+/// Mark the count unknown: a partial line moved the cursor by an amount the
+/// seam does not track.
+pub(super) fn seam_poison() {
+    SEAM_ROWS.fetch_add(SEAM_POISON, Ordering::SeqCst);
 }

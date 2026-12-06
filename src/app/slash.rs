@@ -389,8 +389,14 @@ pub(super) async fn handle_repl_command(
         }
         "list" => list_peers(&state.registry_dir, raw_mode),
         "send" => {
-            if let CommandResult::SpawnedAsk(ask) =
-                send_to_peer(arg, &state.registry_dir, raw_mode).await
+            if let CommandResult::SpawnedAsk(ask) = send_to_peer(
+                arg,
+                &state.registry_dir,
+                &state.id,
+                state.name.as_deref(),
+                raw_mode,
+            )
+            .await
             {
                 return CommandResult::SpawnedAsk(ask);
             }
@@ -669,7 +675,32 @@ pub(super) fn resolve_option_token(tok: &str) -> std::result::Result<Delivery, S
     }
 }
 
-pub(super) async fn send_to_peer(arg: &str, registry_dir: &Path, raw_mode: bool) -> CommandResult {
+/// The prompt `/send` delivers: always from this session (`own_id`, and its
+/// display name when it has one), never from the peer it is addressed to —
+/// the target would otherwise see the message as sent by itself.
+pub(super) fn send_prompt_message(
+    own_id: &crate::id::AgentId,
+    own_name: Option<&str>,
+    text: String,
+) -> crate::ipc::IpcMessage {
+    crate::ipc::IpcMessage::Prompt {
+        from: own_id.clone(),
+        from_name: own_name.map(str::to_string),
+        text,
+        reply_to: None,
+    }
+}
+
+/// `/send <peer> [--prompt|--report|--ask] <text>`. Every delivery goes out
+/// with `own_id` (this session) as its sender; the resolved target only
+/// supplies the socket and the name in the confirmation.
+pub(super) async fn send_to_peer(
+    arg: &str,
+    registry_dir: &Path,
+    own_id: &crate::id::AgentId,
+    own_name: Option<&str>,
+    raw_mode: bool,
+) -> CommandResult {
     let (delivery, peer_name, text) = match parse_send_args(arg) {
         Ok(parsed) => parsed,
         Err(why) => {
@@ -680,12 +711,7 @@ pub(super) async fn send_to_peer(arg: &str, registry_dir: &Path, raw_mode: bool)
     match crate::ipc::registry::resolve_peer(registry_dir, &peer_name) {
         Ok(p) => match delivery {
             Delivery::Prompt => {
-                let msg = crate::ipc::IpcMessage::Prompt {
-                    from: p.id.clone(),
-                    from_name: None,
-                    text,
-                    reply_to: None,
-                };
+                let msg = send_prompt_message(own_id, own_name, text);
                 if let Err(e) = crate::ipc::client::send(&p.socket, &msg).await {
                     raw_eprintln(raw_mode, &format!("[error] {e}"));
                 } else {
@@ -694,7 +720,7 @@ pub(super) async fn send_to_peer(arg: &str, registry_dir: &Path, raw_mode: bool)
                 CommandResult::Continue
             }
             Delivery::Report => {
-                match crate::tools::send_to::deliver_report(&p.id, registry_dir, &peer_name, &text)
+                match crate::tools::send_to::deliver_report(own_id, registry_dir, &peer_name, &text)
                     .await
                 {
                     Ok(outcome) => raw_println(raw_mode, &outcome),
@@ -707,7 +733,7 @@ pub(super) async fn send_to_peer(arg: &str, registry_dir: &Path, raw_mode: bool)
             // when it arrives, so a slow peer cannot hold the prompt hostage.
             Delivery::Ask => {
                 let ask = crate::tools::send_to::PeerAsk::spawn(
-                    &p.id,
+                    own_id,
                     registry_dir.to_path_buf(),
                     peer_name,
                     text,
@@ -811,25 +837,248 @@ pub(super) fn peer_summary(arg: &str, registry_dir: &Path, raw_mode: bool) {
     }
     match crate::ipc::registry::resolve_peer(registry_dir, key) {
         Ok(e) => {
-            println!(
-                "[{}] name={} provider={} model={}",
-                e.id,
-                e.name.unwrap_or_else(|| "-".into()),
-                e.provider,
-                e.model
+            // Through the raw seam like every REPL line: CR+LF in raw mode,
+            // and the rows are counted for the prompt's hold.
+            raw_println(
+                raw_mode,
+                &format!(
+                    "[{}] name={} provider={} model={}",
+                    e.id,
+                    e.name.unwrap_or_else(|| "-".into()),
+                    e.provider,
+                    e.model
+                ),
             );
             if let Some(p) = &e.persona {
-                println!("role        : {}", p.role);
+                raw_println(raw_mode, &format!("role        : {}", p.role));
                 if !p.skills.is_empty() {
-                    println!("skills      : {}", p.skills.join(", "));
+                    raw_println(raw_mode, &format!("skills      : {}", p.skills.join(", ")));
                 }
                 if let Some(d) = &p.description {
-                    println!("description : {d}");
+                    raw_println(raw_mode, &format!("description : {d}"));
                 }
             } else {
-                println!("(no persona summary)");
+                raw_println(raw_mode, "(no persona summary)");
             }
         }
         Err(e) => raw_eprintln(raw_mode, &format!("[error] {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Task 22 pins: every `/send` delivery leaves with this session's own
+    //! id as its sender. The resolved peer supplies the socket and the name
+    //! in the confirmation — never the `from` field, which the target would
+    //! otherwise read as its own message. The first pin exercises the shipped
+    //! builder, the second the report and the ask on the wire (a mock peer
+    //! sees this session's id as the sender of both), and the third bounds
+    //! the source so a revert to `p.id` (or to building the message by hand
+    //! with the peer's id) cannot pass silently.
+    use super::*;
+
+    #[test]
+    fn send_prompt_message_is_sent_by_this_session() {
+        // The prompt message: the sender is `own_id` and its display name, and
+        // no reply socket (a fire-and-forget `/send`, never an ask).
+        let own_id = AgentId::new();
+        let msg = send_prompt_message(
+            &own_id,
+            Some("parent"),
+            "what did the build say?".to_string(),
+        );
+        match msg {
+            crate::ipc::IpcMessage::Prompt {
+                from,
+                from_name,
+                text,
+                reply_to,
+            } => {
+                assert_eq!(from, own_id, "the prompt is sent by this session");
+                assert_eq!(from_name.as_deref(), Some("parent"));
+                assert_eq!(text, "what did the build say?");
+                assert_eq!(reply_to, None, "a plain /send expects no answer");
+            }
+            other => panic!("send_prompt_message built {other:?}, not a Prompt"),
+        }
+        // No name to show: the message still leaves with this session's id.
+        let msg = send_prompt_message(&own_id, None, "ping".to_string());
+        match msg {
+            crate::ipc::IpcMessage::Prompt {
+                from, from_name, ..
+            } => {
+                assert_eq!(from, own_id);
+                assert_eq!(from_name, None);
+            }
+            other => panic!("send_prompt_message built {other:?}, not a Prompt"),
+        }
+    }
+
+    /// A headless peer standing in for the resolved target: it accepts every
+    /// message the `IpcServer` acknowledges (Prompt, Context) and records the
+    /// id each one claims as its sender, so a delivery that carried the
+    /// target's own id (the old `p.id` behaviour) is caught on the wire
+    /// rather than by reading the source.
+    async fn mock_peer(
+        registry_dir: &Path,
+        name: &str,
+    ) -> (
+        tokio::sync::mpsc::Receiver<crate::ipc::IpcMessage>,
+        crate::id::AgentId,
+    ) {
+        let id = AgentId::new();
+        let socket = registry_dir.join(format!("{}.sock", id.as_str()));
+        let mut server = crate::ipc::server::IpcServer::bind(socket.clone())
+            .await
+            .unwrap();
+        let rx = server.take_rx().unwrap();
+        // The server must outlive this helper: its `Drop` deletes the socket
+        // file, and `list_entries` prunes an entry whose socket is gone (the
+        // peer would not resolve). Leaked, not spawned: the accept loop needs
+        // no driving, and the TempDir removes the socket file at the end.
+        std::mem::forget(server);
+        let entry = crate::ipc::registry::RegistryEntry {
+            id: id.clone(),
+            name: Some(name.into()),
+            group: None,
+            pid: std::process::id(),
+            started_at: chrono::Utc::now(),
+            provider: "mock".into(),
+            model: "mock".into(),
+            socket,
+            persona: None,
+            ancestors: Vec::new(),
+            turn: None,
+        };
+        std::fs::write(
+            registry_dir.join(format!("{}.json", entry.id.as_str())),
+            serde_json::to_vec_pretty(&entry).unwrap(),
+        )
+        .unwrap();
+        (rx, id)
+    }
+
+    #[tokio::test]
+    async fn a_report_and_an_ask_reach_the_peer_named_as_this_session() {
+        // On the wire: the peer that receives a `/send --report` and a
+        // `/send --ask` must see this session's own id as the sender of both
+        // — the ask's reply socket (`reply_to`) is the ask's own business,
+        // but the `from` field is this session. The old code passed the
+        // resolved target's `p.id`, so the peer read its own message.
+        let dir = tempfile::TempDir::new().unwrap();
+        let registry_dir = dir.path().to_path_buf();
+        let (mut seen_rx, peer_id) = mock_peer(&registry_dir, "kid").await;
+        let own_id = AgentId::new();
+
+        // The report: fire-and-forget, the function returns once the peer
+        // has acked it. A report never hands a runner back.
+        match send_to_peer(
+            "kid --report the build is green",
+            &registry_dir,
+            &own_id,
+            Some("parent"),
+            false,
+        )
+        .await
+        {
+            CommandResult::Continue => {}
+            other => panic!("a report returned {other:?}, not Continue"),
+        }
+        // The ask: hands the runner back for the loop to poll.
+        let ask = match send_to_peer(
+            "kid --ask what did the build say?",
+            &registry_dir,
+            &own_id,
+            Some("parent"),
+            false,
+        )
+        .await
+        {
+            CommandResult::SpawnedAsk(run) => Some(run),
+            other => panic!("an ask returned {other:?}, not SpawnedAsk"),
+        };
+
+        // Both messages the peer saw, in arrival order: the Context (the
+        // report) first, then the Prompt (the ask) with its reply socket.
+        let report = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+            .await
+            .unwrap()
+            .expect("the peer saw the report");
+        let ask_msg = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.recv())
+            .await
+            .unwrap()
+            .expect("the peer saw the ask");
+        match (report, ask_msg) {
+            (
+                crate::ipc::IpcMessage::Context { from, text, .. },
+                crate::ipc::IpcMessage::Prompt {
+                    from: ask_from,
+                    reply_to,
+                    text: ask_text,
+                    ..
+                },
+            ) => {
+                assert_ne!(
+                    from, peer_id,
+                    "the report never carries the target's own id"
+                );
+                assert_eq!(from, own_id, "the report is sent by this session");
+                assert_eq!(text, "the build is green");
+                assert_ne!(ask_from, peer_id, "the ask never carries the target's id");
+                assert_eq!(ask_from, own_id, "the ask is sent by this session");
+                assert_eq!(ask_text, "what did the build say?");
+                assert!(reply_to.is_some(), "an ask carries its own reply socket");
+            }
+            (report, ask_msg) => {
+                panic!("the peer saw {report:?} then {ask_msg:?}, not a Context then a Prompt")
+            }
+        }
+
+        // The ask's outcome: the runner waits on its reply socket, and this
+        // test ends it by dropping the mock peer (the server's socket goes
+        // with it) — the outcome is the disambiguated failure, never a reply.
+        drop(ask);
+    }
+
+    #[test]
+    fn the_report_and_ask_arms_send_with_the_owners_id() {
+        // The report and the ask go out with `own_id` too: a revert to
+        // `p.id` (the resolved target) would send the report or the ask as
+        // if the peer had addressed itself. Bound on the shipped source.
+        let src = include_str!("slash.rs");
+        let send = src
+            .find("pub(super) async fn send_to_peer")
+            .expect("send_to_peer");
+        let report = send
+            + src[send..]
+                .find("Delivery::Report => {")
+                .expect("the report arm");
+        let ask = send + src[send..].find("Delivery::Ask => {").expect("the ask arm");
+        assert!(
+            src[report..ask].contains("deliver_report(own_id,"),
+            "the report leaves with this session's own id"
+        );
+        assert!(
+            src[ask..].contains("PeerAsk::spawn(\n                    own_id,"),
+            "the ask leaves with this session's own id"
+        );
+        // The prompt arm uses the builder, which the first pin already bound
+        // to `own_id`; building the message by hand with the peer's id here
+        // would leave the builder with no caller.
+        let prompt = send
+            + src[send..]
+                .find("Delivery::Prompt => {")
+                .expect("the prompt arm");
+        assert!(
+            src[prompt..report].contains("send_prompt_message(own_id, own_name, text)"),
+            "the prompt arm uses the owner-built message"
+        );
+        // And it is handed this session's id in the raw loop's dispatch.
+        let dispatch = src.find("send_to_peer(").expect("the dispatch call");
+        assert!(
+            src[dispatch..dispatch + 400]
+                .contains("&state.id,\n                state.name.as_deref(),"),
+            "the caller passes this session's id and display name"
+        );
     }
 }

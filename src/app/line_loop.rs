@@ -119,10 +119,12 @@ pub(super) async fn run_input_loop_line<R>(
                                 CommandResult::Continue => {}
                                 // No select arm here (line mode has no prompt
                                 // state to redraw through): the ask outcome is
-                                // waited for synchronously, out of band.
+                                // waited for synchronously, out of band. No
+                                // second ask can be typed while it waits, so
+                                // there is never more than one pending here.
                                 CommandResult::SpawnedAsk(mut run) => match run.next().await {
-                                    Some(Ok(text)) => println!("[peer reply] {text}"),
-                                    Some(Err(why)) => eprintln!("[error] {why}"),
+                                    Some(Ok(text)) => println!("[peer reply] {}: {text}", run.label()),
+                                    Some(Err(why)) => eprintln!("[error] {}: {why}", run.label()),
                                     None => {}
                                 },
                             }

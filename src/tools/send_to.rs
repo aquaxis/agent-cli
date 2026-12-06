@@ -218,12 +218,17 @@ pub(crate) async fn deliver_report(
 /// the call site and its result arrives on the channel, so an interactive
 /// caller can keep its own loop alive while the answer is on its way.
 pub(crate) struct PeerAsk {
+    /// The peer as the caller named it, so an outcome that arrives next to
+    /// other pending asks can say whose it is.
+    label: String,
     result_rx: tokio::sync::mpsc::Receiver<std::result::Result<String, String>>,
 }
 
 impl std::fmt::Debug for PeerAsk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PeerAsk").finish_non_exhaustive()
+        f.debug_struct("PeerAsk")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
     }
 }
 
@@ -239,6 +244,7 @@ impl PeerAsk {
     ) -> Self {
         let (result_tx, result_rx) = tokio::sync::mpsc::channel(1);
         let from_id = from_id.clone();
+        let label = peer_name.clone();
         tokio::spawn(async move {
             let result = ask_peer_once(&from_id, &registry_dir, &peer_name, &text).await;
             // The receiver is held by the caller's `next()` until it has the
@@ -246,7 +252,25 @@ impl PeerAsk {
             // result simply has nowhere to go — the ask is over either way.
             let _ = result_tx.send(result).await;
         });
-        Self { result_rx }
+        Self { label, result_rx }
+    }
+
+    /// An ask whose outcome arrives on `result_rx` — the seam the tests use
+    /// to stand in for the socket runner.
+    #[cfg(test)]
+    pub(crate) fn from_channel(
+        label: &str,
+        result_rx: tokio::sync::mpsc::Receiver<std::result::Result<String, String>>,
+    ) -> Self {
+        Self {
+            label: label.to_string(),
+            result_rx,
+        }
+    }
+
+    /// The peer as the caller named it.
+    pub(crate) fn label(&self) -> &str {
+        &self.label
     }
 
     /// The ask's outcome: the peer's answer on success, the (disambiguated)
@@ -254,6 +278,75 @@ impl PeerAsk {
     /// before the background task finished.
     pub(crate) async fn next(&mut self) -> Option<std::result::Result<String, String>> {
         self.result_rx.recv().await
+    }
+}
+
+/// Every `/send --ask` still waiting for its peer. An interactive loop holds
+/// one of these and polls [`PendingAsks::next`] in a single select arm, so a
+/// second ask never displaces the first: each outcome is yielded as it
+/// arrives, together with the label of the peer it came from.
+#[derive(Debug, Default)]
+pub(crate) struct PendingAsks {
+    asks: Vec<PeerAsk>,
+    /// An outcome already taken off a receiver, waiting for the caller's
+    /// next poll. Set when a poll wins a value and cleared as soon as it is
+    /// handed out, so a future dropped by a `select!` race cannot lose it.
+    taken: Option<(String, Option<std::result::Result<String, String>>)>,
+}
+
+impl PendingAsks {
+    pub(crate) fn push(&mut self, ask: PeerAsk) {
+        self.asks.push(ask);
+    }
+
+    /// Nothing left to wait for: no ask still pending and no outcome already
+    /// taken off a receiver but not yet handed out.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.asks.is_empty() && self.taken.is_none()
+    }
+
+    /// How many asks this holds, counting an outcome already taken off a
+    /// receiver but not yet handed out. Test-only: nothing outside the tests
+    /// counts the set — the loop arms its select on `is_empty`.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.asks.len() + usize::from(self.taken.is_some())
+    }
+
+    /// The next outcome of any pending ask, with its peer's label. The ask
+    /// that produced it is finished (its runner sends one value at most) and
+    /// leaves the set; `None` in the pair means that ask's runner went away
+    /// with nothing to say. With nothing pending this never resolves.
+    ///
+    /// Cancel-safe: a poll that takes an outcome off a receiver stores it
+    /// here first, so dropping the future in a lost `select!` race (another
+    /// arm won the same poll) leaves the outcome waiting for the next call
+    /// instead of losing it with the dropped return value.
+    pub(crate) async fn next(&mut self) -> (String, Option<std::result::Result<String, String>>) {
+        std::future::poll_fn(|cx| {
+            // An outcome already taken off a receiver on an earlier poll is
+            // delivered here first, and leaves; this is the only place a
+            // taken outcome leaves, so it is delivered exactly once.
+            if let Some(taken) = self.taken.take() {
+                return std::task::Poll::Ready(taken);
+            }
+            for i in 0..self.asks.len() {
+                if let std::task::Poll::Ready(outcome) = self.asks[i].result_rx.poll_recv(cx) {
+                    let ask = self.asks.remove(i);
+                    self.taken = Some((ask.label, outcome));
+                    // Return Pending here, not Ready: the caller may be a
+                    // `select!` that picks another arm on this very poll and
+                    // drops this future, taking a Ready return value with it.
+                    // The outcome stays in `taken` and is delivered by the
+                    // branch above on the next poll, which the wake-up
+                    // below asks for at once.
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
     }
 }
 
@@ -661,6 +754,87 @@ mod tests {
             .expect("the runner yields a result");
         assert!(result.is_ok(), "the mock replies, got: {result:?}");
         assert_eq!(result.unwrap(), "hello from peer".to_string());
+    }
+
+    #[tokio::test]
+    async fn pending_asks_deliver_every_outcome_with_its_peer() {
+        // Two asks pending at once: the second must not displace the first
+        // (a replaced single slot dropped the earlier receiver and its
+        // answer). Both outcomes arrive, in arrival order, each labelled.
+        let (tx_a, rx_a) = tokio::sync::mpsc::channel(1);
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel(1);
+        let mut pending = PendingAsks::default();
+        pending.push(PeerAsk::from_channel("kid-a", rx_a));
+        pending.push(PeerAsk::from_channel("kid-b", rx_b));
+        assert_eq!(pending.len(), 2);
+
+        tx_b.send(Ok("Hi from b".to_string())).await.unwrap();
+        tx_a.send(Err("timed out".to_string())).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), pending.next())
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), pending.next())
+            .await
+            .unwrap();
+        let mut got = vec![first, second];
+        got.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(
+            got,
+            vec![
+                ("kid-a".to_string(), Some(Err("timed out".to_string()))),
+                ("kid-b".to_string(), Some(Ok("Hi from b".to_string()))),
+            ]
+        );
+        assert!(pending.is_empty());
+
+        // A runner that goes away ends only its own ask.
+        let (tx_c, rx_c) = tokio::sync::mpsc::channel(1);
+        let (_tx_d, rx_d) = tokio::sync::mpsc::channel(1);
+        pending.push(PeerAsk::from_channel("kid-c", rx_c));
+        pending.push(PeerAsk::from_channel("kid-d", rx_d));
+        drop(tx_c);
+        let ended = tokio::time::timeout(Duration::from_secs(5), pending.next())
+            .await
+            .unwrap();
+        assert_eq!(ended, ("kid-c".to_string(), None));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.asks[0].label(), "kid-d");
+    }
+
+    #[tokio::test]
+    async fn a_lost_select_race_keeps_the_outcome_for_the_next_call() {
+        // `select!` polls every arm and runs the one it picks; the futures
+        // of the arms that lost the same poll are dropped. An arm whose
+        // future already took an outcome off a receiver must not lose it
+        // with the dropped return value: the next call delivers it.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut pending = PendingAsks::default();
+        pending.push(PeerAsk::from_channel("kid-a", rx));
+        tx.send(Ok("Hi from a".to_string())).await.unwrap();
+
+        // The losing poll: an arm's future is polled, takes the outcome off
+        // the receiver, and is then dropped because another arm won. The
+        // arm's poll is reproduced by hand so the loss is certain on every
+        // run: `select!` returns as soon as an earlier arm is Ready (with
+        // `biased;`) and would not poll this arm at all.
+        {
+            let mut fut = std::pin::pin!(pending.next());
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            // The value is already queued, so a single poll is enough.
+            let _ = std::future::Future::poll(fut.as_mut(), &mut cx);
+        }
+        assert!(
+            !pending.is_empty(),
+            "the taken outcome still counts as pending"
+        );
+
+        let (label, outcome) = tokio::time::timeout(Duration::from_secs(5), pending.next())
+            .await
+            .unwrap();
+        assert_eq!(label, "kid-a");
+        assert_eq!(outcome, Some(Ok("Hi from a".to_string())));
+        assert!(pending.is_empty());
     }
 
     #[tokio::test]
