@@ -70,6 +70,14 @@ impl CancelToken {
 /// turn was cancelled.
 const CANCELLED_TOOL_OUTPUT: &str = "cancelled by user";
 
+/// How long a `--exit-when-idle` agent keeps draining its queue after it has
+/// raised `stopping` for its quiet exit. It covers an input the IPC server
+/// accepted (and acked) just before the flag went up but that is still being
+/// handed over (conn task -> IPC channel -> forwarder -> the input queue: two
+/// in-process channel hops). Anything arriving in the window is served and the
+/// window starts again; the exit happens only after a window with no input.
+const QUIET_EXIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// One `Message::ToolResult` per tool call left unresolved by a cancellation.
 ///
 /// An assistant message carrying `tool_calls` must be followed by a matching
@@ -201,13 +209,13 @@ pub struct Agent {
     /// cancelled turn cannot strand the queue behind a state only a manually
     /// typed prompt would clear.
     pub stopping: Arc<AtomicBool>,
-    /// `--exit-when-idle` (headless). After a turn completes, an agent with
-    /// this set checks its input channel; when no input is queued (`try_recv`
-    /// finds the channel empty), the work is done — the loop ends instead of
-    /// waiting forever for the next prompt, and the owner's join (or the
-    /// peer's own process exit) follows. The shipped shutdown path (stopping
-    /// gate, drain, `finish_cancelled`) stays the only exit path: nothing
-    /// here raises a cancellation or skips a queued prompt.
+    /// `--exit-when-idle` (headless). After an input is processed, an agent
+    /// with this set checks its input channel; when no input is queued, the
+    /// work is done — it raises `stopping` (the IPC server then refuses new
+    /// prompts instead of acking them), serves whatever was accepted before
+    /// that, and ends its loop instead of waiting forever for the next prompt.
+    /// The owner's join (or the peer's own process exit) follows. Nothing here
+    /// raises a cancellation or skips a queued prompt.
     pub exit_when_idle: bool,
     /// Channel to send approval requests to the input loop. `None` means approval is not possible, so deny.
     pub approval_tx: Option<mpsc::Sender<ApprovalRequest>>,
@@ -227,7 +235,34 @@ impl Agent {
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Result<()> {
         let log = self.log.take();
-        while let Some(msg) = input_rx.recv().await {
+        // `--exit-when-idle`: set once the flagged agent has found its queue
+        // empty after an input and shut the IPC front door (`stopping`). From
+        // then on the loop only drains what was accepted before the door
+        // closed, then ends (see the quiet-check below the match).
+        let mut closing = false;
+        loop {
+            let msg = if closing {
+                match tokio::time::timeout(QUIET_EXIT_SETTLE, input_rx.recv()).await {
+                    Ok(Some(msg)) => msg,
+                    // Nothing was in flight (or the channel closed): the work
+                    // is done.
+                    Ok(None) | Err(_) => {
+                        if let Some(l) = &log {
+                            l.write(LogEvent::System {
+                                message: "input quiet: the agent's work is complete; ending the session (exit-when-idle)",
+                            })
+                            .await
+                            .ok();
+                        }
+                        break;
+                    }
+                }
+            } else {
+                match input_rx.recv().await {
+                    Some(msg) => msg,
+                    None => break,
+                }
+            };
             match msg {
                 AgentInput::UserPrompt(text) => {
                     if let Some(l) = &log {
@@ -262,7 +297,10 @@ impl Agent {
                     // flag — not the per-turn cancel token: a user cancel
                     // on a past turn must not strand the queue (a manual
                     // prompt was the only thing that un-stuck it).
-                    if self.stopping.load(Ordering::SeqCst) {
+                    // A prompt drained while `closing` was accepted (and
+                    // acked) before this agent's own quiet exit shut the
+                    // door: it is served, not skipped.
+                    if self.stopping.load(Ordering::SeqCst) && !closing {
                         if let Some(l) = &log {
                             l.write(LogEvent::Error {
                                 message: "prompt received while stopping; not processed",
@@ -433,31 +471,35 @@ impl Agent {
                 }
             }
             // `--exit-when-idle`. After the input is processed, an agent so
-            // flagged ends its loop when the input channel is empty and the
-            // sender side is gone: the work is done — this was the last input.
-            // The channel closes (this was the only receiver), the agent task
-            // ends, and the owner's join/watch follows the shipped paths.
-            if self.exit_when_idle && Self::input_quiet(&input_rx) {
-                if let Some(l) = &log {
-                    l.write(LogEvent::System {
-                        message: "input quiet: the agent's work is complete; ending the session (exit-when-idle)",
-                    })
-                    .await
-                    .ok();
-                }
-                break;
+            // flagged begins its quiet exit when its input queue is empty: the
+            // work is done. The sender side need not be gone — in serve mode
+            // the IPC forwarder holds a sender for the life of the session.
+            //
+            // A prompt the IPC server has accepted (and acked) may still be on
+            // its way to this queue (server conn task -> IPC channel ->
+            // forwarder -> here). So the exit is two-step: first raise the
+            // session's `stopping` flag, so the server answers every new
+            // prompt with "agent is stopping; message not accepted" instead
+            // of acking it; then drain for `QUIET_EXIT_SETTLE` and serve
+            // whatever was already accepted, ending only after a settle with
+            // nothing arriving (the loop head above). The owner's join / the
+            // serve loop's quiet-exit arm follows the agent task's end.
+            if self.exit_when_idle && !closing && Self::input_quiet(&input_rx) {
+                self.stopping.store(true, Ordering::SeqCst);
+                closing = true;
             }
         }
         Ok(())
     }
 
     /// The quiet-check of `--exit-when-idle`. Returns `true` when the input
-    /// channel holds **no** queued input and the sender side is gone or idle —
-    /// the work is done and no other prompt is waiting, so the loop may end. A
-    /// queued input at this instant keeps the loop alive (the input stays
-    /// queued; the next `recv` delivers it).
+    /// channel holds **no** queued input — the work is done and no other
+    /// prompt is waiting, so the quiet exit may begin. A queued input at this
+    /// instant keeps the loop alive (the input stays queued; the next `recv`
+    /// delivers it). Whether the sender side is still alive does not matter:
+    /// a serve-mode agent's channel never closes while the session runs.
     fn input_quiet(rx: &mpsc::Receiver<AgentInput>) -> bool {
-        rx.is_empty() && rx.is_closed()
+        rx.is_empty()
     }
 
     async fn process_turn(
@@ -1485,15 +1527,114 @@ mod tests {
 
     /// The quiet exit must not fire early: with the flag on and **another
     /// input already queued**, the agent must not end its loop after the first
-    /// turn — the queued prompt is still owed its turn, so the quiet-check
-    /// that fires the exit must see the channel non-empty and keep waiting.
-    /// Fold-verified against the first pin: the only difference in inputs is
-    /// the queued second prompt, and only that changes the outcome.
+    /// turn — the queued prompt is still owed its turn. Both prompts are
+    /// served (two `Done` events), and only then does the flagged agent end,
+    /// although its sender stays alive (the serve shape).
     #[tokio::test]
-    async fn a_queued_prompt_keeps_a_flagged_agent_alive() {
+    async fn a_queued_prompt_is_served_before_a_flagged_agent_ends() {
         let history = Agent::build_initial_history(&Persona::builtin_default());
         let agent = Agent {
             exit_when_idle: true,
+            ..build_test_agent(
+                vec![vec![ProviderEvent::Done], vec![ProviderEvent::Done]],
+                history.clone(),
+            )
+        };
+        let (in_tx, in_rx) = mpsc::channel::<AgentInput>(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(32);
+
+        // Queue both prompts before the agent starts, so the second one is
+        // waiting at the quiet-check that follows the first turn.
+        for text in ["first", "second"] {
+            in_tx
+                .send(AgentInput::PeerPrompt {
+                    from: AgentId::new(),
+                    from_name: Some("parent".into()),
+                    text: text.into(),
+                    reply_to: None,
+                })
+                .await
+                .unwrap();
+        }
+        let handle = tokio::spawn(async move { agent.run(in_rx, ev_tx).await });
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the flagged agent must end once the queue is served")
+            .unwrap();
+        assert!(outcome.is_ok());
+        let mut dones = 0;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, AgentEvent::Done) {
+                dones += 1;
+            }
+        }
+        assert_eq!(
+            dones, 2,
+            "both queued prompts must be served before the end"
+        );
+        drop(in_tx); // alive until here: the end did not depend on it
+    }
+
+    /// Regression pin for the serve shape: the IPC forwarder keeps a sender
+    /// alive for the whole session, so the input channel never closes. A
+    /// flagged agent must still end on its own once its queue is empty after
+    /// a turn, and it raises the session's `stopping` flag on the way out (the
+    /// IPC server then refuses new prompts instead of acking them).
+    #[tokio::test]
+    async fn a_flagged_agent_ends_on_its_own_while_its_sender_stays_alive() {
+        let history = Agent::build_initial_history(&Persona::builtin_default());
+        let stopping = Arc::new(AtomicBool::new(false));
+        let agent = Agent {
+            exit_when_idle: true,
+            stopping: stopping.clone(),
+            ..build_test_agent(vec![vec![ProviderEvent::Done]], history.clone())
+        };
+        let (in_tx, in_rx) = mpsc::channel::<AgentInput>(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(32);
+
+        let handle = tokio::spawn(async move { agent.run(in_rx, ev_tx).await });
+        in_tx
+            .send(AgentInput::PeerPrompt {
+                from: AgentId::new(),
+                from_name: Some("parent".into()),
+                text: "do the work".into(),
+                reply_to: None,
+            })
+            .await
+            .unwrap();
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("a flagged agent must end although its sender is alive")
+            .unwrap();
+        assert!(outcome.is_ok());
+        assert!(
+            stopping.load(Ordering::SeqCst),
+            "the quiet exit must shut the IPC front door"
+        );
+        let mut saw_done = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, AgentEvent::Done) {
+                saw_done = true;
+            }
+        }
+        assert!(saw_done, "the turn's Done must still be emitted");
+        drop(in_tx); // alive until here: the end did not depend on it
+    }
+
+    /// The race of the quiet exit: a prompt the IPC server accepted (and
+    /// acked) just before the agent shut the door reaches the queue only
+    /// after the agent found it empty. It arrives while `stopping` is already
+    /// up — and must be **served**, not skipped as a shutdown would skip it,
+    /// before the agent ends.
+    #[tokio::test]
+    async fn a_prompt_in_flight_at_the_quiet_check_is_served_before_the_end() {
+        let history = Agent::build_initial_history(&Persona::builtin_default());
+        let stopping = Arc::new(AtomicBool::new(false));
+        let agent = Agent {
+            exit_when_idle: true,
+            stopping: stopping.clone(),
             ..build_test_agent(
                 vec![vec![ProviderEvent::Done], vec![ProviderEvent::Done]],
                 history.clone(),
@@ -1512,39 +1653,42 @@ mod tests {
             })
             .await
             .unwrap();
+        // The agent finds its queue empty and raises `stopping`.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !stopping.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the quiet exit must raise stopping");
+        // Now the in-flight prompt lands, as the forwarder would push it.
         in_tx
             .send(AgentInput::PeerPrompt {
                 from: AgentId::new(),
                 from_name: Some("parent".into()),
-                text: "second".into(),
+                text: "accepted before the door closed".into(),
                 reply_to: None,
             })
             .await
-            .unwrap();
-        let _ = in_tx; // the sender stays alive; the queued prompt must be served
+            .expect("the agent must still be draining its queue");
 
-        // Two turns must complete (two Done events), then the loop waits on —
-        // the sender is still alive and the check may not have ended things.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the flagged agent must end after serving it")
+            .unwrap();
+        assert!(outcome.is_ok());
         let mut dones = 0;
-        while dones < 2 {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
-                .await
-                .expect("the second turn must complete")
-            {
-                Some(AgentEvent::Done) => dones += 1,
-                Some(_) => {}
-                None => panic!("the agent ended its loop before the queued turn was served"),
+        let mut skipped = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                AgentEvent::Done => dones += 1,
+                AgentEvent::Info { message } if message.contains("skipped") => skipped = true,
+                _ => {}
             }
         }
-        let still_running = tokio::time::timeout(std::time::Duration::from_millis(300), async {
-            let _ = handle.await;
-        })
-        .await
-        .is_err();
-        assert!(
-            still_running,
-            "a queued prompt at the check must keep the flagged agent alive"
-        );
+        assert!(!skipped, "an accepted prompt must not be skipped");
+        assert_eq!(dones, 2, "the in-flight prompt must get its own turn");
+        drop(in_tx);
     }
 
     /// Companion to the quiet-exit pin: without the flag a headless agent

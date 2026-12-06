@@ -169,7 +169,10 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
     };
 
     // Forward IPC prompts to the agent; an IpcMessage::Shutdown triggers shutdown.
-    let input_tx_for_ipc = input_tx.clone();
+    // The forwarder owns the only sender: the input channel closes when it
+    // ends (aborted at teardown), which is what lets the agent loop drain and
+    // end on the closed channel.
+    let input_tx_for_ipc = input_tx;
     let ipc_task = {
         let mut shutdown_rx = shutdown_rx.clone();
         let shutdown_tx = shutdown_tx.clone();
@@ -239,6 +242,9 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
     // agent breaks out of its input loop when the work is done and the input
     // channel has gone quiet, and that quiet end raises the same shutdown
     // watch here, so the teardown below is exactly the normal one.
+    // Set when the quiet-exit arm has already consumed the agent task's
+    // result: a finished `JoinHandle` must not be polled again below.
+    let mut agent_finished = false;
     {
         let mut shutdown_rx = shutdown_rx.clone();
         loop {
@@ -260,6 +266,7 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
                     if let Err(e) = res {
                         tracing::warn!(error = %e, "agent task ended with an error (quiet exit)");
                     }
+                    agent_finished = true;
                     let _ = shutdown_tx.send(true);
                     break;
                 }
@@ -277,19 +284,26 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
     signal_task.abort();
     let _ = signal_task.await;
 
-    drop(input_tx);
-    // Cancel the current turn so it closes with `finish_cancelled` instead of
-    // being dropped mid-stream, and let the agent loop skip the remaining
-    // queue with truthful replies before ending on the closed channel.
+    // The aborted forwarder dropped the last sender. Cancel the current turn
+    // so it closes with `finish_cancelled` instead of being dropped
+    // mid-stream, and let the agent loop skip the remaining queue with
+    // truthful replies before ending on the closed channel.
     cancel.cancel();
 
-    match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut agent_handle).await {
-        // finished within the drain window
-        Ok(_) => {}
-        // did not finish in time: detach, then abort the task itself
-        Err(_) => agent_handle.abort(),
+    // A `JoinHandle` that has yielded its result panics if polled again
+    // ("JoinHandle polled after completion"), so it is awaited again only
+    // after an abort, never after it has finished.
+    if !agent_finished {
+        match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut agent_handle).await {
+            // finished within the drain window
+            Ok(_) => {}
+            // did not finish in time: abort the task and reap it
+            Err(_) => {
+                agent_handle.abort();
+                let _ = agent_handle.await;
+            }
+        }
     }
-    let _ = agent_handle.await;
     let _ = display_task.await;
 
     drop(ipc_server);

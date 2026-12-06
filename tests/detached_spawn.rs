@@ -594,3 +594,91 @@ enabled = []
         }
     }
 }
+
+/// A peer spawned with `--exit-when-idle` leaves by itself once its work is
+/// done: it serves the prompt (the turn fails fast against the unreachable
+/// provider, which still completes the turn), finds its queue empty, and the
+/// serve teardown runs — the process exits, its registry entry and its socket
+/// are removed, and its log records the quiet exit. Without the quiet exit the
+/// serve-mode input channel never closes and the peer would idle forever.
+#[test]
+fn an_exit_when_idle_peer_leaves_by_itself_after_its_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg_path, registry_dir) = write_config(tmp.path());
+
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("spawn")
+        .arg("--name")
+        .arg("quiet-worker")
+        .arg("--exit-when-idle")
+        .output()
+        .expect("run spawn");
+    assert!(out.status.success(), "spawn failed");
+    let entry = find_entry(&registry_dir, "quiet-worker").expect("registered");
+    let pid = entry.get("pid").and_then(|p| p.as_u64()).unwrap();
+    let id = entry
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap()
+        .to_string();
+    let socket = entry
+        .get("socket")
+        .and_then(|s| s.as_str())
+        .unwrap()
+        .to_string();
+    // No input yet: the quiet-check runs only after an input, so the peer
+    // waits for its first prompt.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(proc_alive(pid), "the peer must wait for its first prompt");
+
+    let payload = format!(
+        r#"{{"kind":"prompt","from":"{id}","from_name":"parent","text":"do the work","reply_to":null}}"#
+    );
+    let out = Command::new("bash")
+        .arg("-lc")
+        .arg(format!(
+            "printf '%s\\n' '{payload}' | timeout 10 nc -U -q1 {socket}"
+        ))
+        .output()
+        .expect("send over the socket");
+    let reply = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        reply.contains(r#""kind":"ack""#),
+        "the prompt should be acknowledged, got: {reply}"
+    );
+
+    // The provider's retries bound the turn's length; give it room.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while proc_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if proc_alive(pid) {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        panic!("the --exit-when-idle peer (pid {pid}) did not leave after its work");
+    }
+    assert!(
+        find_entry(&registry_dir, "quiet-worker").is_none(),
+        "the registry entry must be removed by the teardown"
+    );
+    assert!(
+        !Path::new(&socket).exists(),
+        "the socket must be removed by the teardown"
+    );
+    let log_dir = tmp.path().join("log").join(&id);
+    let mut entries = String::new();
+    if let Ok(rd) = std::fs::read_dir(&log_dir) {
+        for f in rd.flatten() {
+            if let Ok(text) = std::fs::read_to_string(f.path()) {
+                entries.push_str(&text);
+            }
+        }
+    }
+    assert!(
+        entries.contains("(exit-when-idle)"),
+        "the log must record the quiet exit: {entries}"
+    );
+}
