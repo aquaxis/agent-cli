@@ -4240,7 +4240,11 @@ mod tests {
             80,
             Some(SPINNER_FRAMES[1]),
         );
-        assert_eq!(rows.len(), 1, "the single row pins the count: {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the one live child composes its own row: {rows:?}"
+        );
         assert!(rows[0].contains("worker"), "the peer is named: {rows:?}");
         assert!(
             rows[0].contains("1m05s"),
@@ -4354,24 +4358,24 @@ mod tests {
         // The composed rows follow the same order, one row per child: the
         // oldest child's row first (nearest the block's top), the newest's
         // row nearest the block end. Each row carries exactly its own peer's
-        // face — never the other's.
+        // face — never the other's, no separator, no shared row.
         let rows = peer_status_rows(&states, 80, Some(SPINNER_FRAMES[0]));
         assert_eq!(rows.len(), 2, "one row per live child: {rows:?}");
-        assert!(
-            rows[0].starts_with(SPINNER_FRAMES[0]) && rows[0].contains("zed"),
-            "the oldest child's row is first: {rows:?}"
-        );
-        assert!(
-            rows[0].contains("30.") && !rows[0].contains("apple"),
-            "the first row is zed's own face alone: {rows:?}"
-        );
-        assert!(
-            rows[1].starts_with(SPINNER_FRAMES[0]) && rows[1].contains("apple"),
-            "the newest child's row is last: {rows:?}"
-        );
-        assert!(
-            !rows[1].contains("zed"),
-            "the last row is apple's own face alone: {rows:?}"
+        assert_eq!(
+            rows,
+            vec![
+                format!(
+                    "{} peer zed · {}",
+                    SPINNER_FRAMES[0],
+                    format_elapsed(states[0].1)
+                ),
+                format!(
+                    "{} peer apple · {}",
+                    SPINNER_FRAMES[0],
+                    format_elapsed(states[1].1)
+                ),
+            ],
+            "the oldest's row on top, the newest's nearest the block end: {rows:?}"
         );
     }
 
@@ -4390,7 +4394,11 @@ mod tests {
             rows[0].starts_with(SPINNER_FRAMES[2]),
             "the running peer's row leads with the spinner: {rows:?}"
         );
-        assert_eq!(rows.len(), 1, "the single row pins the count: {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the one live child composes its own row: {rows:?}"
+        );
         assert!(rows[0].contains("worker"), "the peer is named: {rows:?}");
         assert!(
             rows[0].contains("1m05s"),
@@ -4446,7 +4454,11 @@ mod tests {
             80,
             None,
         );
-        assert_eq!(rows.len(), 1, "the single row pins the count: {rows:?}");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the one live child composes its own row: {rows:?}"
+        );
         assert_eq!(rows[0], "peer alpha · 1.0s", "{rows:?}");
         assert!(
             !rows[0].starts_with(SPINNER_FRAMES[0]),
@@ -4473,12 +4485,12 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_child_keeps_its_own_row_inside_the_width_budget() {
+    fn a_wide_face_never_pushes_its_own_row_past_the_width_budget() {
         // The wide pin: a face carrying full-width CJK is cut on its own row —
         // inside the `width − 1` columns, on a column boundary, and never over
         // into its neighbour's row. The CJK child reports a wide turn so its
-        // own face overflows the 30-column width; the first child's narrow
-        // face is untouched beside it.
+        // own face overflows the 30-column width; each row carries only its
+        // own face, so both rows fit their budget independently.
         let rows = peer_status_rows(
             &[
                 (
@@ -4502,9 +4514,13 @@ mod tests {
             "the narrow face is untouched beside the wide one: {rows:?}"
         );
         assert!(
-            rows[1]
-                .starts_with(&format!("{} peer 広い名前 · 2.0s · ", SPINNER_FRAMES[3])),
+            rows[1].starts_with(&format!("{} peer 広い名前 · 2.0s · ", SPINNER_FRAMES[3])),
             "the wide row opens with the child's own face: {rows:?}"
+        );
+        let cols = crate::editor::str_display_width(&rows[0]);
+        assert!(
+            cols <= 29,
+            "the first row fits the budget at {cols} columns"
         );
         let cols = crate::editor::str_display_width(&rows[1]);
         assert!(
