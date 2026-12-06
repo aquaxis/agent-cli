@@ -2,7 +2,11 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.60.0]
+
+### Fixed
+
+- **All of an agent's live sub-agents compose into a single status row.** The idle sub-agent band previously painted one terminal row per live child, so a parent with several running sub-agents pushed the band up (or past) the block's height — and the one-row change is what the status display now assumes everywhere. `peer_status_rows` now joins every live child's face (`{spinner} peer {name} · {elapsed}[ · {turn}]`) with ` | ` into ONE terminal row — oldest first, newest nearest the block end — naming each peer, its operating time and its processing content. Names and turn text pass through `flatten_one_line` so no newline or control character can break the line, and the joined row is cut with `truncate_display` to `width - 1` columns (CJK-aware budget, the truncation keeping one column for itself). No children → no rows. The idle-band beat repaint, the spinner clock the rows ride and the band's display-only record are unchanged; tests were re-pinned to the one-row semantics (join order, flattening, width budget, empty list).
 
 ## [0.59.0]
 
