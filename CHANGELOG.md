@@ -2,6 +2,12 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.66.0]
+
+### Fixed
+
+- **The idle sub-agent status rows repaint in place.** While the parent agent sat idle at the prompt, every at-rest beat (~1 s) appended a fresh copy of the live sub-agents' band below the old one instead of overwriting it, so the per-child status rows streamed away into the scrollback and a stale band stayed on screen after the children ended. The cause was the beat's `renderer.reset()` before the repaint: the band lives inside the prompt renderer's tracked region (`peer_rows` above the prompt, `cursor_row`, `spare_rows`, the hint), and the reset zeroed that bookkeeping, so `render`'s erase climbed nothing and each repaint stacked a new band under the previous one. The reset belongs only to the handoff arms, where output has just moved the cursor to a fresh line; at rest nothing has, so the beat now repaints without it. The rows are rewritten in place each beat — one row per child, constantly — and a shrinking or emptied band is anchored by `hint_anchor` with the prompt on its row, leaving no leftover rows when a child exits or the last one ends. A regression pin (`the_idle_band_beat_repaints_the_band_in_place`) binds the at-rest branch to its repaint with no reset before it.
+
 ## [0.65.0]
 
 ### Changed
