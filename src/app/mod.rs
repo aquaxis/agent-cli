@@ -2518,13 +2518,22 @@ async fn run_input_loop_raw(
                             glyph,
                         );
                         if should_repaint_idle_peers(&renderer.peer_face, &fresh) {
-                            // Mirror the shipped handoff arm exactly: a fresh
-                            // renderer and the prompt underneath. The band is
-                            // painted inside the prompt block's tracked region
-                            // (display-only, never recorded), and `render`
-                            // re-records the face into `peer_face`, so the next
-                            // beat compares against the truth on screen.
-                            renderer.reset();
+                            // Repaint in place — no renderer reset here. The
+                            // band is part of the renderer's tracked region
+                            // (`peer_rows` above the prompt, `cursor_row`,
+                            // `spare_rows`, the hint), and that bookkeeping is
+                            // what lets `render`'s erase climb to the top of
+                            // the old band and clear it before the fresh face
+                            // paints. The handoff arms reset because output
+                            // has just moved the cursor to a fresh line; at
+                            // rest nothing has, so a reset would make the erase
+                            // cover the prompt row only and every beat would
+                            // stack a new copy of the band below the old one.
+                            // A shrinking or emptied band is anchored by
+                            // `hint_anchor` (the prompt keeps its row), and
+                            // `render` re-records the face into `peer_face`, so
+                            // the next beat compares against the truth on
+                            // screen.
                             render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
                             // The clock advances on the repaint only: the glyph
                             // composed above (and painted) was the pre-advance
@@ -4765,6 +4774,42 @@ mod tests {
             branch.contains("next_idle_peer_band_tick(idle_peer_band_ticks)")
                 && branch.contains("should_repaint_idle_peers(&renderer.peer_face, &fresh)"),
             "the beat's guards are the shipped helpers, in the branch"
+        );
+    }
+
+    #[test]
+    fn the_idle_band_beat_repaints_the_band_in_place() {
+        // The idle beat must keep the renderer's tracked region: a reset
+        // before the repaint zeroes `peer_rows`/`cursor_row`, the erase then
+        // climbs nothing, and every beat appends a fresh copy of the band
+        // below the old one (the band streams into the scrollback). Bound on
+        // the shipped source: the at-rest branch, up to its clock advance,
+        // holds the repaint and no reset. (The renderer half — a shrinking or
+        // emptied band anchored with the prompt on its row — is the pure
+        // `hint_anchor`/`spare_after_anchor` pins'; a live `render` sequence
+        // is not asserted here because the zone flag `clear_block` reads is
+        // process-global and parallel tests arm it.)
+        let src = include_str!("mod.rs");
+        let tick_arm = src
+            .find("_ = zone_timer.tick() => {")
+            .expect("the reconcile tick arm");
+        let rest = tick_arm
+            + src[tick_arm..]
+                .find("} else if prompt_state.is_ready() {")
+                .expect("the at-rest branch");
+        let end = rest
+            + src[rest..]
+                .find("peer_clock_advance();")
+                .expect("the beat's clock advance closes the repaint");
+        let branch = &src[rest..end];
+        assert!(
+            branch.contains("should_repaint_idle_peers(&renderer.peer_face, &fresh)")
+                && branch.contains("render_prompt("),
+            "the bound slice is the idle beat's repaint"
+        );
+        assert!(
+            !branch.contains("renderer.reset()"),
+            "the idle beat repaints in place: no renderer reset before it"
         );
     }
 
