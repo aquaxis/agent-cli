@@ -473,6 +473,19 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
     // `Done`, releasing the input loop from `Pending` state.
     let (agent_idle_tx, agent_idle_rx) = mpsc::channel::<()>(8);
 
+    // Out-of-band notices: an `[info]` line the agent emits with no turn in
+    // flight (a peer's report, a `/clear` confirmation) is handed to the raw
+    // input loop, which owns the prompt block and prints it above a repainted
+    // prompt. Only the raw loop drains it, so the line-oriented path keeps
+    // printing in the display task.
+    let has_tty = stdin_is_tty();
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel::<String>();
+    let (notice_tx, notice_rx) = if has_tty {
+        (Some(notice_tx), Some(notice_rx))
+    } else {
+        (None, None)
+    };
+
     print_header(
         &id,
         name.as_deref(),
@@ -571,6 +584,7 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
                     agent_idle_rx,
                     approval_rx,
                     turn_in_flight_rx: Some(turn_rx_for_stdin),
+                    notice_rx,
                 },
                 true,
             )
@@ -593,11 +607,12 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         display_suppress,
         display_turn_flag,
         turn_in_flight_tx: display_turn_tx,
+        notice_tx,
         show_thinking,
         theme,
         progress_enabled,
         show_tool_results,
-        has_tty: stdin_is_tty(),
+        has_tty,
     }));
 
     // Block until shutdown notification (convergence point for multiple routes)
@@ -866,6 +881,9 @@ struct DisplayTaskArgs {
     display_suppress: Arc<AtomicUsize>,
     display_turn_flag: Arc<AtomicBool>,
     turn_in_flight_tx: watch::Sender<bool>,
+    /// Where an idle-time notice goes instead of being printed here (see
+    /// [`idle_notice_line`]); `None` when no raw input loop drains it.
+    notice_tx: Option<mpsc::UnboundedSender<String>>,
     show_thinking: ShowThinkingMode,
     theme: Theme,
     progress_enabled: bool,
@@ -899,6 +917,7 @@ async fn run_display_task(args: DisplayTaskArgs) {
         display_suppress,
         display_turn_flag,
         turn_in_flight_tx,
+        notice_tx,
         show_thinking,
         theme,
         progress_enabled,
@@ -1002,7 +1021,24 @@ async fn run_display_task(args: DisplayTaskArgs) {
                     display_state.show_tool_results,
                     at_line_start,
                 );
-                display_event(ev, show_thinking, &mut display_state);
+                // An idle-time notice goes to the input loop, which clears
+                // the prompt block (the peers' band included) before printing
+                // it; printed from here it would land at the idle prompt's
+                // caret behind the renderer's back and strand the band.
+                let handed = match (
+                    &notice_tx,
+                    idle_notice_line(
+                        &ev,
+                        display_turn_flag.load(Ordering::SeqCst),
+                        &display_state.theme,
+                    ),
+                ) {
+                    (Some(tx), Some(line)) => tx.send(line).is_ok(),
+                    _ => false,
+                };
+                if !handed {
+                    display_event(ev, show_thinking, &mut display_state);
+                }
                 if is_idle {
                     ind.finish(mark);
                 } else {
@@ -1022,6 +1058,20 @@ async fn run_display_task(args: DisplayTaskArgs) {
         if notify_idle {
             let _ = agent_idle_tx.try_send(());
         }
+    }
+}
+
+/// The styled line of an `Info` event that arrived with no turn in flight —
+/// the line `display_event` would print — or `None` for every event the
+/// display task keeps printing itself. At rest the prompt block (the peers'
+/// band, the prompt, its hint) owns the rows at the caret, and only the input
+/// loop, which owns the renderer, can clear it before the line prints.
+fn idle_notice_line(ev: &AgentEvent, turn_in_flight: bool, theme: &Theme) -> Option<String> {
+    match ev {
+        AgentEvent::Info { message } if !turn_in_flight => {
+            Some(style_rows(theme, Role::Info, &format!("[info] {message}")))
+        }
+        _ => None,
     }
 }
 
@@ -1234,6 +1284,9 @@ pub(crate) struct InputLoopChannels {
     pub(crate) agent_idle_rx: mpsc::Receiver<()>,
     pub(crate) approval_rx: mpsc::Receiver<ApprovalRequest>,
     pub(crate) turn_in_flight_rx: Option<watch::Receiver<bool>>,
+    /// Idle-time notices from the display task, printed by the raw loop above
+    /// a repainted prompt. `None` everywhere the raw loop does not run.
+    pub(crate) notice_rx: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 /// Main loop that converts line input from stdin (or any `AsyncRead`) into `AgentInput`.
@@ -1254,24 +1307,7 @@ pub(crate) async fn run_input_loop<R>(
     let use_raw_mode = interactive && stdin_is_tty();
 
     if use_raw_mode {
-        let InputLoopChannels {
-            input_tx,
-            shutdown_tx,
-            shutdown_rx,
-            agent_idle_rx,
-            approval_rx,
-            turn_in_flight_rx,
-        } = channels;
-        run_input_loop_raw(
-            input_tx,
-            state,
-            shutdown_tx,
-            shutdown_rx,
-            agent_idle_rx,
-            approval_rx,
-            turn_in_flight_rx,
-        )
-        .await;
+        run_input_loop_raw(state, channels).await;
     } else {
         run_input_loop_line(reader, state, channels, interactive).await;
     }
@@ -1383,18 +1419,7 @@ async fn cursor_position_via_pump(
 /// cursor-position queries from the same thread, so concurrent users of
 /// the single global reader that starve each other cannot exist by
 /// construction.
-async fn run_input_loop_raw(
-    input_tx: mpsc::Sender<AgentInput>,
-    state: Arc<ReplState>,
-    shutdown_tx: watch::Sender<bool>,
-    shutdown_rx: watch::Receiver<bool>,
-    agent_idle_rx: mpsc::Receiver<()>,
-    approval_rx: mpsc::Receiver<ApprovalRequest>,
-    turn_in_flight_rx: Option<watch::Receiver<bool>>,
-) {
-    // The watch arm is the loop's synchronous turn-start listener; the borrow
-    // must be mutable so `changed()` can stand on the shared receiver.
-    let mut turn_in_flight_rx = turn_in_flight_rx;
+async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) {
     // Enable raw mode; guard restores on drop
     let _raw_guard = match RawModeGuard::enable() {
         Ok(g) => g,
@@ -1403,23 +1428,22 @@ async fn run_input_loop_raw(
             // Fall back to non-raw mode — but we can't do history navigation without raw mode.
             // Just proceed with line-oriented input using stdin.
             let stdin = tokio::io::stdin();
-            run_input_loop_line(
-                stdin,
-                state,
-                InputLoopChannels {
-                    input_tx,
-                    shutdown_tx,
-                    shutdown_rx,
-                    agent_idle_rx,
-                    approval_rx,
-                    turn_in_flight_rx,
-                },
-                true,
-            )
-            .await;
+            run_input_loop_line(stdin, state, channels, true).await;
             return;
         }
     };
+    let InputLoopChannels {
+        input_tx,
+        shutdown_tx,
+        shutdown_rx,
+        agent_idle_rx,
+        approval_rx,
+        turn_in_flight_rx,
+        notice_rx,
+    } = channels;
+    // The watch arm is the loop's synchronous turn-start listener; the borrow
+    // must be mutable so `changed()` can stand on the shared receiver.
+    let mut turn_in_flight_rx = turn_in_flight_rx;
 
     let mut input_state = InputState::new();
     let mut prompt_state = PromptState::Ready;
@@ -1438,6 +1462,7 @@ async fn run_input_loop_raw(
     let mut stdout = std::io::stdout();
     let mut shutdown_rx = shutdown_rx;
     let mut agent_idle_rx = agent_idle_rx;
+    let mut notice_rx = notice_rx;
     let mut renderer = PromptRenderer::new();
     // The reconcile clock: a turn the input loop did not submit — a peer prompt
     // arriving over IPC, a queued prompt the agent dequeued on its own — runs
@@ -1736,6 +1761,10 @@ async fn run_input_loop_raw(
                     None => std::future::pending::<Option<std::result::Result<String, String>>>().await,
                 }
             }, if ask_run.is_some() => {
+                // The outcome prints above the prompt block, never from the
+                // idle prompt's caret: clear the block (the peers' band
+                // included) first, or its rows are stranded above the line.
+                renderer.clear_block(&mut stdout, false);
                 match ask_outcome {
                     Some(Ok(text)) => {
                         raw_println(true, &state.theme.out(Role::Info, &format!("[peer reply] {text}")));
@@ -1751,6 +1780,33 @@ async fn run_input_loop_raw(
                 if !prompt_state.is_pending() {
                     renderer.reset();
                     render_prompt(&mut overlay, &mut renderer, &mut stdout, if prompt_state.is_awaiting_approval() { Role::Confirm } else { Role::PromptSymbol }, if prompt_state.is_awaiting_approval() { APPROVAL_PROMPT } else { PROMPT }, &state, &input_state).await;
+                }
+            }
+            // An out-of-band notice the agent emitted with no turn in flight
+            // (a peer's report, a `/clear` confirmation), handed over by the
+            // display task: the block is cleared (band, prompt, hint), the
+            // line prints where the prompt stood, and the prompt — the typed
+            // line and its cursor — repaints below it. The armed zone owns the
+            // screen, so there the line is only recorded, as before; under the
+            // scrolled view the notice waits in the channel until the live
+            // screen is back.
+            notice = async {
+                match notice_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<String>>().await,
+                }
+            }, if notice_rx.is_some() && !overlay.is_active() => {
+                match notice {
+                    Some(line) if zone_armed() => raw_eprintln(true, &line),
+                    Some(line) => {
+                        renderer.clear_block(&mut stdout, false);
+                        raw_eprintln(true, &line);
+                        if prompt_state.is_ready() || prompt_state.is_awaiting_approval() {
+                            renderer.reset();
+                            render_prompt(&mut overlay, &mut renderer, &mut stdout, if prompt_state.is_awaiting_approval() { Role::Confirm } else { Role::PromptSymbol }, if prompt_state.is_awaiting_approval() { APPROVAL_PROMPT } else { PROMPT }, &state, &input_state).await;
+                        }
+                    }
+                    None => notice_rx = None,
                 }
             }
             // Receive a crossterm event from the pump — the session's single
@@ -2992,6 +3048,7 @@ mod tests {
             display_suppress: Arc::new(AtomicUsize::new(0)),
             display_turn_flag: Arc::new(AtomicBool::new(false)),
             turn_in_flight_tx: watch::channel(false).0,
+            notice_tx: None,
             show_thinking: ShowThinkingMode::Hidden,
             theme: Theme::plain(),
             progress_enabled: false,
@@ -3267,6 +3324,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx: dummy_approval_rx(),
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3350,6 +3408,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx: dummy_approval_rx(),
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3400,6 +3459,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx: dummy_approval_rx(),
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3437,6 +3497,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx: dummy_approval_rx(),
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3473,6 +3534,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx: dummy_approval_rx(),
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3513,6 +3575,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx: dummy_approval_rx(),
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3551,6 +3614,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx,
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -3638,6 +3702,7 @@ mod tests {
                     agent_idle_rx: idle_rx,
                     approval_rx,
                     turn_in_flight_rx: None,
+                    notice_rx: None,
                 },
                 false,
             )
@@ -4814,6 +4879,99 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_info_is_a_notice_for_the_input_loop() {
+        // A peer's report lands while the prompt sits idle: printed by the
+        // display task, its CRLF scrolls the tracked block behind the
+        // renderer's back and the next beat strands the band's top row.
+        // With no turn in flight the line is handed over instead; mid-turn
+        // (and for every other event) the display task keeps printing.
+        let theme = Theme::plain();
+        let info = AgentEvent::Info {
+            message: "peer report from kid: 62 characters added to the conversation".into(),
+        };
+        assert_eq!(
+            idle_notice_line(&info, false, &theme).as_deref(),
+            Some("[info] peer report from kid: 62 characters added to the conversation")
+        );
+        assert_eq!(idle_notice_line(&info, true, &theme), None);
+        assert_eq!(idle_notice_line(&AgentEvent::Done, false, &theme), None);
+        assert_eq!(
+            idle_notice_line(&AgentEvent::Text { delta: "x".into() }, false, &theme),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_display_task_hands_an_idle_info_to_the_input_loop() {
+        let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(64);
+        let (agent_idle_tx, _agent_idle_rx) = mpsc::channel::<()>(8);
+        let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<String>();
+        let handle = tokio::spawn(run_display_task(DisplayTaskArgs {
+            event_rx,
+            agent_idle_tx,
+            display_indicator: Arc::new(std::sync::Mutex::new(StatusIndicator::disabled())),
+            display_suppress: Arc::new(AtomicUsize::new(0)),
+            display_turn_flag: Arc::new(AtomicBool::new(false)),
+            turn_in_flight_tx: watch::channel(false).0,
+            notice_tx: Some(notice_tx),
+            show_thinking: ShowThinkingMode::Hidden,
+            theme: Theme::plain(),
+            progress_enabled: false,
+            show_tool_results: true,
+            has_tty: false,
+        }));
+        // At rest: handed over.
+        event_tx
+            .send(AgentEvent::Info {
+                message: "at rest".into(),
+            })
+            .await
+            .unwrap();
+        // Mid-turn: printed by the display task's own streaming path.
+        event_tx.send(AgentEvent::TurnStart).await.unwrap();
+        event_tx
+            .send(AgentEvent::Info {
+                message: "mid-turn".into(),
+            })
+            .await
+            .unwrap();
+        event_tx.send(AgentEvent::Done).await.unwrap();
+        drop(event_tx);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the display task runs dry")
+            .expect("the display task must not panic");
+        let mut got = Vec::new();
+        while let Ok(line) = notice_rx.try_recv() {
+            got.push(line);
+        }
+        assert_eq!(got, vec!["[info] at rest".to_string()]);
+    }
+
+    #[test]
+    fn out_of_band_lines_clear_the_prompt_block_before_printing() {
+        // The `/send --ask` outcome and the idle notice print while the prompt
+        // block (the peers' band above the prompt) stands at the caret. The
+        // block must be cleared first, or its rows above the line are left
+        // stranded once the prompt repaints below it. Bound on the shipped
+        // source (a live `render` sequence reads the process-global zone flag
+        // parallel tests arm).
+        let src = include_str!("mod.rs");
+        for (start, line) in [
+            ("ask_outcome = async {", "[peer reply]"),
+            ("notice = async {", "raw_eprintln(true, &line);"),
+        ] {
+            let arm = src.find(start).expect("the arm");
+            let print = arm + src[arm..].find(line).expect("the arm's print");
+            let clear = src[arm..print].find("renderer.clear_block(&mut stdout, false);");
+            assert!(
+                clear.is_some(),
+                "{start}: the block is cleared before {line}"
+            );
+        }
+    }
+
+    #[test]
     fn the_scrolled_screen_keeps_its_own_idle_beat() {
         // Pin (g): the scrolled screen's at-rest beat is its own — the
         // `overlay.needs_refresh` gate is untouched by this repair, so a
@@ -5152,6 +5310,91 @@ mod tests {
         // Growth smaller than the spare is fully absorbed.
         assert_eq!(hint_anchor(1, 1, 2), (0, 0));
         assert_eq!(spare_after_anchor(1, 1, 2), 2);
+    }
+
+    #[test]
+    fn the_render_erase_keeps_the_spare_and_a_surrender_absorbs_it() {
+        // `clear_block`'s two halves. The render path (`keep_spare`) climbs
+        // the tracked region only and keeps the owned blank rows above it;
+        // a surrender climbs them too and absorbs them, so the next print
+        // lands directly below the log.
+        assert_eq!(clear_climb(true, 2, 1, 3), 3, "render: region only");
+        assert_eq!(clear_climb(false, 2, 1, 3), 6, "surrender: region + spare");
+        assert_eq!(clear_climb(false, 0, 0, 0), 0);
+        assert_eq!(spare_after_clear(true, 3), 3, "render keeps the spare");
+        assert_eq!(spare_after_clear(true, 0), 0);
+        assert_eq!(spare_after_clear(false, 3), 0, "surrender absorbs it");
+    }
+
+    #[test]
+    fn a_band_row_freed_on_one_beat_survives_the_next_beat() {
+        // The idle band shrinks (a child exits) and then the next beats
+        // repaint. Replays `render`'s counter steps through the shipped pure
+        // helpers: erase (`keep_spare = true`), anchor, re-record. The freed
+        // row must stay owned across a steady beat, be reused when the band
+        // grows back, and be climbed by a later surrender — never orphaned.
+        fn beat(peer_rows: u16, spare: u16, new_peers: u16) -> (u16, u16, u16) {
+            // A one-row empty prompt: cursor_row 0, no hint/run row/marker.
+            let _climb = clear_climb(true, peer_rows, 0, spare);
+            let spare = spare_after_clear(true, spare);
+            let (down, up) = hint_anchor(peer_rows, new_peers, spare);
+            let spare = spare_after_anchor(peer_rows, new_peers, spare);
+            (down, up, spare)
+        }
+        // Band of 3 shrinks to 2: the prompt keeps its row, 1 row spare.
+        let (down, up, spare) = beat(3, 0, 2);
+        assert_eq!((down, up, spare), (1, 0, 1));
+        // A steady beat (the face changed, the row count did not): the spare
+        // is still owned.
+        let (down, up, spare) = beat(2, spare, 2);
+        assert_eq!((down, up), (0, 0));
+        assert_eq!(spare, 1, "the freed row survives the next beat");
+        // The band grows back to 3: the spare row is reused, not sunk below.
+        let (down, up, spare_after_grow) = beat(2, spare, 3);
+        assert_eq!((down, up), (0, 1), "the grow reuses the owned row");
+        assert_eq!(spare_after_grow, 0);
+        // Or instead a notice surrenders the region: the climb reaches the
+        // freed row too (band 2 + spare 1), so the print lands right below
+        // the log, and nothing is left owned.
+        assert_eq!(clear_climb(false, 2, 0, spare), 3);
+        assert_eq!(spare_after_clear(false, spare), 0);
+    }
+
+    #[test]
+    fn clear_block_and_render_route_the_spare_through_the_pure_helpers() {
+        // Binds the pure pins above to the shipped renderer: `clear_block`
+        // climbs and updates the spare through the helpers (no blanket
+        // zeroing past the zone's early return), and `render`'s anchor reads
+        // the spare its keep-spare erase left in place.
+        let src = include_str!("prompt.rs");
+        let start = src.find("pub(super) fn clear_block(").expect("clear_block");
+        let end = start
+            + src[start..]
+                .find("pub(super) fn finish_line(")
+                .expect("finish_line");
+        let body = &src[start..end];
+        let past_zone = start + body.find("if zone_armed() {").expect("the zone arm");
+        let past_zone = past_zone + src[past_zone..].find("return;").expect("the zone return");
+        let live = &src[past_zone..end];
+        assert!(live
+            .contains("clear_climb(keep_spare, self.peer_rows, self.cursor_row, self.spare_rows)"));
+        assert!(live.contains("self.spare_rows = spare_after_clear(keep_spare, self.spare_rows);"));
+        assert!(
+            !live.contains("self.spare_rows = 0;"),
+            "the live erase must not forget the spare on the render path"
+        );
+        let r = src.find("pub(super) fn render(").expect("render");
+        let clear = r + src[r..]
+            .find("self.clear_block(stdout, true);")
+            .expect("keep-spare erase");
+        let anchor = clear
+            + src[clear..]
+                .find("hint_anchor(old_above, new_above, self.spare_rows)")
+                .expect("the anchor reads the spare");
+        assert!(
+            !src[clear..anchor].contains("spare_rows ="),
+            "nothing rewrites the spare between the erase and the anchor"
+        );
     }
 
     #[test]

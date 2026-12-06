@@ -16,7 +16,11 @@ pub(super) async fn run_input_loop_line<R>(
         mut agent_idle_rx,
         approval_rx,
         turn_in_flight_rx: _,
+        notice_rx,
     } = channels;
+    // Nothing here drains the notices: dropping the receiver makes the
+    // display task's send fail, so it prints them itself.
+    drop(notice_rx);
     let buffered = BufReader::new(reader);
     let mut lines = buffered.lines();
     let mut prompt_state = PromptState::Ready;

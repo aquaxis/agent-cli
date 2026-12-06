@@ -162,11 +162,7 @@ impl PromptRenderer {
         // The whole tracked region — plus the owned blank rows above it when
         // the caller surrenders them — climbed from the cursor. The erase
         // (`Clear(FromCursorDown)` from the region top) covers the rest.
-        let rows = if keep_spare {
-            self.peer_rows + self.cursor_row
-        } else {
-            self.peer_rows + self.cursor_row + self.spare_rows
-        };
+        let rows = clear_climb(keep_spare, self.peer_rows, self.cursor_row, self.spare_rows);
         if rows > 0 {
             let _ = stdout.execute(MoveUp(rows));
         }
@@ -175,7 +171,11 @@ impl PromptRenderer {
         self.cursor_row = 0;
         self.peer_rows = 0;
         self.hint_rows = 0;
-        self.spare_rows = 0;
+        // The render path keeps the owned blank rows (they still stand above
+        // the cursor, which sits on the old region's top row), so the anchor
+        // that follows can reuse them; a surrender climbed them and absorbs
+        // them here.
+        self.spare_rows = spare_after_clear(keep_spare, self.spare_rows);
         self.peer_face.clear();
         let _ = stdout.flush();
     }
@@ -381,6 +381,30 @@ pub(super) fn suggestion_rows(suggestion: Option<&str>, width: usize) -> u16 {
     match suggestion {
         Some(s) if !s.is_empty() && width >= 8 => 1,
         _ => 0,
+    }
+}
+
+/// Rows `clear_block` climbs from the cursor before its downward erase: the
+/// tracked region (peer rows plus the block's rows up to the cursor), and —
+/// only when the caller surrenders the region — the owned blank rows above it.
+/// Pure so the pins bind the arithmetic without a terminal.
+pub(super) fn clear_climb(keep_spare: bool, peer_rows: u16, cursor_row: u16, spare: u16) -> u16 {
+    if keep_spare {
+        peer_rows + cursor_row
+    } else {
+        peer_rows + cursor_row + spare
+    }
+}
+
+/// The owned blank rows left after `clear_block`: the render path
+/// (`keep_spare`) keeps them standing above the cleared region for the anchor
+/// to reuse; a surrender climbed over them (see [`clear_climb`]) and absorbs
+/// them. Pure, paired with [`clear_climb`].
+pub(super) fn spare_after_clear(keep_spare: bool, spare: u16) -> u16 {
+    if keep_spare {
+        spare
+    } else {
+        0
     }
 }
 
