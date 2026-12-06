@@ -2,6 +2,12 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.63.0]
+
+### Changed
+
+- **The version carries to 0.63.0 above the v0.62.0 baseline.** No product change is bundled beyond v0.62.0 — the per-child sub-agent status rows delivered there (commit `c05cecf` + `16d2f9d`) remain the tree's latest change, and the verification runs since (runs 026–027) found no defect — so this release exists purely as the standing version-carry step (0.57.0 → 0.58.0 → 0.59.0 → 0.60.0 → 0.61.0 → 0.62.0 → 0.63.0) on the maintainer's direct order.
+
 ## [0.62.0]
 
 ### Changed
