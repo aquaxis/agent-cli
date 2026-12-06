@@ -2,6 +2,15 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.69.0]
+
+### Fixed
+
+- **The prompt row survives an out-of-band print at rest.** Any print made while the prompt sat idle — a sub-agent's notice, a `/send --ask` outcome, a `[clip]` line, the echo of a submitted line followed by a slash command or a blank line — ran the bare `clear_block(false)`/`reset()` pair, and the reset re-zeroed the renderer's bookkeeping, so the block climbed nothing: the freed rows were lost and the prompt jumped up by whatever the print did not refill (the `/send --ask` outcome gap, where the repaint was left to the idle beat and the prompt and band vanished for up to a beat). A surrendering print now goes through `PromptRenderer::surrender` — the same erase, plus the count of rows freed above the prompt row — and a repaint with no turn starting hands that hold net of the printed rows to `PromptRenderer::reset_holding`, which seeds it as the next render's shrink anchor: the prompt keeps its row and the unfilled rows become owned spare, while a print that fills everything lets the block grow downward as before. The freed count covers the owned blank rows, the peers' band and the rows above the prompt span, and the printed count is measured the way the raw print seam prints (per-line wrapping, CJK width, SGR stripped; a line the seam could not measure holds nothing rather than sinking the block). Bound by the replay pins over the whole envelope and by source-shape pins that hold every surrendering print site to the surrender/`reset_holding` pair.
+- **`/send --ask` repaints the prompt and the peers' band at once.** The submit echo surrendered the whole tracked region, and the `SpawnedAsk` arm then stored the ask runner and painted nothing: the band the echo emptied stayed gone until the idle beat's next seventh tick (~1.05 s). The arm now repaints the prompt through the same hold as `Continue`.
+- **Every pending `/send --ask` delivers its answer.** Ask outcomes were held in a single optional slot, so a second ask displaced the first, dropping its receiver with any answer still unsent. The slot is now a `PendingAsks` set polled by one select arm: outcomes print as they arrive, each labelled with the peer it came from (`[peer reply] {peer}: …`, `[send] {peer}: …`), and the set is cancel-safe — an outcome taken off a receiver by a poll that loses a `select!` race waits for the next poll instead of vanishing. Line mode's synchronous ask prints through the same seam and labels its outcome too.
+- **`/send` is sent from this session, not from the peer it is addressed to.** Every delivery (`--prompt`, `--report`, `--ask`) built its message with the target's own id and no display name, so the receiving peer saw the message as sent by itself. The sender is now this session's id and display name; the resolved target only supplies the socket and the name in the confirmation. `peer` summaries also print through the raw seam like every REPL line.
+
 ## [0.68.0]
 
 ### Fixed
