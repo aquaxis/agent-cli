@@ -2,6 +2,13 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.67.0]
+
+### Fixed
+
+- **Spawned sub-agents leave on their own once their work is done.** Children launched in serve mode with `--exit-when-idle` — the `spawn` default — never exited, because the quiet check waited for a closed input channel that the serve loop never closes. A flagged child now begins its quiet exit as soon as its queue is empty after a processed input: it raises the session's `stopping` flag, so the IPC server refuses new prompts ("agent is stopping; message not accepted") instead of acking them, keeps serving for `QUIET_EXIT_SETTLE` (250 ms) anything it had already accepted, and then ends through the normal teardown. The serve teardown also re-polled the agent task's finished `JoinHandle`, so a quiet exit, a SIGTERM and `agent-cli stop` all panicked with "JoinHandle polled after completion" (exit 101); the handle is now awaited only once and each of these paths exits 0. Unit pins cover the queued and in-flight prompts served before the end, and an integration test (`an_exit_when_idle_peer_leaves_by_itself_after_its_work`) checks that a spawned peer leaves by itself and cleans up after its work.
+- **Idle notices print above the sub-agent status rows.** An out-of-band line arriving while the parent sat idle — an `[info]` such as a peer report, or the `[peer reply]` / `[send]` outcome of `/send --ask` — was printed from the idle caret over the sub-agent status band, stranding stale band rows while the notice itself was overwritten by the next repaint. The display task now hands such a line to the input loop, which clears the prompt block, prints the line, and repaints the band and the prompt below it. Separately, the renderer's erase on the render path dropped its spare-row bookkeeping (`clear_block` zeroed `spare_rows` even with `keep_spare`), so every band shrink left an orphaned blank row; spare rows are now kept across renders and absorbed only by a surrendering clear. Regression pins bind the idle notice to the input loop and the spare row's survival from beat to beat.
+
 ## [0.66.0]
 
 ### Fixed
