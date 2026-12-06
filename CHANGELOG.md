@@ -2,6 +2,12 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.62.0]
+
+### Changed
+
+- **Every live sub-agent's status is shown on its own terminal row.** The one-row composition shipped in 0.60.0 (`efb1f31`) joined all live children's faces with ` | ` into a single row; on the maintainer's direct order the band returns to one row PER sub-agent. `peer_status_rows` now maps each live child to its own row — oldest first (the spawn order), so the newest stands nearest the block end — and no join remains: each row carries only its own peer's face (`{spinner} peer {name} · {elapsed}[ · {turn}]`), flattened and cut with `truncate_display` to `width - 1` columns on its own, so a child's newline or control character can neither break its row nor touch a neighbour's, and a wide or crowded face overflows into nothing — the row truncates, the others stay untouched. The scrolled block's plumbing already counted a variable number of band rows, so the prompt renderer, the block plans and all paint sites compose the new rows unchanged. No children → no rows. The at-rest beat repaint, the spinner clock the rows ride and the band's display-only record are unchanged; the regression tests were re-pinned to the per-child semantics (spawn order, per-face flattening, per-row width budget, empty list, the exited child's row gone).
+
 ## [0.61.0]
 
 ### Changed
