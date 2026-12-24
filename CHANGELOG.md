@@ -2,6 +2,24 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.70.0]
+
+### Added
+
+- **Commands and prompts are accepted while a turn runs.** `Enter` used to do nothing until the turn ended. Now built-in `/` commands and `!` commands run at once, without stopping the turn. Prompts, custom commands and the built-ins that change the conversation (`/clear`, `/reset`, `/reload-persona`) are queued, confirmed with `[queued] …`, and run in the order they were submitted once the turn has ended. Cancelling the turn drops the queue and says how many lines went; `↑` brings each of them back.
+- **A `!` command can run beside a turn.** The prompt stays usable meanwhile. Only one runs at a time: a second one is refused and stays on the line. The first `Esc` (or `/cancel`) stops the command, the next one the turn. If the turn ends first, queued lines wait for the command.
+- **`/background` (or `/bg`) moves the running turn to a new sub-agent.** The sub-agent has the same provider, model, persona and configuration, gets the conversation with its tool calls and results, goes on with the work and reports the result back, while the prompt here is free. A running tool is finished first. **The sub-agent runs tools without asking**; `[permissions]` deny rules still apply. If it does not start or does not take the work, the turn goes on here. If it fails or is ended after it took the work and before it reports, this session is not told; see `doc/troubleshooting.md`.
+  - Refused with the backends that run the work in a session of their own: `claude-cli`, `codex-cli`, and `opencode` against a local server. Also refused when no turn of yours is running, when another agent started the turn, while a move is already in progress, and when `send_to` is not available to the sub-agent.
+
+### Fixed
+
+- **The prompt is no longer released too early.** The end of a turn started by a peer, or the second end notice of a failed turn, could end the wait for a turn that was still to come or still running.
+- **Answers and errors of very short turns are shown.** When a turn ended within about 100 ms of `Enter`, its answer or error never appeared on the screen.
+- **`Esc` right after submitting a line stops that turn.** The cancellation was lost if the turn had not started yet.
+- **A `!` command that prints without pause can be stopped.** `Esc` was lost while the command's output was backed up.
+- **`/stop` no longer prints over the screen or blocks the keys.** It waits in the background and its result is printed when it arrives; `/spawn` and `/send` do the same.
+- **`strata` uses the model and temperature it is given.** `--model` and the persona's `model` and `temperature` were ignored with this provider.
+
 ## [0.69.0]
 
 ### Fixed
