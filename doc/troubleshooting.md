@@ -381,6 +381,16 @@ after the one before it ends. The diagnostic ladder, read from the top:
 
 ## REPL Issues
 
+### A prompt reports `[answer]`, `[failed]` or `cancelled` instead of showing its text
+
+On a terminal every prompt you enter runs in a **sub-agent**, a process of its own; the main process only assigns prompts (see [`doc/usage.md`](usage.md), "Main agent and sub-agents"). There is therefore no live text, no reasoning and no tool output while it works — the answer arrives only when complete:
+
+- `[answer] <sub-agent> · <time> · <start of the prompt>` — the answer is below the head. An answer with no text shows `(no text)`.
+- `[failed] <sub-agent> · <time> · …` — the turn failed; the reason is below the head. See "A prompt ends with `[failed]`" below.
+- `[info] <sub-agent>: cancelled by user · …` — the prompt was cancelled (see "Cancelling while a sub-agent works" below).
+
+What the model had written by then follows as `partial answer:`, unless the sub-agent was killed (the code keeps no text in that case). This replaces live text during a turn by design; `[ui] show_thinking` and `[ui] show_progress` have no effect in this start. The full reasoning, tool calls and results are in the sub-agent's conversation log (`[runtime] log_dir`).
+
 ### Nothing is pasted after selecting the log with the mouse
 
 Start with `agent-cli doctor`: it prints the clipboard route in effect and,
@@ -514,6 +524,59 @@ What cancelling does — and does not — do:
 | An idle prompt | Unchanged: `Esc` leaves history browsing or clears the line, and `Ctrl+C` on an empty line exits |
 
 If a long shell command must be stoppable, give it a shorter `timeout_ms` in the tool call, or lower `[tools.bash] timeout_ms`.
+
+### How do I see what a sub-agent is doing / its status row is missing
+
+While sub-agents work, each one with a prompt shows a row above the prompt line: its name, the time since it got the prompt, and its activity — `starting`, `working`, `tool <name>`, `waiting for approval` or `cancelling`. Waiting prompts count at the end of the last row as `[n waiting]`.
+
+| Symptom | Cause / remedy |
+|------|------|
+| No row for a sub-agent | Idle sub-agents (they have no prompt) have no row; `/list` shows them. A sub-agent that is only starting appears as `starting` |
+| The rows are replaced by `… +N more` | The rows take at most a third of the screen height; the first rows are replaced when space runs out |
+| The activity does not advance | It comes from the registry and is refreshed periodically; a sub-agent stuck for a long time has likely lost its provider connection — cancel it with `Esc` |
+| The row says `waiting for approval` but nothing is asked | The approval can be on screen above — see "A tool call needs approval, but a sub-agent asked for it" below |
+| `/background` (or `/bg`) does nothing | Working as intended: on a terminal every prompt already runs in a sub-agent, so there is nothing to move |
+
+### A tool call needs approval, but a sub-agent asked for it
+
+A sub-agent never approves its own tool call. Every call that no `[permissions]` deny rule refuses is asked at the main prompt, as `[tool approval] <sub-agent> <tool> <arguments>` with the sub-agent named first, and the ordinary rules decide — deny and allow lists, `/auto on`, and the `y` / `N` answer (default denial).
+
+| Symptom | Cause / remedy |
+|------|------|
+| `[info] approval request withdrawn` appears, and the question is gone | The prompt the call belonged to ended meanwhile: the sub-agent was cancelled or stopped, or its turn ended first. Nothing was run, and nothing is waited for any more |
+| Every call is asked although `/auto on` is set | `/auto` is followed live, so a persistent ask points at the rules: a `[permissions]` deny rule refuses regardless — it also prints `[info] <sub-agent>: <tool> denied by permission rule: <rule>` |
+| A denial is final for the session | No. It answers one question; the same call comes back as a fresh question. Lasting prevention is a deny rule |
+| The request is taller than the screen | It is followed by a line that says so; control and invisible characters are shown as `\u{…}` so the call cannot be mistaken for something else |
+
+### A prompt ends with `[failed]`
+
+In the interactive start the process that answers your prompt is a sub-agent of its own. If it dies, is stopped (`/stop <peer>`, `agent-cli stop`), or the connection is lost while it still has your prompt, the prompt is not sent to another agent and is **not retried**: its tools may have taken effect already. It is reported instead:
+
+- `[failed] <sub-agent> · <time> · <start of the prompt>`, followed by the reason:
+  `the sub-agent ended without an answer; tools it ran may have taken effect`
+- What the model had written by then follows as `partial answer:`, unless the sub-agent was killed (then the screen shows only the `[failed]` line).
+- The next prompt works as usual, in a fresh sub-agent if need be.
+
+### A prompt ends with `[failed]`: the sub-agent did not start
+
+Every prompt runs in a sub-agent process, so its start can fail before any model call. The prompt is reported `[failed]` with `the sub-agent did not start:` and the reason:
+
+- **A broken configuration or persona file** — the sub-agent reads the config and persona files itself at its start; an error there fails just this prompt.
+- **A replaced binary** — the running image is refused when a sub-agent gets a protocol it does not know: `agent-cli was replaced; restart it`. The start falls back to re-exec'ing the running image, so a sub-agent usually still starts right after `agent-cli update`; a restart of agent-cli clears the mismatch for good (see `install.sh` notes about building and replacing `~/.local/bin/agent-cli`).
+- **A busy or unusable socket, no provider key**, or anything else the start checks before serving.
+- **No answer within 10 s** — `the sub-agent was not ready within 10 s`.
+
+The failed prompt is not retried; the next prompt works as usual.
+
+### Cancelling while a sub-agent works
+
+In the two-level start `Esc` (as well as `Ctrl+C` and `/cancel`) first drops your waiting prompts, then cancels your latest running one; each further press cancels the next. At the approval prompt `Esc` denies the tool and cancels the prompt of the sub-agent that asked. `[info] cancelling <sub-agent>` is printed at once; the prompt is reported `[info] <sub-agent>: cancelled by user · …` when it has stopped. A sub-agent that does not stop within 10 s is reported cancelled anyway and its process is ended (`[info] <sub-agent> did not stop within 10 s; ending its process. What it was doing may have taken effect`); it then has 2 s to end before it is killed. Cancelling does not retry the prompt. See [Cancelling](usage.md#cancelling) in [`doc/usage.md`](usage.md).
+
+Details:
+
+- A waiting `/clear` or `/reload-persona` is dropped with the prompts; the lines stay in the input history. `↑` brings each back.
+- `/cancel` with nothing running or waiting says `[info] nothing to cancel`.
+- A command `bash` or `monitor` already started is not stopped and may take effect; see "Cancelling a running turn" below.
 
 ### `/background` does not move the turn
 

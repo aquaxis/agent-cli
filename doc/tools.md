@@ -16,6 +16,10 @@ model by the HTTP backends (`claude`, `codex`, `ollama`, `opencode`,
 `opencode-go`, `llama.cpp`), which return `tool_use` requests that `agent-cli`
 executes through the approval flow described below.
 
+In the two-level interactive start the main agent's sub-agents see this same
+registry with no `spawn` tool, so an agent that is to create peers runs
+outside those two levels (see the `spawn` tool below).
+
 The `claude-cli` backend is different, because the model it drives is Claude
 Code, which carries tools of its own:
 
@@ -57,6 +61,14 @@ not depend on the current process. It is registered in the tool set but, unlike
 the other tools, is **not** in the default `[tools] enabled`, because
 autonomous process creation is more impactful than peer messaging; add `spawn`
 to `[tools] enabled` (or a persona's `allowed_tools`) to offer it to the model.
+The interactive start never offers it, however the configuration is written:
+its sub-agents there create no agents of their own, and the main agent makes no
+model call that could ask for one. There you distribute work by entering several
+prompts. An agent that is to create peers itself stays outside those two levels:
+for example one started with `agent-cli spawn --name lead` and prompted with
+`/send lead …`, or `agent-cli ask lead "…"`. Its sub-agents are the `serve`
+processes with a sub-agent link described in
+[`doc/architecture.md`](architecture.md) §3.4.
 It is the tool-level equivalent of the `agent-cli spawn` subcommand /
 `/spawn` REPL command (see [`usage.md`](usage.md) "Detached agents").
 

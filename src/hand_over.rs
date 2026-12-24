@@ -22,7 +22,7 @@ pub const DELIVERY_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long a sub-agent that was asked to end may take before it is killed. A
 /// little more than the time a headless agent gives its own running turn.
-const END_LIMIT: Duration = Duration::from_secs(12);
+pub const END_LIMIT: Duration = Duration::from_secs(12);
 /// How long the process may take to disappear after that.
 const KILL_LIMIT: Duration = Duration::from_secs(2);
 
@@ -63,34 +63,41 @@ impl SpareAgent {
 
     /// [`end`](Self::end) with `limit` for the orderly exit before it is killed.
     pub async fn end_within(&mut self, limit: Duration) -> bool {
-        self.signal(libc::SIGTERM);
-        if !self.gone_within(limit).await {
-            self.signal(libc::SIGKILL);
-            if !self.gone_within(KILL_LIMIT).await {
-                return false;
-            }
+        if !end_process(self.entry.pid, limit).await {
+            return false;
         }
         self.armed = false;
         true
     }
+}
 
-    async fn gone_within(&self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while pid_alive(self.entry.pid) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        true
+/// Ask the process of a sub-agent to end, kill it if it has not within `limit`,
+/// and wait until it is gone. `false` means it is still there.
+pub async fn end_process(pid: u32, limit: Duration) -> bool {
+    signal(pid, libc::SIGTERM);
+    if gone_within(pid, limit).await {
+        return true;
     }
+    signal(pid, libc::SIGKILL);
+    gone_within(pid, KILL_LIMIT).await
+}
 
-    fn signal(&self, signal: libc::c_int) {
-        if pid_alive(self.entry.pid) {
-            // Safety: plain kill(2) on the pid the sub-agent registered.
-            unsafe {
-                libc::kill(self.entry.pid as libc::pid_t, signal);
-            }
+async fn gone_within(pid: u32, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while pid_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
+fn signal(pid: u32, signal: libc::c_int) {
+    if pid_alive(pid) {
+        // Safety: plain kill(2) on the pid the sub-agent reported.
+        unsafe {
+            libc::kill(pid as libc::pid_t, signal);
         }
     }
 }
@@ -100,7 +107,7 @@ impl Drop for SpareAgent {
         // A live agent has its socket; without it the process is on its way
         // out already, and its pid may soon be another's.
         if self.armed && self.entry.socket.exists() {
-            self.signal(libc::SIGTERM);
+            signal(self.entry.pid, libc::SIGTERM);
         }
     }
 }

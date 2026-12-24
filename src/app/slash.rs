@@ -188,6 +188,9 @@ pub(super) fn handle_permissions_command(state: &Arc<ReplState>, raw_mode: bool)
         out.push_str(&format!("  default_mode: {}\n", rules.default_mode()));
         out.push_str("  a deny outranks an allow, the default mode, and /auto on\n");
     }
+    if state.team.is_some() {
+        out.push_str("  these rules decide for the sub-agents too\n");
+    }
     for warning in rules.warnings() {
         out.push_str(&format!("  warning: {warning}\n"));
     }
@@ -222,6 +225,21 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "cancel",
     "commands",
     "reload-commands",
+];
+
+/// `/help`'s lines on the keys and the sub-agents of an interactive start.
+const TEAM_HELP: &[&str] = &[
+    "  Enter                       Give the line to a sub-agent. The prompt stays free: more",
+    "                              prompts run at the same time, up to [spawn] max_children;",
+    "                              the rest wait. /clear, /reset and /reload-persona wait for",
+    "                              the prompts before them.",
+    "  Esc, Ctrl-C                 Stop a running shell command, else cancel the latest running",
+    "                              prompt and drop the waiting ones; once more for the next. At",
+    "                              the tool-approval prompt, deny the tool and cancel the prompt",
+    "                              of the sub-agent that asks. With nothing running, clear the line.",
+    "  Sub-agents                  Each working sub-agent has a row above the prompt: its name,",
+    "                              the time since it got the prompt and what it is doing. Its",
+    "                              answer appears when it is complete.",
 ];
 
 /// Return command names (without `/`) that start with `prefix`, built-in names
@@ -406,6 +424,8 @@ pub(super) async fn run_repl_command(
     match cmd {
         "quit" | "exit" => return CommandResult::Quit,
         "help" => {
+            // What the sub-agents of an interactive start change.
+            let team = state.team.is_some();
             raw_println(raw_mode, "Commands:");
             raw_println(raw_mode, "  /list                       List currently running peers (id / name / provider / model / role).");
             raw_println(raw_mode, "  /send [--report|--ask] <peer> <text>");
@@ -420,19 +440,37 @@ pub(super) async fn run_repl_command(
                 "  /tools                      List tools enabled for this agent.",
             );
             raw_println(raw_mode, "  /persona                    Show this agent's persona (role / skills / source path).");
-            raw_println(raw_mode, "  /reload-persona             Re-resolve and reload the persona; system prompt is replaced, history kept.");
+            if team {
+                raw_println(raw_mode, "  /reload-persona             Re-resolve and reload the persona once the earlier prompts are");
+                raw_println(raw_mode, "                              done; new sub-agents take it up and get the conversation.");
+            } else {
+                raw_println(raw_mode, "  /reload-persona             Re-resolve and reload the persona; system prompt is replaced, history kept.");
+            }
             raw_println(raw_mode, "  /spawn [name] [provider]    Create a detached agent-cli peer that outlives this session.");
-            raw_println(raw_mode, "  /background, /bg            Move the running turn to a new sub-agent, which goes on with it,");
-            raw_println(raw_mode, "                              runs tools without asking (deny rules still apply) and");
-            raw_println(raw_mode, "                              reports the result back here; the prompt is free at once.");
+            if team {
+                raw_println(raw_mode, "  /background, /bg            Nothing to do: prompts already run in sub-agents.");
+            } else {
+                raw_println(raw_mode, "  /background, /bg            Move the running turn to a new sub-agent, which goes on with it,");
+                raw_println(raw_mode, "                              runs tools without asking (deny rules still apply) and");
+                raw_println(raw_mode, "                              reports the result back here; the prompt is free at once.");
+            }
             raw_println(raw_mode, "  /stop <peer>                Stop a running peer (id or name); detached agents too.");
             raw_println(
                 raw_mode,
                 "  /peer <id_or_name>          Show a peer's persona summary.",
             );
             raw_println(raw_mode, "  /history [n]                Show last n (default 20) user inputs from this session.");
-            raw_println(raw_mode, "  /clear, /reset              Clear conversation history (persona / system prompt are kept).");
-            raw_println(raw_mode, "  /cancel                     Request cancel of the in-flight AI response or tool call.");
+            if team {
+                raw_println(raw_mode, "  /clear, /reset              Once the earlier prompts are done, forget the conversation and");
+                raw_println(
+                    raw_mode,
+                    "                              end the sub-agents (the persona is kept).",
+                );
+                raw_println(raw_mode, "  /cancel                     Cancel the latest running prompt and drop the waiting ones.");
+            } else {
+                raw_println(raw_mode, "  /clear, /reset              Clear conversation history (persona / system prompt are kept).");
+                raw_println(raw_mode, "  /cancel                     Request cancel of the in-flight AI response or tool call.");
+            }
             raw_println(raw_mode, "  /auto [on|off|status]       Toggle tool-approval skip. No arg / 'status' shows current value.");
             raw_println(raw_mode, "  /permissions                Show the [permissions] rules in force and where they came from.");
             raw_println(raw_mode, "  /commands                   List custom slash commands from .agent-cli/commands.");
@@ -466,27 +504,33 @@ pub(super) async fn run_repl_command(
                 raw_mode,
                 "                              terminal instead ([ui] mouse_select, copy_command).",
             );
-            raw_println(raw_mode, "  Enter while a turn runs     / and ! commands run at once, without stopping the turn;");
-            raw_println(
-                raw_mode,
-                "                              prompts, custom commands, /clear, /reset and",
-            );
-            raw_println(raw_mode, "                              /reload-persona are queued and run in order after it.");
-            raw_println(raw_mode, "  Esc                         Stop a running turn or shell command (the shell command");
-            raw_println(raw_mode, "                              first, if both run) and drop the queue; at the tool-approval");
-            raw_println(raw_mode, "                              prompt, deny the pending tool. After the stop, the line");
-            raw_println(
+            if team {
+                for line in TEAM_HELP {
+                    raw_println(raw_mode, line);
+                }
+            } else {
+                raw_println(raw_mode, "  Enter while a turn runs     / and ! commands run at once, without stopping the turn;");
+                raw_println(
+                    raw_mode,
+                    "                              prompts, custom commands, /clear, /reset and",
+                );
+                raw_println(raw_mode, "                              /reload-persona are queued and run in order after it.");
+                raw_println(raw_mode, "  Esc                         Stop a running turn or shell command (the shell command");
+                raw_println(raw_mode, "                              first, if both run) and drop the queue; at the tool-approval");
+                raw_println(raw_mode, "                              prompt, deny the pending tool. After the stop, the line");
+                raw_println(
                 raw_mode,
                 "                              reads [info] cancelled by user and the prompt is",
             );
-            raw_println(raw_mode, "                              re-displayed.");
-            raw_println(
+                raw_println(raw_mode, "                              re-displayed.");
+                raw_println(
                 raw_mode,
                 "  Subagents                   Each running subagent shows its name and operating",
             );
-            raw_println(raw_mode, "                              time stacked above the clock block; the row goes when");
-            raw_println(raw_mode, "                              the subagent ends, and the clock takes the bottom line back");
-            raw_println(raw_mode, "                              while the agent runs, the prompt when you can type again.");
+                raw_println(raw_mode, "                              time stacked above the clock block; the row goes when");
+                raw_println(raw_mode, "                              the subagent ends, and the clock takes the bottom line back");
+                raw_println(raw_mode, "                              while the agent runs, the prompt when you can type again.");
+            }
             raw_println(raw_mode, "");
             raw_println(raw_mode, "Tool approval can be skipped via:");
             raw_println(
@@ -519,6 +563,7 @@ pub(super) async fn run_repl_command(
         }
         "auto" => handle_auto_command(arg, state, raw_mode),
         "permissions" => handle_permissions_command(state, raw_mode),
+        // The Team carries both out once the prompts before them are done.
         "clear" | "reset" => {
             // Clear conversation history (keep only system prompt).
             if input_tx.deliver(AgentInput::ClearHistory).await.is_err() {
@@ -572,6 +617,13 @@ pub(super) async fn run_repl_command(
             } else {
                 raw_println(raw_mode, &format!("tools: {}", state.tool_names.join(", ")));
             }
+            if let Some(team) = state.team.as_ref().filter(|t| !t.mcp_servers.is_empty()) {
+                let servers = team.mcp_servers.join(", ");
+                raw_println(
+                    raw_mode,
+                    &format!("MCP servers (connected by each sub-agent): {servers}"),
+                );
+            }
         }
         "persona" => {
             let p = state.persona.read().await;
@@ -586,6 +638,8 @@ pub(super) async fn run_repl_command(
             // the agent is idle, the flag would sit un-consumed (nothing is
             // unwinding, and the unwind-end clear never runs) and every later
             // peer prompt would skip until a manual prompt ran.
+            // With sub-agents no turn is ever in flight here, and the Team acts
+            // on the message.
             raise_cancel_if_turn_in_flight(&state.cancel, &state.turn_in_flight);
             let _ = input_tx.deliver(AgentInput::Cancel).await;
         }
@@ -877,7 +931,15 @@ pub(super) async fn send_to_peer(
                 let msg = send_prompt_message(own_id, own_name, text);
                 wait_or_hand_over(raw_mode, async move {
                     match crate::ipc::client::send(&p.socket, &msg).await {
-                        Ok(_) => Report::done(format!("delivered to {}", p.id)),
+                        Ok(crate::ipc::IpcMessage::Ack { .. }) => {
+                            Report::done(format!("delivered to {}", p.id))
+                        }
+                        Ok(crate::ipc::IpcMessage::Error { message }) => {
+                            Report::failed(format!("[error] {} refused: {message}", p.id))
+                        }
+                        Ok(other) => {
+                            Report::failed(format!("[error] unexpected response: {other:?}"))
+                        }
                         Err(e) => Report::failed(format!("[error] {e}")),
                     }
                 })
@@ -961,39 +1023,44 @@ pub(super) async fn reload_persona(
     input_tx: &impl AgentOutlet,
     raw_mode: bool,
 ) {
-    let resolution = match persona::resolve(
+    // The Team applies it when the prompts before it are done, and says so.
+    let applied = match &state.team {
+        Some(_) => None,
+        None => match apply_persona(state).await {
+            Ok(message) => Some(message),
+            Err(e) => {
+                raw_eprintln(raw_mode, &format!("[error] {e}"));
+                return;
+            }
+        },
+    };
+    let prompt = state.persona.read().await.to_system_prompt();
+    if let Err(e) = input_tx.deliver(AgentInput::SetSystemPrompt(prompt)).await {
+        raw_eprintln(raw_mode, &format!("[error] {e}"));
+        return;
+    }
+    if let Some(message) = applied {
+        raw_println(raw_mode, &message);
+    }
+}
+
+/// Resolve the persona again and make it this session's. Returns what to tell
+/// the user.
+pub(super) async fn apply_persona(state: &ReplState) -> std::result::Result<String, String> {
+    let resolution = persona::resolve(
         state.cli_persona_path.as_deref(),
         &state.persona_file_setting,
         &state.agents_dir,
         state.name.as_deref(),
         state.project_persona_path.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            raw_eprintln(raw_mode, &format!("[error] {e}"));
-            return;
-        }
+    )
+    .map_err(|e| e.to_string())?;
+    let source = match &resolution.persona.source_path {
+        Some(path) => path.display().to_string(),
+        None => "(builtin default)".to_string(),
     };
-    let prompt = resolution.persona.to_system_prompt();
-    {
-        let mut guard = state.persona.write().await;
-        *guard = resolution.persona;
-    }
-    if let Err(e) = input_tx.deliver(AgentInput::SetSystemPrompt(prompt)).await {
-        raw_eprintln(raw_mode, &format!("[error] {e}"));
-        return;
-    }
-    let p = state.persona.read().await;
-    raw_println(
-        raw_mode,
-        &format!(
-            "persona reloaded from {}",
-            match &p.source_path {
-                Some(path) => path.display().to_string(),
-                None => "(builtin default)".to_string(),
-            }
-        ),
-    );
+    *state.persona.write().await = resolution.persona;
+    Ok(format!("persona reloaded from {source}"))
 }
 
 pub(super) fn peer_summary(arg: &str, registry_dir: &Path, raw_mode: bool) {
@@ -1093,11 +1160,22 @@ mod tests {
         tokio::sync::mpsc::Receiver<crate::ipc::IpcMessage>,
         crate::id::AgentId,
     ) {
+        let socket = registry_dir.join(format!("{}.sock", AgentId::new()));
+        let server = crate::ipc::server::IpcServer::bind(socket).await.unwrap();
+        register_peer(registry_dir, name, server)
+    }
+
+    /// Make `server` the peer called `name`.
+    fn register_peer(
+        registry_dir: &Path,
+        name: &str,
+        mut server: crate::ipc::server::IpcServer,
+    ) -> (
+        tokio::sync::mpsc::Receiver<crate::ipc::IpcMessage>,
+        crate::id::AgentId,
+    ) {
         let id = AgentId::new();
-        let socket = registry_dir.join(format!("{}.sock", id.as_str()));
-        let mut server = crate::ipc::server::IpcServer::bind(socket.clone())
-            .await
-            .unwrap();
+        let socket = server.socket_path.clone();
         let rx = server.take_rx().unwrap();
         // The server must outlive this helper: its `Drop` deletes the socket
         // file, and `list_entries` prunes an entry whose socket is gone (the
@@ -1280,6 +1358,30 @@ mod tests {
         };
         let report = command.0.await;
         assert!(report.failed && report.text.starts_with("[stop] "));
+    }
+
+    /// What the peer answered decides, not that it answered.
+    #[tokio::test]
+    async fn a_refused_send_is_not_reported_as_delivered() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = crate::ipc::server::IpcServer::bind_refusing(
+            dir.path().join("kid.sock"),
+            "this agent works for another".into(),
+        )
+        .await
+        .unwrap();
+        let (_seen_rx, peer_id) = register_peer(dir.path(), "kid", server);
+        let CommandResult::Background(command) =
+            send_to_peer("kid hello", dir.path(), &AgentId::new(), None, true).await
+        else {
+            panic!("not handed over");
+        };
+        assert_eq!(
+            command.0.await,
+            Report::failed(format!(
+                "[error] {peer_id} refused: this agent works for another"
+            ))
+        );
     }
 
     #[test]

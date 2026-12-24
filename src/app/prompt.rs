@@ -27,6 +27,66 @@ pub(super) struct RenderParams<'a> {
     pub(super) marker: Option<&'a str>,
 }
 
+/// The line that asks for the approval of a tool call. It is shown in full,
+/// and nothing in it can move the cursor, hide or reorder what the user is
+/// asked about: the tool's name and its arguments come from the model.
+pub(super) fn approval_text(request: &ApprovalRequest) -> String {
+    let asker = match &request.asker {
+        Some(name) => format!("{name} "),
+        None => String::new(),
+    };
+    visible(&format!(
+        "[tool approval] {asker}{} {}",
+        request.tool_name, request.args
+    ))
+}
+
+/// The row below a request that is taller than the screen: what it asks, and for
+/// whom, has scrolled out of sight.
+pub(super) fn long_request_line(
+    request: &ApprovalRequest,
+    width: usize,
+    height: usize,
+) -> Option<String> {
+    let rows = usize::from(printed_rows(&approval_text(request), width)?);
+    let asker = request.asker.as_deref()?;
+    // It shares the screen with this row and the question.
+    (rows + 2 > height)
+        .then(|| format!("[request of {asker}: {rows} rows; scroll up to read all of it]"))
+}
+
+/// `text` with every character that acts on the display, or that shows nothing,
+/// written as `\u{…}`.
+pub(super) fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_deceptive(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_deceptive(c: char) -> bool {
+    c.is_control() // C0, DEL and C1
+        || matches!(c,
+            // Line and paragraph separators.
+            '\u{2028}' | '\u{2029}'
+            // Bidirectional marks, embeddings, overrides and isolates.
+            | '\u{061C}' | '\u{200E}' | '\u{200F}'
+            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            // Characters without a shape of their own.
+            | '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}'
+            | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2065}'
+            | '\u{206A}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}')
+}
+
 /// Compute the rendered layout of a prompt + edit buffer for a terminal of the
 /// given width. Returns `(end_row, cursor_row, cursor_col)`, all measured in
 /// terminal cells relative to the top-left of the rendered block:
@@ -577,4 +637,75 @@ pub(super) fn seam_note_line(msg: &str) {
 /// seam does not track.
 pub(super) fn seam_poison() {
     SEAM_ROWS.fetch_add(SEAM_POISON, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(asker: Option<&str>, tool: &str, args: serde_json::Value) -> String {
+        let (response, _rx) = oneshot::channel();
+        approval_text(&ApprovalRequest {
+            asker: asker.map(str::to_string),
+            tool_name: tool.into(),
+            args,
+            response,
+        })
+    }
+
+    #[test]
+    fn an_approval_names_the_call_and_who_asks() {
+        let args = serde_json::json!({"command": "echo 日本語 > \"a b\""});
+        assert_eq!(
+            asked(None, "bash", args.clone()),
+            format!("[tool approval] bash {args}")
+        );
+        assert_eq!(
+            asked(Some("sub-7f3a-1"), "bash", args.clone()),
+            format!("[tool approval] sub-7f3a-1 bash {args}")
+        );
+    }
+
+    /// The request scrolls away above the question, and with it who asks.
+    #[test]
+    fn a_request_taller_than_the_screen_says_so() {
+        let (response, _rx) = oneshot::channel();
+        let request = ApprovalRequest {
+            asker: Some("sub-1".into()),
+            tool_name: "bash".into(),
+            args: serde_json::json!({ "command": "x".repeat(400) }),
+            response,
+        };
+        let line = long_request_line(&request, 40, 12).unwrap();
+        assert!(line.starts_with("[request of sub-1: 12 rows;"), "{line}");
+        assert_eq!(long_request_line(&request, 40, 14), None);
+    }
+
+    #[test]
+    fn an_approval_cannot_carry_what_deceives_the_eye() {
+        for (c, shown) in [
+            ('\u{1b}', "\\u001b"), // JSON's own escape comes first.
+            ('\u{7f}', "\\u{7f}"),
+            ('\u{9b}', "\\u{9b}"),
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{200b}', "\\u{200b}"),
+            ('\u{e0041}', "\\u{e0041}"),
+        ] {
+            let text = asked(
+                None,
+                "bash",
+                serde_json::json!({ "command": format!("a{c}b") }),
+            );
+            assert_eq!(
+                text,
+                format!("[tool approval] bash {{\"command\":\"a{shown}b\"}}")
+            );
+        }
+        // The name is the model's as well, and no JSON escapes it.
+        assert_eq!(
+            asked(None, "x\r\n\u{1b}[2Kapprove?", serde_json::json!({})),
+            "[tool approval] x\\u{d}\\u{a}\\u{1b}[2Kapprove? {}"
+        );
+    }
 }

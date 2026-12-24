@@ -209,9 +209,52 @@ pub fn truncate_tail_tool_results(
     truncated
 }
 
+/// Weight of `text` in estimated tokens; see [`estimate_tokens`].
+pub fn text_tokens(text: &str) -> usize {
+    weighted_chars(text).div_ceil(4)
+}
+
+/// `text` without its middle, if it weighs more than `tokens`: what a text is
+/// about stands at its start, and what came of it at its end.
+pub fn cut_middle(text: &str, tokens: usize) -> Option<String> {
+    if text_tokens(text) <= tokens {
+        return None;
+    }
+    let half = tokens.saturating_mul(4) / 2;
+    let fits = |chars: &mut dyn Iterator<Item = char>| {
+        let mut weight = 0;
+        chars
+            .take_while(|c| {
+                weight += if is_wide(*c) { 3 } else { 1 };
+                weight <= half
+            })
+            .map(char::len_utf8)
+            .sum::<usize>()
+    };
+    let head = fits(&mut text.chars());
+    let tail = text.len() - fits(&mut text.chars().rev());
+    let dropped = text[head..tail].chars().count();
+    Some(format!(
+        "{}\n… [{dropped} characters left out] …\n{}",
+        &text[..head],
+        &text[tail..]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_text_loses_its_middle_only() {
+        assert_eq!(cut_middle("short", 10), None);
+        let cut = cut_middle(&format!("ab{}yz", "x".repeat(96)), 2).unwrap();
+        assert_eq!(cut, "abxx\n… [92 characters left out] …\nxxyz");
+        // Wide characters weigh three, and none is split.
+        let cut = cut_middle(&"あ".repeat(40), 3).unwrap();
+        assert_eq!(cut, "ああ\n… [36 characters left out] …\nああ");
+        assert!(cut_middle("xy", 0).unwrap().contains("[2 characters"));
+    }
 
     fn sys(s: &str) -> Message {
         Message::System { content: s.into() }

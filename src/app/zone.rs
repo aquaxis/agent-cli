@@ -377,7 +377,7 @@ pub(super) fn zone_beat(block_rows: &[String]) {
         ind.peer_clock_advance();
         ind.peer_spinner_glyph()
     };
-    let peers = live_peer_lines(&session.registry_dir, &session.self_id, width, glyph)
+    let peers = live_peer_lines(&session.registry_dir, &session.self_id, None, width, glyph)
         .into_iter()
         .map(|l| session.theme.err(Role::Peer, &l).into_owned())
         .collect::<Vec<_>>();

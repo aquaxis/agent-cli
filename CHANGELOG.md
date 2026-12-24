@@ -2,6 +2,18 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.71.0]
+
+### Added
+
+- **The interactive start runs two levels.** The main agent hands every typed prompt to a sub-agent over a private link and reports the answer; the sub-agents are reused, with at most [spawn] `max_children` running in parallel. Approval of a sub-agent's tool calls is asked at the main prompt; `Esc` cancels; `/clear` and `/reload-persona` wait for the prompts entered before them.
+
+### Fixed
+
+- **A provider error after a tool call left the history invalid (D-6).** The history kept the assistant message with the `tool_use` but no `tool_result` came after it, and nothing the following turns said satisfied the backends that reject that shape.
+- **An agent could not start new agents after its binary file was replaced (A-13).** The restarted subprocess now serves again as before.
+- **`/send` to a stopping peer reported "delivered" (E-10).** Delivery is now refused while the peer is stopping.
+
 ## [0.70.0]
 
 ### Added

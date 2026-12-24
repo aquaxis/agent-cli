@@ -47,7 +47,12 @@ pub enum Command {
     /// Run headless: register and serve peers over IPC without an interactive
     /// REPL. This is the target a detached `spawn` launches; it can also be run
     /// directly to get a foreground headless agent.
-    Serve,
+    Serve {
+        /// Set by an interactive agent-cli on the sub-agents it starts: take
+        /// prompts from it alone, over stdin, and ask it about tool calls.
+        #[arg(long, hide = true)]
+        sub_agent: bool,
+    },
 
     /// Spawn a detached agent-cli process that does not depend on this one:
     /// it runs in its own session, self-registers as a peer, and outlives the
@@ -356,7 +361,10 @@ mod tests {
     fn cli_parses_serve() {
         let cli =
             Cli::try_parse_from(["agent-cli", "serve", "--name", "worker"]).expect("parse serve");
-        assert!(matches!(cli.command, Some(Command::Serve)));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve { sub_agent: false })
+        ));
         assert_eq!(cli.run_args.name.as_deref(), Some("worker"));
     }
 
@@ -369,7 +377,10 @@ mod tests {
 
         let cli = Cli::try_parse_from(["agent-cli", "serve", "--group", "team"])
             .expect("parse serve --group");
-        assert!(matches!(cli.command, Some(Command::Serve)));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve { sub_agent: false })
+        ));
         assert_eq!(cli.run_args.group.as_deref(), Some("team"));
     }
 

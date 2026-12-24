@@ -354,7 +354,12 @@ pub(super) fn live_children_states(
     registry_dir: &Path,
     self_id: &crate::id::AgentId,
 ) -> Vec<(String, std::time::Duration, Option<String>)> {
-    let mut children = crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default();
+    children_states(crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default())
+}
+
+fn children_states(
+    mut children: Vec<RegistryEntry>,
+) -> Vec<(String, std::time::Duration, Option<String>)> {
     // The band's rows stack from the row just above the block (or the clock)
     // that holds the bottom; the sort keeps the oldest child's row on top —
     // the newest nearest the block end.
@@ -379,17 +384,47 @@ pub(super) fn peer_display_name(e: &crate::ipc::registry::RegistryEntry) -> Stri
 /// the registry read and the composition in one call. `glyph` is the Terminal
 /// Spinner the running rows carry (R3.1); `SPINNER_FRAMES[0]` keeps the pure
 /// rows the pins assert byte-for-byte equal to the shipped ones.
+///
+/// With a `team` its sub-agents come first, as it describes them: the time
+/// counts from the prompt, and an idle one has no row.
 pub(super) fn live_peer_lines(
     registry_dir: &Path,
     self_id: &crate::id::AgentId,
+    team: Option<&TeamView>,
     width: usize,
     glyph: char,
 ) -> Vec<String> {
-    peer_status_rows(
-        &live_children_states(registry_dir, self_id),
+    let Some(team) = team else {
+        let children = live_children_states(registry_dir, self_id);
+        return peer_status_rows(&children, width, Some(glyph));
+    };
+    let children = crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default();
+    let (members, others): (Vec<_>, Vec<_>) = children
+        .into_iter()
+        .partition(|e| team.is_member(e.name.as_deref()));
+    let turn_of = |name: &str| {
+        let member = members.iter().find(|e| e.name.as_deref() == Some(name))?;
+        member.turn.clone()
+    };
+    let mut rows = team.rows(turn_of, width, glyph);
+    rows.extend(peer_status_rows(
+        &children_states(others),
         width,
         Some(glyph),
-    )
+    ));
+    cap_rows(rows, terminal_height() / 3)
+}
+
+/// At most `max` rows, one at least: `[spawn] max_children` has no upper limit,
+/// and a block taller than the screen could not be erased again.
+fn cap_rows(mut rows: Vec<String>, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    if rows.len() > max {
+        let hidden = rows.len() - (max - 1);
+        // The last ones stay, because the number that wait stands there.
+        rows.splice(..hidden, [format!("… +{hidden} more")]);
+    }
+    rows
 }
 
 /// The transcript offset the scrolled body is sliced at, given the view's
@@ -515,4 +550,18 @@ pub(super) fn draw_scroll_overlay(
         },
     );
     overlay.last_draw = std::time::Instant::now();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_many_rows_are_counted_and_the_last_ones_stay() {
+        let rows = |n: usize| (1..=n).map(|i| format!("r{i}")).collect::<Vec<_>>();
+        assert_eq!(cap_rows(rows(3), 3), rows(3));
+        assert_eq!(cap_rows(rows(5), 3), ["… +3 more", "r4", "r5"]);
+        assert_eq!(cap_rows(rows(2), 0), ["… +2 more"]);
+        assert!(cap_rows(Vec::new(), 0).is_empty());
+    }
 }

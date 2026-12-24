@@ -35,7 +35,10 @@ src/
 ├── cli.rs               ... clap argument definitions
 ├── app/
 │   ├── mod.rs           ... `run` REPL body / run_input_loop (raw + line mode) / PromptState / prompt + candidate rendering / display task / wait_for_termination_signal
-│   ├── slash.rs         ... slash-command dispatch / Tab completion and suggestions / peer commands
+│   ├── team.rs          ... the interactive main agent: assignment / approvals / notices / status rows
+│   ├── record.rs        ... the Team's conversation record, and what it passes on
+│   ├── sub_agent.rs     ... `serve --sub-agent`: the sub-agent's side of its link
+│   ├── slash.rs         ... slash-command dispatch / Tab completion and suggestions / peer commands / /help's two-level lines
 │   ├── submit.rs        ... a submitted line: classification / line queue / own-turn numbering / turn progress / cancel order
 │   ├── background.rs    ... `/background`: refusal rules / launching the sub-agent / the loop's side of the hand-over
 │   ├── indicator.rs     ... StatusIndicator (spinner + elapsed row) / display_event / tool-line shortening
@@ -81,17 +84,20 @@ src/
 │   ├── glob.rs          ... glob pattern file search
 │   ├── grep.rs          ... regex content search
 │   ├── monitor.rs       ... long-running command monitor
-│   ├── spawn.rs         ... detached peer creation (opt-in, not enabled by default)
+│   ├── spawn.rs         ... detached peer creation (opt-in, not enabled by default; an interactive start never offers it)
 │   ├── list_agents.rs   ... the agents this one created (own subtree only)
 │   ├── stop_agent.rs    ... stop an agent this one created (own subtree only)
 │   ├── websearch.rs     ... web search (config-driven)
 │   ├── webfetch.rs      ... URL fetch + HTML-to-text
 │   └── send_to.rs       ... peer prompt delivery
+├── tests/
+│   └── sub_agent.rs     ... integration: a process in sub-agent mode over a real socket pair
 ├── ipc/
-│   ├── mod.rs           ... IpcMessage (Prompt / PromptReply / Ack / Error / Ping / Pong / Context / Shutdown)
-│   ├── server.rs        ... UnixListener (0600) / Drop performs accept abort + socket deletion
+│   ├── mod.rs           ... IpcMessage (Prompt / PromptReply / Ack / Error / Ping / Pong / Context / Shutdown) / TurnOutcome
+│   ├── server.rs        ... UnixListener (0600) / Drop performs accept abort + socket deletion / the refusal a sub-agent answers with
 │   ├── client.rs        ... UnixStream
-│   └── registry.rs      ... <agent-id>.{sock,json} scan / Drop performs automatic cleanup
+│   ├── registry.rs      ... <agent-id>.{sock,json} scan / Drop performs automatic cleanup
+│   ├── link.rs          ... the sub-agent link: ToSub / ToMain messages over a socket pair as stdin, JSON-lines framing
 └── mcp/
     ├── mod.rs           ... MCP client: McpTool, connect_all / attach, probe_all
     ├── client.rs        ... McpClient + McpTransport seam; StdioTransport (subprocess JSON-RPC)
@@ -103,7 +109,7 @@ Key types:
 
 - `Agent.auto_approve: Arc<AtomicBool>` -- toggled at runtime with `/auto on|off`
 - `Agent.approval_tx: Option<mpsc::Sender<ApprovalRequest>>` -- approval request path to the input loop
-- `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<bool>) }` -- REPL input loop state
+- `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<bool>) }` -- the piped loop's state; `ReplState.team: Option<Arc<TeamView>>` says the interactive (raw-mode) start runs the two-level form instead (`app/team.rs`)
 
 ## 3. Core Data Flows
 
@@ -120,9 +126,9 @@ stdin -> run_input_loop -> mpsc -> Agent loop -> Provider -> ProviderEvent strea
             +-- On receiving agent_idle, transitions Pending -> Ready and redraws the next prompt `> `
 ```
 
-- `run_input_loop` holds `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<bool>) }` and multiplexes 4 channels (shutdown / idle / approval / stdin) via `tokio::select!`.
+- `run_input_loop` holds `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<bool>) }` and multiplexes 4 channels (shutdown / idle / approval / stdin) via `tokio::select!`. In the two-level start (`ReplState.team` is set) no turn ever runs in this process, so the loop never holds `Pending`: every line is handed to the **Team** (`app/team.rs`), and §3.4 describes where a prompt goes.
 - It has two front ends. With a TTY it runs `run_input_loop_raw`: crossterm raw mode, key events handled by `handle_key`, edit buffer and history cursor in `editor.rs`, prompt redrawn with the command candidates on the row above it, and `Tab` completion resolved against the same candidate list (`command_completion`). Otherwise (pipe, redirect, tests) it runs `run_input_loop_line` over `BufReader::lines()`. Both feed the same `AgentInput` channel, so tool use, approval, and custom commands behave identically in either mode.
-- Immediately after sending user input, it transitions to `Pending` and suppresses stdin reads until `Done` is received (via `mpsc::<()>` from `display_task`). This prevents interleaving of streaming output and input echo, and it is also why piped input reaches EOF only after the in-flight turn has finished.
+- Piped input runs the single-agent form described in the rest of this section. After sending user input it transitions to `Pending` and suppresses stdin reads until `Done` is received (via `mpsc::<()>` from `display_task`). This prevents interleaving of streaming output and input echo, and it is also why piped input reaches EOF only after the in-flight turn has finished.
 - Input starting with `/` is dispatched by `handle_repl_command`: built-in commands first, then an exact custom-command match, then a unique prefix match (auto-executed and reported as `[auto] /<typed> → /<resolved>`); several matches list the candidates. A resolved custom command is expanded by `custom_commands::expand_template` and entered into the same `AgentInput::UserPrompt` path as a typed prompt.
 - When `[history] enabled = true`, `process_turn` calls `maybe_compact_history` **before** the provider call: if estimated tokens (≈ chars/4) exceed `max_context_tokens`, the old span is summarized by a no-tool provider call into one system message, then oldest messages are dropped if still over budget. Best-effort (failure → drop-only, never fails the turn); disabled by default → full history replayed verbatim. See §8 and `doc/config.md` §11.3.
 - Tool execution iterates up to `[runtime] max_tool_iterations` (default 24, minimum 1, maximum `u32::MAX`). See `self.config.runtime.max_tool_iterations.max(1)` in `agent.rs::process_turn`. This is a guard mechanism to prevent infinite loops. When `auto_approve_tools=false` (default), y/N confirmation is obtained via the approval channel described in 3.3.
@@ -175,8 +181,12 @@ ipc::client::send (UnixStream)
 ```
 
 **Reply path.** `IpcMessage::Prompt` carries an optional `reply_to` socket path.
-When it is set, agent B sends `IpcMessage::PromptReply { from, text }` to that
-socket once its response is complete, instead of only acknowledging receipt:
+When it is set, agent B sends `IpcMessage::PromptReply { from, text, outcome }`
+to that socket once its response is complete, instead of only acknowledging
+receipt. `outcome` (added with the two-level start, absent from older senders)
+is a `TurnOutcome` — `answered`, `failed { message }` or `cancelled` — and
+names how the turn ended; `text` is empty for a failed or cancelled turn unless
+a partial answer is there
 
 ```text
 proc A                                          proc B
@@ -195,8 +205,12 @@ agent-cli ask bob "..."  /  send_to { wait_reply: true }
 
 Two callers use it: the `ask` subcommand (`commands::ask_and_receive`, default
 timeout 120 s, `--timeout` to change) and the `send_to` tool with
-`wait_reply = true`. With `reply_to` absent the flow is fire-and-forget, which
-is what `/send` and `agent-cli send` use.
+`wait_reply` / `delivery="ask"`. With `reply_to` absent the flow is
+fire-and-forget, which is what `/send` and `agent-cli send` use. A reply whose
+outcome is `failed` or `cancelled` is an error for both: the reason travels in
+`text`, and `ask` exits non-zero while the tool returns it as the result. A
+receiver's refusal (`Error`, a message the peer did not accept) is an error the
+same way.
 
 ### 3.3 Tool Execution Approval I/O Integration
 
@@ -221,6 +235,55 @@ Agent::process_turn (auto_approve=false)
 
 - `auto_approve` is shared between the agent and REPL via `Arc<AtomicBool>` and can be toggled at runtime with the REPL command `/auto on|off|status`.
 - While awaiting approval (`AwaitingApproval`), if a shutdown signal arrives, `resp_tx.send(false)` provides a fail-safe default, and the agent's `oneshot::Receiver::await` resolves immediately, preventing any dangling waits.
+- In the two-level start a sub-agent's request reaches the loop as the same `ApprovalRequest`, with an `asker` naming the sub-agent; the `Verdict` it is answered with distinguishes `Yes` from `Esc`'s `Cancel`, which cancels the asking sub-agent's prompt (§3.4).
+- In the two-level start §3.4 takes this place: a sub-agent asks, and the request is labelled `asker: Some(<sub-agent name>)`. The answer becomes the three-valued `Verdict` (`Yes` / `No` / `Cancel`); a single-agent loop treats everything but `Yes` as no.
+
+### 3.4 The sub-agent link (the two-level interactive start)
+
+Started on a terminal, `app::run` replaces the single **Agent task** with a
+**Team task** (`app/team.rs`) that reads the same `AgentInput` channel. The Team
+makes no model call and connects no MCP server: it assigns every prompt to a
+sub-agent and reports the answer. The sub-agent is `agent-cli serve --sub-agent`,
+launched like any detached agent (`commands.rs::start_sub_agent`, `launch`), but
+its **stdin is one end of a socket pair**.
+
+The link (`ipc/link.rs`) is JSON Lines over that socket pair, one end per
+process, and not another `IpcMessage` on the registry sockets: those accept any
+process of the same user and verify no sender id — cancelling a prompt and
+answering an approval must belong to the two ends alone. Both ends also see,
+however the other process died (a crash, `SIGKILL`, terminal hang-up included),
+that the connection is over. The message kinds:
+
+```text
+main → sub  Run { job, text }        One at a time; the next only after Done.
+            Cancel { job }
+            Answer { request, approved }
+sub → main  Hello { protocol, id, pid, model }   First message, after registration.
+            StartFailed { message }  Instead of Hello; the process then exits.
+            Ask { request, job, tool, args }     A tool call no deny rule refused.
+            Done { job, outcome, text }          The last message of a job.
+outcome     Answered | Failed { message } | Cancelled
+```
+
+- `PromptReply` of the registry protocol gets an optional `outcome` along with
+  its text (old senders leave it out and an old receiver reads nothing, which
+  counts as answered). The Team's `reply` fills it from the outcome, and
+  `TurnOutcome::reply_text` keeps `text` readable for those receivers.
+- The sub-agent's side is `app/sub_agent.rs` (`run_sub_agent`): the connection
+  is moved off fd 0 and `/dev/null` is put there before any child can exist, so
+  a command `bash` passes stdin to can neither read the link nor forge a `Done`.
+  The agent asks over it about every tool call its own deny rules do not
+  refuse, and the end of the link means no to open approvals, cancels and ends
+  the process.
+- The Team's side holds one `Sub` per member with a `LinkState`; an idle one is
+  reused (the one that answered last), a new one is started only below
+  `[spawn] max_children` (0 acts as 1), and one let go is watched until its
+  process is gone.
+- Time limits: launch until `Hello` 10 s; a cancel until `Done` 10 s, then the
+  process is ended — `SIGTERM`, and after a short window `SIGKILL`, because the
+  tool that blocked the cancel may still be changing things.
+- `PROTOCOL` is checked at `Hello`. An older binary rejects `--sub-agent` and
+  exits, which the main agent sees as the link closing before `Hello`.
 
 ## 4. Registry Specification
 
@@ -361,6 +424,12 @@ child with `kill_on_drop` nor `wait()`s on it, so dropping the handle leaves it
 running (a spawned agent-cli already has no lifetime tie to its launcher). `stop`
 resolves the peer and sends `IpcMessage::Shutdown` (the receiver Acks receipt
 and converges on the §7 shutdown), falling back to `SIGTERM` by the registered pid.
+
+A sub-agent is the same `serve` form with a hidden `--sub-agent` flag (§3.4).
+It takes prompts only over its stdin link, refuses a peer's `Prompt` / `Context`
+on its registry socket with `error: this agent works for <main id>; send to that
+agent`, and does **not** build the auto-approving agent: its `serve` stack starts
+in ask mode and the link carries its questions to the main agent.
 
 Unlike `run`, `run_headless` shuts down through a **graceful drain**, because a
 headless agent is the one being talked to while it goes away. When the shutdown

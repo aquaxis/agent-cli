@@ -16,7 +16,7 @@ agent-cli [--config <path>] <subcommand>
 
 | Form | Purpose |
 |------|---------|
-| `agent-cli run [...]` | Start the REPL (default) |
+| `agent-cli run [...]` | Start the REPL (default). On a terminal, sub-agents answer the prompts; see [Main agent and sub-agents](#main-agent-and-sub-agents) |
 | `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, no IPC server, no registry entry (`--quiet` prints only the answer text) |
 | `agent-cli spawn [...]` | Create a **detached** agent that does not depend on this process: it runs headless in its own session, self-registers as a peer, and outlives the launcher. Accepts the same options as `run`. See [Detached agents](#detached-agents) |
 | `agent-cli stop <peer>` | Stop a running peer (id or name) by requesting a graceful shutdown; falls back to `SIGTERM` if the socket is unreachable |
@@ -75,21 +75,24 @@ agent-cli stop worker                    # ask it to shut down cleanly
   IPC shutdown, falling back to `SIGTERM`), or with an OS signal. A crashed
   detached agent is reaped lazily from the registry like any other peer.
 - **You can see the children a REPL spawned.** While a peer you spawned from
-  that REPL is alive, the REPL stacks a row per live child — its name and
-  operating time (`peer worker · 1m05s`), newest nearest the bottom — directly
-  above the clock block, on the scrolled screen and the prompt screen alike;
-  the spinner's clock holds the screen's bottom row while the agent runs, and
-  the prompt takes it back when input is possible again. When the peer finishes,
-  its row is gone at the next render.
+  that REPL is alive, it has a row above the prompt with its name and operating
+  time (`peer worker · 1m05s`), below the rows of the session's own sub-agents.
+  When the peer finishes, its row is gone at the next render.
 
 From inside a REPL the same is available as `/spawn [name] [provider]` and
-`/stop <peer>`.
+`/stop <peer>`. Such an agent is not one of the [sub-agents](#main-agent-and-sub-agents)
+that answer your prompts: it approves its own tool calls and keeps running when
+you leave.
 
 ### Distributing work to child agents
 
 The pattern the tools are shaped for. It needs the `spawn` tool, which is
 **opt-in**: add `"spawn"` to `[tools] enabled` (`list_agents` and `stop_agent`
-are already on). `/tools` in the REPL shows what the running agent has.
+are already on). The interactive start does not offer `spawn`: there you
+distribute work by entering several prompts. The parent in this pattern is an
+agent that answers its prompts itself, for example one started with
+`agent-cli spawn --name lead` and prompted with `/send lead …` or
+`agent-cli ask lead "…"`.
 
 ```
 1. spawn one child per task, each with its task as the spawn tool's `prompt`
@@ -97,9 +100,8 @@ are already on). `/tools` in the REPL shows what the running agent has.
      that created it (it is in the header of that first message)
 2. tell each child, in that prompt, to report its result back with
    send_to  delivery="report"
-3. each result arrives as one line:
-   [info] peer report from worker (agent-01J…): 4213 characters added to the conversation
-   and is added to the parent's conversation **without costing it a turn**
+3. each result is added to the parent's conversation **without costing it a
+   turn**; its conversation log gets one peer_context entry
 4. ask the parent once to combine them
 ```
 
@@ -122,9 +124,9 @@ A prompt that produces it, in one go:
 > こと」。テーマは (1) … (2) …。配布が終わったら、待たずにその旨だけ報告して下さい。
 
 The last clause matters: without it the agent tends to collect with
-`delivery="ask"`, which waits for one child at a time. What you should see is one
-`[info] peer report from …` line per result and **no answer between them**; ask
-for the summary once they have arrived.
+`delivery="ask"`, which waits for one child at a time. What you should see in the
+parent's log is one `peer_context` entry per result and **no answer between
+them**; ask for the summary once they have arrived.
 
 Reports pile up rather than wake the parent: they are read on its next turn,
 normally your next prompt. For an unattended run, have each child send its
@@ -254,8 +256,9 @@ args    = ["-y", "@modelcontextprotocol/server-filesystem", "/home/user"]
 # enabled = true                   # default: true
 ```
 
-On `run` / `serve`, each enabled server is launched at startup, and every tool
-it advertises is registered under a namespaced name **`mcp__<server>__<tool>`**
+On `run` / `serve`, each enabled server is launched at startup (in the
+interactive start by every sub-agent for itself, when that sub-agent starts), and
+every tool it advertises is registered under a namespaced name **`mcp__<server>__<tool>`**
 (e.g. `mcp__filesystem__read_file`), so it never collides with a built-in or
 another server. The model calls it exactly like any other tool, and the call
 passes through the normal approval gate (unless `--auto-approve-tools`).
@@ -287,7 +290,9 @@ same approval gate, same fail-soft handling).
 
 A server that fails to launch/connect, handshake, or list within
 `init_timeout_ms` is logged and **skipped** — the remaining servers and the
-built-in tools are unaffected, and startup never aborts on a bad server. stdio
+built-in tools are unaffected, and startup never aborts on a bad server. In the
+interactive start the sub-agents connect the servers and the message is not on
+your screen; `agent-cli mcp list` shows it. stdio
 subprocesses are terminated when the session ends; an HTTP session is ended with
 a best-effort `DELETE`. Use `agent-cli doctor` to see each server's reachability
 and tool count. See [Troubleshooting](troubleshooting.md#mcp-issues) for common
@@ -300,18 +305,18 @@ In the REPL, lines starting with `/` are commands; everything else is a normal p
 | Command | Purpose |
 |---------|---------|
 | `/list` | List peers (id, name, provider, model, role) |
-| `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer |
-| `/spawn [name] [provider]` | Create a detached agent peer (see [Detached agents](#detached-agents)) that outlives this session |
-| `/stop <peer>` | Stop a running peer (id or name), including detached agents |
-| `/background`, `/bg` | Move the running turn to a new sub-agent and free the prompt (see [Moving a turn to a sub-agent](#moving-a-turn-to-a-sub-agent)) |
-| `/tools` | List tools enabled for this agent (agent-cli's own registry; not offered to the model under `claude-cli` delegation) |
+| `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer. A peer that does not take the message is reported as `[error] <id> refused: …`; a sub-agent of an interactive session refuses everything but its main agent's prompts |
+| `/spawn [name] [provider]` | Create a detached agent peer (see [Detached agents](#detached-agents)) that outlives this session. It is not one of the session's sub-agents, does not count towards `[spawn] max_children` and approves its own tool calls |
+| `/stop <peer>` | Stop a running peer (id or name), including detached agents and sub-agents. A prompt the sub-agent was working on is reported as `[failed]` |
+| `/background`, `/bg` | Nothing to do: on a terminal every prompt already runs in a sub-agent, and with piped input a line is read only when no turn runs. The command says so |
+| `/tools` | List the enabled tools (agent-cli's own registry; not offered to the model under `claude-cli` delegation). In the interactive start these are the tools of the sub-agents: `spawn` is never among them, and the MCP servers are listed by name because each sub-agent connects them itself |
 | `/persona` | Show this agent's persona (role / skills / description / tool restrictions / source path) |
-| `/reload-persona` | Re-resolve and reload the persona file, updating the system prompt (history preserved) |
+| `/reload-persona` | Re-resolve and reload the persona file. In the interactive start it waits for the prompts entered before it and then ends the sub-agents; new ones start with the new persona, its tool lists and model included, and get the conversation. With piped input it updates the system prompt only |
 | `/peer <id_or_name>` | Show a peer's persona summary |
 | `/history [n]` | Show last n (default 20) user inputs |
-| `/clear`, `/reset` | Clear conversation history (system prompt = persona is kept; User / Assistant / ToolResult are all removed) |
-| `/cancel` | Stop the in-flight turn (same signal as `Esc` during execution); useful when the turn was started by a peer prompt |
-| `/auto [on\|off\|status]` | Toggle tool-approval skip at runtime. No argument or `status` shows the current value. Does **not** override a `[permissions]` deny rule |
+| `/clear`, `/reset` | Forget the conversation; the persona is kept. See [Resetting Conversation History](#resetting-conversation-history-clear) |
+| `/cancel` | Same as `Esc` while sub-agents work: drop the waiting prompts and cancel the latest running one |
+| `/auto [on\|off\|status]` | Toggle tool-approval skip at runtime, for running sub-agents too. No argument or `status` shows the current value. Does **not** override a `[permissions]` deny rule |
 | `/permissions` | Show the `[permissions]` rules in force, which config layer each came from, the effective `default_mode`, and any warnings |
 | `/commands` | List custom slash commands with their first line and file path |
 | `/reload-commands` | Re-scan the custom commands directory without restarting |
@@ -324,15 +329,15 @@ When stdin is a terminal, the prompt runs in raw mode and supports in-place line
 
 | Key | Action |
 |-----|--------|
-| `Enter` | Submit the line. While the agent is working: run a `/` or `!` command at once, queue anything else (see "Commands and prompts while a turn runs" below) |
+| `Enter` | Submit the line. A prompt goes to a sub-agent and the prompt line is free again at once |
 | `↑` / `↓` | Browse input history (older / newer) |
 | `←` / `→` | Move the cursor one character |
 | `Ctrl+A` / `Home` | Move to the start of the line |
 | `Ctrl+E` / `End` | Move to the end of the line |
 | `Backspace` / `Delete` | Delete the character before / at the cursor |
-| `Esc` | While the agent is working, stop the turn, drop the queued lines and return to the prompt at once; while a `!` command is running, stop it (when a turn runs too, the first press stops the command and the next the turn); while the log is scrolled, return to the live view with the prompt re-displayed, whatever the REPL's state (the next press does the above); at the approval prompt, deny the pending tool; at an idle prompt, leave history browsing or clear the line |
-| `Ctrl+C` | While the agent is working, same as `Esc`; at an idle prompt, clear the line, and on an empty line, exit — **including at the approval prompt**, where it keeps that exit meaning rather than denying the tool |
-| `Ctrl+D` | Exit on an empty line; ignored otherwise |
+| `Esc` | While the log is scrolled, return to the live view (the next press does the following). At the approval prompt, deny the tool and cancel the prompt of the sub-agent that asks. While a `!` command runs, stop it. While sub-agents have prompts, cancel (see [Cancelling](#cancelling)); the typed line stays. Otherwise leave history browsing or clear the line |
+| `Ctrl+C` | Same as `Esc` at the approval prompt, while a `!` command runs and while sub-agents have prompts. Otherwise clear the line, and on an empty line, exit. In the scrolled view it returns to the live view and acts at once |
+| `Ctrl+D` | Exit on an empty line, also while sub-agents work and at the approval prompt; ignored otherwise |
 | `Tab` | Complete the slash command being typed (see below) |
 
 Notes:
@@ -340,59 +345,85 @@ Notes:
 - **Draft preservation**: the line you were typing is saved when you first press `↑`, and restored when you press `↓` past the newest history entry.
 - **Command candidates**: while the line starts with `/` and contains no space, the matching command names are listed on the line **above** the prompt, so the line you are typing stays put instead of being pushed around. Keep typing to narrow the list, or press `Enter` — prefix resolution is described under "Custom Slash Commands".
 - **Tab completion**: `Tab` completes the command name from that same candidate list. One match completes it and adds a space, ready for an argument (`/sen` → `/send `). Several matches extend the line as far as the candidates agree (`/rel` → `/reload-`), leaving the list on screen to choose from. When there is nothing to add — no match, an already-settled name, or an argument already started — `Tab` does nothing. Built-in and custom commands complete alike.
-- **Stopping a turn**: while the agent is streaming a response or running a tool, `Esc` (or `Ctrl+C`) prints `[info] cancelled by user` and hands the prompt straight back — it does not wait for the model or the tool. The remaining output of that turn is discarded, a tool call cut short is recorded as `cancelled by user`, and the next prompt continues the same conversation. At the **approval prompt**, `Esc` denies the pending tool and stops the turn the same way — but `Ctrl+C` keeps its ordinary meaning there and **exits agent-cli** on an empty line, so use `Esc` (or answer `n`). See "Cancelling a running turn" in [`doc/troubleshooting.md`](troubleshooting.md) for what cancelling does *not* stop.
-- **Commands and prompts while a turn runs**: `Enter` works during a turn, whether you or a peer started it.
-  - Built-in `/` commands and `!` commands run at once and their output goes into the log; the turn goes on. `/quit` and `/exit` leave right away, and `/cancel` does what `Esc` does.
-  - Prompts, custom commands (by full name or prefix) and the built-ins that change the conversation — `/clear`, `/reset`, `/reload-persona` — are queued. `[queued] <text>` confirms each, and they run in the order you submitted them, one turn each, once the turn (and any `!` command) has ended.
-  - Cancelling the turn drops the queue and says how many lines went. Every line enters the input history when you submit it, so `↑` brings a dropped one back.
-  - Pasting several lines submits each of them, so during a turn each becomes a queued line of its own.
-  - `/send`, `/stop` and `/spawn` do their waiting in the background, at rest as well: the prompt comes back at once and the result is printed when it arrives.
-  - With the scrollback off (`[ui] mouse_scroll = false` or `[ui] scrollback_lines = 0`), what a command prints during a turn may not be shown.
+- **Several lines at once**: pasting several lines submits each of them, so each becomes a prompt of its own, and they run at the same time.
+- **Commands that wait**: `/send`, `/stop` and `/spawn` do their waiting in the background. The prompt comes back at once and the result is printed when it arrives.
 - **Display width**: full-width characters (CJK) are counted as two columns, so cursor positioning stays correct in mixed-width lines.
-- **TTY requirement**: raw mode is only enabled when stdin is a terminal. With piped or redirected input the REPL falls back to line-buffered reading, where the editing keys, the candidate list, and `Tab` completion are unavailable — everything else (tools, custom commands, peer messaging) works unchanged. See "Non-interactive / Scripted Use".
+- **TTY requirement**: raw mode is only enabled when stdin is a terminal. With piped or redirected input the REPL falls back to line-buffered reading, where the editing keys, the candidate list, `Tab` completion and the sub-agents are unavailable; tools, custom commands and peer messaging work. See [Non-interactive / Scripted Use](#non-interactive--scripted-use).
 
-### Moving a Turn to a Sub-Agent
+### Main Agent and Sub-Agents
 
-`/background` (or `/bg`), typed while a turn runs, hands that turn to a new sub-agent. The prompt is then free, lines queued behind the turn run here, and the sub-agent goes on with the work, reports the result into this conversation and ends.
+Started on a terminal, agent-cli works on two levels. The process you type into is the **main agent**: it gives every prompt to a **sub-agent**, a process of its own, and reports the answer. It makes no model call itself. The prompt line stays free, so you can enter the next prompt while others are being answered.
 
-- **It runs tools without asking.** Nobody sits in front of the sub-agent, so there is no y/N prompt; `[permissions]` deny rules still apply. The line that confirms the move says so.
-- It has the same provider, model, persona, working directory and configuration, and gets the conversation so far, with every tool call and its result. It is an ordinary detached agent named `bg-…`: it has a row in the status display, and `/stop` and `/list` know it.
-- The turn goes on here until the sub-agent is ready. It is then taken over at once while the model is answering (the unfinished answer is dropped and written anew by the sub-agent), or after the tool that is running has finished. Tool calls that had not started are passed on as not run. An approval prompt that is open at that moment closes without running its tool. The approval prompt itself reads only an answer, so `/background` has to be entered before it opens, or in the next turn.
-- `Esc`, `Ctrl+C`, `/cancel` or `/quit` before the move is complete stops the turn and the unused sub-agent.
-- If the sub-agent does not start or does not accept the work, the turn goes on here and a message says why.
-- The sub-agent keeps working if you leave this session, but its report then has nowhere to go.
-- **If it fails or is ended before it reports, this session is not told**: its status row disappears and no result arrives. Its conversation log, `<log_dir>/<agent-id>/<timestamp>.jsonl` (`[runtime] log_dir`, default `~/.local/share/agent-cli/logs`), shows what happened; the agent id is in the line that confirmed the move. Enter the request again if you still need it.
+This applies to `agent-cli` and `agent-cli run` when stdin is a terminal. In every other form one agent answers in its own process: piped or redirected input, a terminal without raw mode, `one-shot`, `serve`, and agents made with `spawn`. `agent-cli ask` and `send` only talk to a running agent; if that agent is an interactive session, a sub-agent of it does the work.
 
-It is refused, with the reason, when no turn of yours is running, when another agent started the turn, while a hand-over is already in progress, with backends that run their own tool loop or session (`claude-cli`, `codex-cli`, `opencode` against a local server), and when the sub-agent could not report because `send_to` is not enabled for it (`[tools] enabled`, the persona's tool lists, or a deny rule).
+#### Who Gets a Prompt
 
-### While a Turn Is Running
+- An idle sub-agent gets the next prompt; if several are idle, the one that answered last. Prompts entered one after another, each after the answer to the last, therefore stay with one sub-agent.
+- If all are busy, a new one is started, up to `[spawn] max_children` (default 4; `0` acts as `1` here). Agents made with `/spawn` do not count.
+- At the limit the prompt waits (`[queued] <text>`), and waiting prompts are taken in order.
+- Prompts from other agents (`/send`, `ask`, `send_to`) are handled the same way. A prompt sent to this session by one of its own sub-agents is refused.
+- Sub-agents stay for later prompts until `/clear`, `/reload-persona` or the end of the session. They are named `<name>-1`, `<name>-2`, … after `--name`, or `sub-7f3a-1` and so on without one. They have your provider, model, persona, group and working directory, but read the configuration and persona files when they start: a change to a file reaches sub-agents started after it.
 
-On an interactive terminal, the REPL shows what it is doing while a turn runs:
+**What a sub-agent knows.** It keeps its own conversation. The parts it had no share in (prompts, answers, output of `!` commands, reports from other agents) are passed along with the prompt. At most `[history] max_context_tokens` (default 24000, estimated) are passed, also with `[history] enabled = false`: the oldest entries are left out first, and a single entry that takes more than half of the limit loses its middle. The prompt itself is never shortened. Tool calls and their results are not passed on.
+
+**Wait for an answer when the next prompt builds on it.** A prompt entered before an earlier answer has arrived goes to another sub-agent. That one is told which prompt is still in progress but does not know its answer. With `max_children = 1` each prompt waits for the one before it.
+
+#### What You See
 
 ```text
-> explain how the cancellation path works end to end
-[tool-call] bash {"command":"cargo test --all-featur…
-⠹ 12.4s
-… +20 more (click to expand)
-  the failing case is the one where the tool call is
-  cut short, so the assistant message keeps a tool_calls
-  entry without a matching result …
+> fix the failing test in parser.rs
+> summarise the open TODOs
+[answer] sub-7f3a-2 · 8.1s · summarise the open TODOs
+There are three: …
+⠹ peer sub-7f3a-1 · 12.4s · tool bash
+>
 ```
 
-- The **line above** describes what is being executed. While the indicator is on, a tool call is written on a single line and anything past the terminal width is cut with `…`, so the raw arguments never push the display around. Before the first tool call the line above is simply the question you submitted.
-- The **turn does not have to be one you typed**: a prompt another agent sends you over the socket opens the same spinner while that turn runs (a peer *report* runs no turn, so nothing spins and only its `[info] peer report` receipt appears). It is the same indicator either way, and `Esc` / `/cancel` stop it the same way.
-- The **line below** is redrawn in place about ten times a second: a spinner at the head of the line, then the time elapsed since the turn started (`0.4s`, `12.4s`, `2m03s`).
-- When the turn ends, both are replaced by a single permanent line — `✔ 12.4s` on success, `✗ 12.4s` when the turn ended with an error — and the prompt is drawn beneath it. A turn stopped with `Esc` instead prints `[info] cancelled by user` and leaves no mark.
-- The indicator pauses while a tool-approval prompt is on screen and resumes once you answer.
-- **Reasoning (`thinking`) is shown live below the spinner**, the last 10 rows at a time, with a `… +N more (click to expand)` marker when there is more. **Click the block** with the mouse to switch to as much of the reasoning as the screen can hold, and click again to go back to 10 rows — the toggle works while the turn runs too (clicks on the spinner-and-elapsed row itself change nothing), and the choice is remembered for the following turns. The view belongs to the running turn — it is cleared when the turn ends, and the full reasoning is still written to the conversation log.
-- **Tool results are cut to 5 rows** while the indicator is on, ending in `… +N more lines`, so a large `bash` output cannot push the spinner down the screen. The full result is in the conversation log (`[runtime] log_dir`), and the model always receives it in full — only the on-screen copy is shortened.
-- Mouse reporting is on for the whole session while the wheel scrollback is enabled (`[ui] mouse_scroll`, on by default), which is what makes the wheel, this click and drag-to-select work. While it is on, dragging selects the log through agent-cli itself (see "Selecting and Copying From the Log" below); your terminal's own selection is still there under its usual override, normally holding **Shift**. With `[ui] mouse_scroll = false` the reporting is limited to a running turn, and only when reasoning is actually shown (`[ui] show_thinking` other than `"hidden"`); with `show_thinking = "hidden"` as well, it is never enabled and there is nothing to click.
-- While an answer is streaming the spinner is not drawn: the text itself flows down the screen, which shows the turn is alive.
-- **What you type mid-turn stays on the line**: while a turn runs, an interactive (raw-mode) REPL keeps the prompt editable — characters, pastes, backspaces and the editing keys all work on the line being typed, and `Enter` runs or queues it (see "Commands and prompts while a turn runs" under [REPL Input Editing](#repl-input-editing)). A line you have not submitted is still there when the turn ends. `Esc` / `Ctrl+C` keep their cancel meaning; the tool-approval prompt is the other exception and reads your y/N answer instead. With piped input, the lines already sent wait and are read once the turn ends. Peer messages are the other way round: a prompt or report arriving mid-turn is queued and delivered in order, never dropped (see [`doc/tools.md`](tools.md)).
+- **An answer appears when it is complete**, headed `[answer] <sub-agent> · <time> · <start of the prompt>`. There is no live text, no reasoning and no tool output; `[ui] show_thinking` and `[ui] show_progress` have no effect in this start.
+- `[failed] …` with the reason, or `[info] <sub-agent>: cancelled by user · …`, takes the place of `[answer]` when there is none. What the model had written by then follows as `partial answer:`, unless the sub-agent was killed.
+- **A row above the prompt** for each sub-agent with a prompt: name, time since it got the prompt, and `starting`, `working`, `tool <name>`, `waiting for approval` or `cancelling`. `[n waiting]` at the end of the last of them counts the waiting prompts. When the rows need more than a third of the screen, the first are replaced by `… +N more`. Idle sub-agents have no row; `/list` shows them.
+- A tool call that runs without a question prints one line, `[tool-call] <sub-agent> <tool> <arguments>`, unless `[ui] show_tool_results = false`.
+- While the log is scrolled back, new messages wait and appear when you return to the live view.
 
-It is drawn only when both stdin and stderr are terminals, so piped or redirected output is unaffected, and it can be turned off with `[ui] show_progress = false` (see [`doc/config.md`](config.md)). With it off, tool calls are printed in full again exactly as before.
+#### Approving Tool Calls
 
-With `[ui] show_tool_results = false`, neither the `[tool-call]` nor the `[tool-result]` lines are printed at all, whatever the indicator is doing — the model and the conversation log still receive every call and result in full (see [`doc/config.md`](config.md)).
+A sub-agent never approves a tool call itself. Every call that no deny rule refuses goes to the main agent, where the `[permissions]` rules read at its start and `/auto` decide. If they leave it open, you are asked:
+
+```text
+[tool approval] sub-7f3a-1 bash {"command":"cargo test"}
+approve? [y/N]:
+```
+
+- The first word names the sub-agent. Only `y` / `yes` runs the tool; any other answer denies it and the sub-agent goes on without it. Questions come one at a time.
+- A question opens only when no key was pressed for 700 ms, so that what you are typing does not answer it. The line you were typing comes back afterwards. Until you answer, no other message is printed.
+- `Esc` or `Ctrl+C` denies the tool and cancels the prompt of the sub-agent that asks; the others go on.
+- If the sub-agent ends or its prompt is cancelled, the question closes with `[info] approval request withdrawn`. If the connection between the two processes is lost, the answer is no.
+- `/auto on` counts for running sub-agents at once.
+- A call refused by a deny rule is normally refused in the sub-agent already. You then see it only in what the model answers and in the sub-agent's log.
+
+#### Cancelling
+
+`Esc`, `Ctrl+C` and `/cancel` take things in this order:
+
+1. A running `!` command is stopped (keys only: no line can be entered while it runs).
+2. Your waiting prompts are dropped, a waiting `/clear` or `/reload-persona` included, and your latest running prompt is cancelled. Dropped lines stay in the input history.
+3. Each further press cancels the next running prompt. Prompts of other agents are taken only when none of yours is left.
+
+The line you are typing stays. `[info] cancelling <sub-agent>` is printed at once, and the prompt is reported as cancelled when the sub-agent has stopped. If that takes longer than 10 seconds, it is reported as cancelled and the sub-agent's process is ended. After a cancel the sub-agent is used again, except with `claude-cli`, `codex-cli` and a local `opencode` server, where a new one takes its place.
+
+A command that `bash` or `monitor` has already started is not stopped by any of this: it can go on after the cancel and still change files.
+
+#### Side Effects to Know
+
+- **Sub-agents share the working directory.** Two that work at the same time can overwrite each other's edits. Do not give out overlapping work in parallel, or set `[spawn] max_children = 1`: prompts then run one after another, in one sub-agent.
+- **More requests and connections.** Several sub-agents make model calls at the same time, a new one reads the conversation again, and each connects every configured MCP server itself.
+
+#### Failures, Leaving and Logs
+
+- A prompt whose sub-agent fails to start, meets a provider error or is killed is reported as `[failed]` and not sent again, since its tools may already have taken effect. The next prompt works as usual. See [Troubleshooting](troubleshooting.md#a-prompt-ends-with-failed).
+- Leaving (`/quit`, `/exit`, `Ctrl+D`, `SIGTERM`) stops running prompts, drops waiting ones and says how many. The sub-agents get one second to end and are killed after that. No sub-agent outlives the session.
+- If the main agent is killed or its terminal is closed, the sub-agents notice the lost connection, cancel their work and end by themselves, after about 11 seconds at the latest. Their answers are lost.
+- The main agent's log has the prompts, answers, errors and `!` commands. Reasoning, tool calls and results are in the log of the sub-agent. Both are at `<log_dir>/<agent-id>/<timestamp>.jsonl` (`[runtime] log_dir`, default `~/.local/share/agent-cli/logs`). `/list` shows the id of a sub-agent while it runs; afterwards look for the most recently changed directory there.
 
 ### Colours on Screen
 
@@ -402,18 +433,16 @@ On an interactive terminal the output is colour-coded, so the parts you wrote, t
 |---|---|
 | Prompt symbol `> ` | cyan, bold |
 | The line you are typing, and its echo on submit | bold |
-| `[answer]` marker | magenta, bold |
+| `[answer]` line | magenta, bold |
 | **The answer body** | **not coloured** — it is the longest thing on screen |
 | `[tool-call] <tool>` | cyan, bold |
 | Tool arguments | grey |
-| `[tool-result …]` | dark yellow |
-| `[thinking]` and the live reasoning rows | grey, dim |
-| Spinner, elapsed time, `… +N more` markers | dark yellow |
-| `✔ <elapsed>` | green, bold |
-| `✗ <elapsed>`, `[error]` | red, bold |
-| `[info]`, `[auto]` | blue |
+| `[tool-result …]` (piped input only) | dark yellow |
+| `[thinking]` (piped input only) | grey, dim |
+| The sub-agents' status rows | cyan, dim |
+| `[failed]`, `[error]` | red, bold |
+| `[info]`, `[queued]`, `[auto]` | blue |
 | `[tool approval]`, `approve? [y/N]:` | yellow, bold |
-| `[info] cancelled by user` | blue |
 | The command hint above the prompt | dark yellow |
 | `/history` entries | dim |
 | `agent-cli ready` banner | magenta, bold |
@@ -436,11 +465,10 @@ $ git status --short
 While the line you are typing starts with `!`, the prompt is drawn in yellow, so you can see before pressing Enter that the line will be run rather than sent to the model. The line goes into the input history like any other, so `↑` brings back `!cargo test`.
 
 - **The output streams as it is produced**, so a long `!cargo build` shows progress rather than appearing at the end. It is ordinary session output: wrapped, in the conversation's scrollback, and reachable with the mouse wheel.
-- **The model is given the command and its output afterwards**, without a turn being started — nothing is sent to the provider until you ask something. So `!git diff` followed by "why did this break?" works without pasting anything. Set `[shell] context = false` to keep commands entirely to yourself.
+- **The model is given the command and its output afterwards**, with your next prompt — nothing is sent to the provider until you ask something. So `!git diff` followed by "why did this break?" works without pasting anything. Set `[shell] context = false` to keep commands entirely to yourself.
 - **`Esc` (or `Ctrl+C`) cancels** a running command: the whole job is stopped and the prompt comes straight back. A command that outlives `[shell] timeout_ms` (two minutes by default) is stopped the same way.
 - **A non-zero exit is reported** as `[shell] exit <code>`; a successful command shows nothing but its own output.
-- **While a command runs on its own the prompt is busy**: every key except `Esc` / `Ctrl+C` is ignored until it ends, so a line typed meanwhile is not lost in the output.
-- **A command can run beside a turn**: submitted while the agent is working, it starts at once and the prompt stays usable. Only one runs at a time — a second `!` is refused and stays on the line. The first `Esc` stops the command, the next the turn. If the turn ends first, the prompt is busy until the command ends; queued lines run after that.
+- **While a command runs the prompt is busy**: every key except `Esc` / `Ctrl+C` is ignored until it ends, so a line typed meanwhile is not lost in the output. Sub-agents go on working, and their answers and questions appear in between. The first `Esc` stops the command, the next one cancels a prompt (see [Cancelling](#cancelling)).
 - A bare `!` with nothing after it prints `usage: !<command>` and changes nothing, and leading spaces before the `!` are fine.
 - **Only a line you typed here can run a command.** A prompt that arrives from a peer agent — or anything the model produces — is text, never a command: it does not pass through this part of the REPL at all. The model's own shell access is the `bash` tool, which still asks for approval.
 - **`[permissions]` rules do not apply to `!`.** They gate tool calls the *model* asked for; a `!` line is your own command, so a rule there would gate you against yourself. `[permissions] deny = ["bash(rm:*)"]` stops the model running `rm` and leaves `!rm` alone. Turn `!` off entirely with `[shell] enabled = false`.
@@ -451,9 +479,9 @@ What `!` is not for: it has no terminal of its own, so interactive and full-scre
 
 Turn the mouse wheel up and the session log scrolls behind the prompt: the prompt line stays exactly where it is, still showing what you had typed and where the cursor was, and stays editable while you read. Turn the wheel back down to return; reaching the bottom puts the live view back, and so does pressing `Esc`. `Enter` returns to the live view and then sends the line as usual, and `Ctrl+C` / `Ctrl+D` return to it and then mean what they always mean.
 
-- **The keyboard is unchanged.** `↑` / `↓` still move through the input history, the arrows still move within the line you are typing, and `Esc` / `Ctrl+C` still cancel a running turn once the view is back at the bottom. Only the wheel scrolls.
-- **It works during a turn too.** The wheel scrolls while the agent is streaming an answer or running a tool: the scrollable view takes over from the turn's live screen for as long as you are away from the bottom, so the stream keeps writing into the log underneath while you read (the wheel's range and the drawn slice count the running display's rows the same way an idle screen's are). The bottom line tells you when the view is off the log's bottom: it reads **`Message below`** in inverted text and background; while a turn runs the pinned block above it keeps the running display (the spinner-and-elapsed row and the subagent rows). A turn that ends while you are scrolled leaves its `✔ <elapsed>` line in the log — the clock is written to the log only once, at the end, so the scrollable history holds the turn's output, not the spinner's beats, and the pinned elapsed time keeps counting in real time while you are away. Everything appears in place when you return to the live view. On both screens the pinned block sits above the screen's bottom rows, and keeps the bottom row at every input-possible state: any running subagents you spawned are stacked directly *above* it, one row per live child, newest nearest the block, and the wheel's range ends above the topmost of those rows.
-- **The log is what agent-cli printed**, up to `[ui] scrollback_lines` lines (2000 by default) — the banner, your submitted lines, answers, tool calls and results, and each turn's `✔ <elapsed>`. The progress block itself is not part of it: it is erased and redrawn while a turn runs.
+- **The keyboard is unchanged.** `↑` / `↓` still move through the input history, the arrows still move within the line you are typing, and `Esc` / `Ctrl+C` still cancel once the view is back at the bottom. Only the wheel scrolls.
+- **It works while sub-agents are busy.** The bottom line reads **`Message below`** in inverted text and background while the view is off the log's bottom, and the status rows stay above the prompt and keep counting. Answers and notices that arrive meanwhile are printed when you return to the live view. A question about a tool call takes you back to it.
+- **The log is what agent-cli printed**, up to `[ui] scrollback_lines` lines (2000 by default) — the banner, your submitted lines, answers and notices. The status rows are not part of it.
 - **Selecting text is agent-cli's own** — drag over the log and it is copied on release (see below). The terminal's own selection, and its own scrollback, are still available under the override your terminal uses, usually holding `Shift`; `[ui] mouse_scroll = false` gives the mouse back to the terminal entirely.
 - Scrolling is drawn on the terminal's alternate screen, so returning to the live view restores the screen — and the terminal's own scrollback — exactly as it was.
 
@@ -528,7 +556,9 @@ Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websear
 | CLI flag | `agent-cli run --auto-approve-tools` | Startup only (temporary override) |
 | REPL command | `/auto on` | Immediately. `/auto off` returns to approval mode |
 
-`/auto status` (or `/auto` with no argument) shows the current value. In approval mode, each tool request displays `[tool approval] <tool> <args>` and `approve? [y/N]:`. Only `y` / `yes` is accepted; anything else (blank input, other words) counts as denial.
+`/auto status` (or `/auto` with no argument) shows the current value. In approval mode, each tool request displays `[tool approval] <tool> <args>` and `approve? [y/N]:`; in the interactive start the name of the sub-agent stands before the tool. Only `y` / `yes` is accepted; anything else counts as denial, except that `Enter` on an empty line does nothing in the interactive start. Control characters, invisible characters and characters that change the text direction are shown as `\u{…}`, so that a request cannot look like something else. A request taller than the screen is followed by a line that says so.
+
+The rules and `/auto` of the main agent decide for its sub-agents; see [Approving Tool Calls](#approving-tool-calls).
 
 **Scope.** Approval governs the tools `agent-cli` itself runs. With
 `kind = "claude-cli"` in the default `mode = "delegation"`, the tools are run
@@ -540,7 +570,7 @@ them. Restrict that backend with its own `tools` / `allowed_tools` /
 
 ### Suppressing `[thinking]` Output
 
-Claude's `thinking_delta` and Ollama's `message.thinking` (e.g. `glm-5.3-flash:cloud`) are passed to the REPL as `AgentEvent::Thinking` and rendered as `[thinking] <text>` lines. Long-reasoning models emit large amounts of thinking text, so `[ui] show_thinking` provides three levels of control:
+Claude's `thinking_delta` and Ollama's `message.thinking` (e.g. `glm-5.3-flash:cloud`) are passed to the REPL as `AgentEvent::Thinking` and rendered as `[thinking] <text>` lines with piped input. The interactive start shows no reasoning, whatever the setting; it is in the conversation log of the sub-agent. Long-reasoning models emit large amounts of thinking text, so `[ui] show_thinking` provides three levels of control:
 
 | Value | Behavior |
 |-------|----------|
@@ -552,19 +582,31 @@ Unknown values (e.g. `"verbose"`) fall back to `"collapsed"`. Changes take effec
 
 ### `[info]` Messages in the REPL
 
-The REPL renders `Info` variants of `AgentEvent` with an `[info]` prefix. `Info` is supplementary / status information, not an error (errors use the `[error]` prefix). Common messages:
+`[info]` lines give status information; errors use `[error]` and `[failed]`. Common messages in the interactive start:
 
-| Message | Trigger | What happens next |
-|---------|---------|-------------------|
-| `[info] cancelled by user` | `/cancel` stopped a turn that was running in the background (e.g. one started by a peer prompt), or `Esc`/`Ctrl+C` stopped your own front turn | The turn stops at its next await point; any tool call without a result is recorded as `cancelled by user` so the conversation stays usable, and the prompt comes straight back |
-| `[info] cancelled by user` (from the indicator's ... )
-| `[info] cancel requested` | `/cancel` entered while the agent is idle | Nothing is in flight, so there is nothing to stop |
-| `[info] history persisted (N entries)` | History save trigger (e.g. `/history`) | Flush to input history file complete |
-| `[info] system prompt updated` | `/reload-persona` replaced the system prompt at the head of history | Subsequent responses use the new system prompt |
-| `[info] history cleared (N message(s) removed)` | `/clear` / `/reset` cleared conversation history | System prompt (persona) kept; User / Assistant / ToolResult all removed |
-| `[info] max tool-use iterations reached` | tool_use iteration count reached `[runtime] max_tool_iterations` (default 24) | The turn ends with `Done`; the next user input prompt is redrawn |
+| Message | Meaning |
+|---------|---------|
+| `[info] cancelling <sub-agent>` | The cancellation was passed on; the report follows |
+| `[info] <sub-agent>: cancelled by user · …` | The prompt was cancelled |
+| `[info] <sub-agent> is still stopping; …` | You cancelled again before the sub-agent had stopped |
+| `[info] <sub-agent> did not stop within 10 s; …` | Its process is ended. What it was doing may have taken effect |
+| `[info] nothing to cancel` | `/cancel` with no prompt running or waiting |
+| `[info] N queued lines dropped (still in the input history)` | A cancel dropped what was waiting |
+| `[info] conversation cleared (N entries removed; persona retained)` | `/clear` / `/reset` was carried out |
+| `[info] persona reloaded from …` | `/reload-persona` was carried out |
+| `[info] <sub-agent> has ended; …` | An idle sub-agent ended, by `/stop` for example. Nothing is lost: the next one gets the conversation |
+| `[info] approval request withdrawn` | The call that was asked about is no longer wanted |
+| `[info] peer prompt received from …` | Another agent sent a prompt; a sub-agent takes it |
 
-`[info] max tool-use iterations reached` is a guard mechanism that activates when the AI keeps cycling through `tool_use → tool result → tool_use → ...` without reaching a conclusion (`agent.rs::process_turn` applies `self.config.runtime.max_tool_iterations.max(1)`). The cap is configurable (default 24, min 1, max `u32::MAX`). For meaning and workarounds, see `doc/troubleshooting.md` "When `[info] max tool-use iterations reached` appears"; for tuning the value, see `doc/config.md` section `[runtime]`.
+With piped input the agent of the process reports for itself, for example:
+
+| Message | Trigger |
+|---------|---------|
+| `[info] system prompt updated` | `/reload-persona` replaced the system prompt |
+| `[info] conversation history cleared (N message(s) removed; persona retained)` | `/clear` / `/reset` |
+| `[info] max tool-use iterations reached` | The tool_use iteration count reached `[runtime] max_tool_iterations` (default 24). In the interactive start this ends the prompt as `[failed]` |
+
+`max tool-use iterations reached` is a guard mechanism that activates when the AI keeps cycling through `tool_use → tool result → tool_use → ...` without reaching a conclusion (`agent.rs::process_turn` applies `self.config.runtime.max_tool_iterations.max(1)`). The cap is configurable (default 24, min 1, max `u32::MAX`). For meaning and workarounds, see `doc/troubleshooting.md` "When `[info] max tool-use iterations reached` appears"; for tuning the value, see `doc/config.md` section `[runtime]`.
 
 ## Use Cases
 
@@ -632,7 +674,7 @@ agent-01HY...    bob      ollama    glm-5.3-flash:cloud      general assistant
 delivered to agent-01HY...
 ```
 
-Terminal B shows `[peer prompt from agent-01HX...]` and the AI responds — with the same spinner and elapsed time a typed prompt gets while the turn runs.
+Terminal B shows `[info] peer prompt received from agent-01HX...`, and one of its sub-agents answers it like a typed prompt.
 
 Options on `/send` choose the delivery: `--report` (or `--ask`, `--prompt`) before or after the peer name, matching the `send_to` tool's `delivery` parameter.
 
@@ -691,9 +733,9 @@ Differences from `send`:
 |---|--------|-------|
 | Waits for the answer | No | Yes |
 | Output | `delivered to <agent-id>` | The peer's response text |
-| Failure mode | Peer not found | Peer not found, or timeout (default 120 s, `--timeout`) |
+| Failure mode | Peer not found, or the peer refuses | The same, a timeout (default 120 s, `--timeout`), or a turn that failed or was cancelled: the reason goes to stderr, nothing to stdout, and the exit status is 1 |
 
-The peer must already be running. If it needs tools to answer, start it with `--auto-approve-tools`, otherwise it will stop at an approval prompt that no one can answer.
+The peer must already be running. If it needs tools to answer, someone has to answer its approval prompt; for unattended use start it with `agent-cli spawn` or with `--auto-approve-tools`.
 
 ### 8. Configuration switching
 
@@ -708,7 +750,9 @@ If `registry_dir` is different, they run in completely isolated environments.
 
 `agent-cli run` does not require a terminal. When stdin is a pipe or a file, the
 REPL reads it line by line, so a complete question-and-answer cycle can be driven
-from the command line alone.
+from the command line alone. The process answers by itself here, without
+[sub-agents](#main-agent-and-sub-agents), and prints the answer as it is
+produced.
 
 ```bash
 echo "Explain Rust ownership in three lines" | agent-cli run
@@ -793,7 +837,8 @@ User prompts **and executed slash commands** are persisted to `<runtime.log_dir>
 
 To reset the conversation context (System / User / Assistant / ToolResult) sent to the LLM each turn, run `/clear` (or its alias `/reset`).
 
-- The system prompt (derived from the persona) is kept. Only User / Assistant / ToolResult messages are removed.
-- The subsequent Info output shows the removal count: `[info] conversation history cleared (N message(s) removed; persona retained)`.
+- The system prompt (derived from the persona) is kept.
+- In the interactive start, `/clear` waits for the prompts entered before it (`[queued] /clear`), then forgets the conversation and ends the sub-agents: `[info] conversation cleared (N entries removed; persona retained)`. What you enter after it waits too and starts with an empty conversation.
+- With piped input it removes the User / Assistant / ToolResult messages: `[info] conversation history cleared (N message(s) removed; persona retained)`.
 - To change the persona itself, use `/reload-persona` in combination.
-- `/clear` operates on the in-memory history within the current process. It does not delete conversation log files at `<log_dir>/<agent-id>/<timestamp>.jsonl` (you can review them later).
+- `/clear` does not delete the conversation logs at `<log_dir>/<agent-id>/<timestamp>.jsonl`; you can review them later.

@@ -22,6 +22,17 @@ pub struct IpcServer {
 
 impl IpcServer {
     pub async fn bind(socket_path: PathBuf) -> Result<Self> {
+        Self::bind_with(socket_path, None).await
+    }
+
+    /// [`bind`](Self::bind) for an agent that takes its work from elsewhere:
+    /// every `Prompt` and `Context` is answered with `refusal` and dropped.
+    /// Everything else works as usual, so the agent can be pinged and stopped.
+    pub async fn bind_refusing(socket_path: PathBuf, refusal: String) -> Result<Self> {
+        Self::bind_with(socket_path, Some(refusal.into())).await
+    }
+
+    async fn bind_with(socket_path: PathBuf, refusal: Option<Arc<str>>) -> Result<Self> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -45,8 +56,9 @@ impl IpcServer {
                     Ok((stream, _)) => {
                         let tx = tx.clone();
                         let stopping = Arc::clone(&stopping);
+                        let refusal = refusal.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_conn(stream, tx, stopping).await {
+                            if let Err(e) = handle_conn(stream, tx, stopping, refusal).await {
                                 tracing::warn!(error = %e, "ipc conn error");
                             }
                         });
@@ -99,6 +111,7 @@ async fn handle_conn(
     stream: tokio::net::UnixStream,
     tx: mpsc::Sender<IpcMessage>,
     stopping: Arc<AtomicBool>,
+    refusal: Option<Arc<str>>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half).lines();
@@ -111,11 +124,17 @@ async fn handle_conn(
                 // While the owner is stopping, do not ack Prompt / Context
                 // messages into a queue that would be destroyed unread; answer
                 // them so the sender learns the agent is going away.
-                if matches!(msg, IpcMessage::Prompt { .. } | IpcMessage::Context { .. })
-                    && stopping.load(Ordering::SeqCst)
-                {
+                let refused =
+                    if !matches!(msg, IpcMessage::Prompt { .. } | IpcMessage::Context { .. }) {
+                        None
+                    } else if stopping.load(Ordering::SeqCst) {
+                        Some("agent is stopping; message not accepted")
+                    } else {
+                        refusal.as_deref()
+                    };
+                if let Some(message) = refused {
                     let err = IpcMessage::Error {
-                        message: "agent is stopping; message not accepted".to_string(),
+                        message: message.to_string(),
                     };
                     let line = serde_json::to_string(&err)?;
                     write_half.write_all(line.as_bytes()).await?;
@@ -217,6 +236,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusing_agent_takes_no_work_but_can_be_stopped() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("refusing.sock");
+        let mut server = IpcServer::bind_refusing(path.clone(), "ask the other one".into())
+            .await
+            .unwrap();
+        let mut rx = server.take_rx().unwrap();
+        let from = AgentId::new();
+        for msg in [
+            IpcMessage::Prompt {
+                from: from.clone(),
+                from_name: None,
+                text: "work".into(),
+                reply_to: None,
+            },
+            IpcMessage::Context {
+                from,
+                from_name: None,
+                text: "a result".into(),
+            },
+        ] {
+            match client::send(&path, &msg).await.unwrap() {
+                IpcMessage::Error { message } => assert_eq!(message, "ask the other one"),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            client::send(&path, &IpcMessage::Ping).await.unwrap(),
+            IpcMessage::Pong
+        ));
+        assert!(matches!(
+            client::send(&path, &IpcMessage::Shutdown).await.unwrap(),
+            IpcMessage::Ack { .. }
+        ));
+        // The queue holds what was answered normally and nothing else.
+        assert!(matches!(rx.recv().await, Some(IpcMessage::Ping)));
+        assert!(matches!(rx.recv().await, Some(IpcMessage::Shutdown)));
+    }
+
+    #[tokio::test]
     async fn shutdown_is_still_acked_while_stopping() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("stopping-shutdown.sock");
@@ -278,6 +337,7 @@ mod tests {
         let msg = IpcMessage::PromptReply {
             from: AgentId::new(),
             text: "hello reply".into(),
+            outcome: None,
         };
         let resp = client::send(&path, &msg).await.unwrap();
         assert!(

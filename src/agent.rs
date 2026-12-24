@@ -12,7 +12,8 @@ use crate::error::Result;
 use crate::hand_over::{self, HandOverNews, HandOverRequest, HandOverSlot};
 use crate::id::AgentId;
 use crate::ipc::client::Delivery;
-use crate::ipc::IpcMessage;
+use crate::ipc::link::ToMain;
+use crate::ipc::{IpcMessage, TurnOutcome};
 use crate::log::{ConversationLog, LogEvent};
 use crate::persona::Persona;
 use crate::tools::{ToolCtx, ToolRegistry};
@@ -21,9 +22,21 @@ use crate::tools::{ToolCtx, ToolRegistry};
 ///
 /// The `agent` task waits for the user's y/N response via `response` oneshot::Sender.
 pub struct ApprovalRequest {
+    /// The sub-agent that asks, or `None` for this process's own agent.
+    pub asker: Option<String>,
     pub tool_name: String,
     pub args: Value,
-    pub response: oneshot::Sender<bool>,
+    pub response: oneshot::Sender<Verdict>,
+}
+
+/// The answer to an [`ApprovalRequest`]. Only `Yes` lets the tool run, and so
+/// does no answer at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Yes,
+    No,
+    /// No, and stop the prompt the call belongs to.
+    Cancel,
 }
 
 /// Cooperative cancellation shared by the REPL input loop and the agent task.
@@ -102,6 +115,9 @@ impl CancelToken {
 /// turn was cancelled.
 const CANCELLED_TOOL_OUTPUT: &str = "cancelled by user";
 
+/// The same for a call in an answer that ended with a provider error.
+const BROKEN_OFF_TOOL_OUTPUT: &str = "not run: the answer broke off with an error";
+
 /// How long a `--exit-when-idle` agent keeps draining its queue after it has
 /// raised `stopping` for its quiet exit. It covers an input the IPC server
 /// accepted (and acked) just before the flag went up but that is still being
@@ -116,11 +132,15 @@ const QUIET_EXIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 /// result for every call, otherwise the next request is rejected by
 /// OpenAI-shaped providers — so a cancelled turn fills the gaps itself.
 pub fn cancel_tool_results(unresolved: &[(String, String, Value)]) -> Vec<Message> {
-    unresolved
+    failed_tool_results(unresolved, CANCELLED_TOOL_OUTPUT)
+}
+
+fn failed_tool_results(calls: &[(String, String, Value)], why: &str) -> Vec<Message> {
+    calls
         .iter()
         .map(|(id, _name, _args)| Message::ToolResult {
             tool_use_id: id.clone(),
-            content: CANCELLED_TOOL_OUTPUT.to_string(),
+            content: why.to_string(),
             is_error: true,
         })
         .collect()
@@ -129,6 +149,12 @@ pub fn cancel_tool_results(unresolved: &[(String, String, Value)]) -> Vec<Messag
 #[derive(Debug, Clone)]
 pub enum AgentInput {
     UserPrompt(String),
+    /// A prompt from the main agent this one works for. It is the user's own as
+    /// far as the turn goes; its end is reported as `Done` over the link.
+    Assigned {
+        job: u64,
+        text: String,
+    },
     PeerPrompt {
         from: AgentId,
         from_name: Option<String>,
@@ -263,7 +289,13 @@ pub struct Agent {
     pub exit_when_idle: bool,
     /// Channel to send approval requests to the input loop. `None` means approval is not possible, so deny.
     pub approval_tx: Option<mpsc::Sender<ApprovalRequest>>,
+    /// Set in a sub-agent: the link to its main agent, which is then asked
+    /// about every tool call that no deny rule refuses.
+    pub to_main: Option<mpsc::UnboundedSender<ToMain>>,
     pub history: Vec<Message>,
+    /// How the latest turn ended. Every way out of `process_turn` leaves it
+    /// set, for whoever has to be told.
+    pub outcome: TurnOutcome,
 }
 
 impl Agent {
@@ -319,6 +351,28 @@ impl Agent {
                     self.process_turn(&event_tx, log.as_ref(), own_turns)
                         .await?;
                 }
+                AgentInput::Assigned { job, text } => {
+                    if let Some(l) = &log {
+                        l.write(LogEvent::User { text: &text }).await.ok();
+                    }
+                    self.history.push(Message::User {
+                        content: text.clone(),
+                    });
+                    own_turns += 1;
+                    self.process_turn(&event_tx, log.as_ref(), own_turns)
+                        .await?;
+                    // A turn cut short because this process is stopping was not
+                    // cancelled by the user. The end of the link reports it.
+                    let stopped = self.outcome == TurnOutcome::Cancelled
+                        && self.stopping.load(Ordering::SeqCst);
+                    if let Some(main) = self.to_main.as_ref().filter(|_| !stopped) {
+                        let _ = main.send(ToMain::Done {
+                            job,
+                            outcome: self.outcome.clone(),
+                            text: self.turn_text(&text),
+                        });
+                    }
+                }
                 AgentInput::PeerPrompt {
                     from,
                     from_name,
@@ -360,6 +414,7 @@ impl Agent {
                             let reply = crate::ipc::IpcMessage::PromptReply {
                                 from: self.id.clone(),
                                 text: "message not processed: the agent was cancelled".to_string(),
+                                outcome: Some(TurnOutcome::Cancelled),
                             };
                             if let Err(e) = crate::ipc::client::send(&reply_socket, &reply).await {
                                 tracing::warn!(
@@ -393,42 +448,10 @@ impl Agent {
                     self.process_turn(&event_tx, log.as_ref(), 0).await?;
 
                     if let Some(reply_socket) = reply_to {
-                        // The turn's own messages follow its prompt. History
-                        // compaction at the turn's start removes older
-                        // messages, so the prompt's index before the turn is
-                        // no index into the history after it: find the prompt
-                        // itself (compaction keeps the recent turns verbatim).
-                        let turn_from = self
-                            .history
-                            .iter()
-                            .rposition(
-                                |m| matches!(m, Message::User { content } if *content == combined),
-                            )
-                            .map_or(self.history.len(), |at| at + 1);
-                        let response_text: String = self.history[turn_from..]
-                            .iter()
-                            .filter_map(|m| match m {
-                                Message::Assistant { content, .. } if !content.is_empty() => {
-                                    Some(content.as_str())
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        // A turn cancelled by the shutdown path (or a user
-                        // cancel) produced no assistant content: answer the
-                        // asker with what actually happened instead of a
-                        // hollow success.
-                        let response_text = if self.cancel.is_cancelled() {
-                            "turn was cancelled; no answer was produced".to_string()
-                        } else if response_text.is_empty() {
-                            "(no text response)".to_string()
-                        } else {
-                            response_text
-                        };
                         let reply = crate::ipc::IpcMessage::PromptReply {
                             from: self.id.clone(),
-                            text: response_text,
+                            text: self.outcome.reply_text(&self.turn_text(&combined)),
+                            outcome: Some(self.outcome.clone()),
                         };
                         if let Err(e) = crate::ipc::client::send(&reply_socket, &reply).await {
                             tracing::warn!(
@@ -551,8 +574,29 @@ impl Agent {
         rx.is_empty()
     }
 
+    /// What the model wrote in the turn that `prompt` started.
+    fn turn_text(&self, prompt: &str) -> String {
+        // The turn's own messages follow its prompt. History compaction at the
+        // turn's start removes older messages, so the prompt's index before the
+        // turn is no index into the history after it: find the prompt itself
+        // (compaction keeps the recent turns verbatim).
+        let turn_from = self
+            .history
+            .iter()
+            .rposition(|m| matches!(m, Message::User { content } if content == prompt))
+            .map_or(self.history.len(), |at| at + 1);
+        self.history[turn_from..]
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { content, .. } if !content.is_empty() => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Run one turn. `own` is its number when the user submitted it here, 0
-    /// when another agent did.
+    /// when another agent did. How it ended is left in `outcome`.
     async fn process_turn(
         &mut self,
         event_tx: &mpsc::Sender<AgentEvent>,
@@ -563,6 +607,7 @@ impl Agent {
         // prompt) must not cancel this fresh turn; one aimed at this very turn
         // before it began does.
         self.cancel.begin_turn(own);
+        self.outcome = TurnOutcome::Answered;
 
         // Mark the turn boundary for the REPL's progress indicator. Emitted
         // before anything else of this turn (including compaction), so the
@@ -599,7 +644,6 @@ impl Agent {
         let mut iteration = 0;
         while iteration < max_iterations {
             if self.cancel.is_cancelled() {
-                crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
                 return self.finish_cancelled(event_tx, log, &[]).await;
             }
             if self.try_hand_over(event_tx, log, own, &[]).await? {
@@ -617,6 +661,9 @@ impl Agent {
                 Some(Ok(s)) => s,
                 Some(Err(e)) => {
                     let message = e.to_string();
+                    self.outcome = TurnOutcome::Failed {
+                        message: message.clone(),
+                    };
                     if let Some(l) = log {
                         l.write(LogEvent::Error { message: &message }).await.ok();
                     }
@@ -636,7 +683,8 @@ impl Agent {
             let mut assistant_text = String::new();
             let mut reasoning = String::new();
             let mut pending_tools: Vec<(String, String, Value)> = Vec::new();
-            let mut had_error = false;
+            // The first one is the cause; what follows it is a consequence.
+            let mut error: Option<String> = None;
             let mut cancelled = false;
             let mut moving = false;
 
@@ -678,7 +726,7 @@ impl Agent {
                         pending_tools.push((id, name, args));
                     }
                     ProviderEvent::Error { message } => {
-                        had_error = true;
+                        error.get_or_insert_with(|| message.clone());
                         if let Some(l) = log {
                             l.write(LogEvent::Error { message: &message }).await.ok();
                         }
@@ -749,11 +797,18 @@ impl Agent {
             // next prompt continues from there), but every tool call it made
             // still needs a result before the history can be sent again.
             if cancelled {
-                crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
                 return self.finish_cancelled(event_tx, log, &pending_tools).await;
             }
 
-            if had_error || pending_tools.is_empty() {
+            if error.is_some() || pending_tools.is_empty() {
+                if let Some(message) = error {
+                    // The answer broke off, perhaps in the middle of its calls,
+                    // so none is run. They stay in the history like those of a
+                    // cancelled turn, and need a result for the same reason.
+                    self.history
+                        .extend(failed_tool_results(&pending_tools, BROKEN_OFF_TOOL_OUTPUT));
+                    self.outcome = TurnOutcome::Failed { message };
+                }
                 crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
                 let _ = event_tx.send(AgentEvent::Done).await;
                 return Ok(());
@@ -858,7 +913,13 @@ impl Agent {
                     crate::permissions::Decision::Ask => false,
                 };
 
-                if !skip_approval && !self.auto_approve.load(Ordering::SeqCst) {
+                // In a sub-agent neither an allow rule nor auto-approval settles
+                // it. It reads the configuration when it starts, perhaps long
+                // after the main agent did, and a rule added meanwhile, maybe by
+                // a tool, must not take effect in the middle of a session.
+                let ask = self.to_main.is_some()
+                    || !(skip_approval || self.auto_approve.load(Ordering::SeqCst));
+                if ask {
                     let approved = loop {
                         let answer = tokio::select! {
                             biased;
@@ -958,9 +1019,14 @@ impl Agent {
             }
             // Call provider again with tool results
         }
+        const LIMIT: &str = "max tool-use iterations reached";
+        self.outcome = TurnOutcome::Failed {
+            message: LIMIT.into(),
+        };
+        crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
         let _ = event_tx
             .send(AgentEvent::Info {
-                message: "max tool-use iterations reached".into(),
+                message: LIMIT.into(),
             })
             .await;
         let _ = event_tx.send(AgentEvent::Done).await;
@@ -1143,7 +1209,8 @@ impl Agent {
 
     /// Close out a cancelled turn: give every tool call that never produced a
     /// result the `cancelled by user` placeholder (so the history stays a valid
-    /// request), then emit exactly one terminal `Done` preceded by an `Info`.
+    /// request), clear the registry's turn state, then emit exactly one
+    /// terminal `Done` preceded by an `Info`.
     /// Never fails — the agent task stays alive for the next input.
     async fn finish_cancelled(
         &mut self,
@@ -1170,6 +1237,8 @@ impl Agent {
                 .await;
         }
         self.history.extend(cancel_tool_results(unresolved));
+        self.outcome = TurnOutcome::Cancelled;
+        crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
         let _ = event_tx
             .send(AgentEvent::Info {
                 message: CANCELLED_TOOL_OUTPUT.into(),
@@ -1327,8 +1396,9 @@ async fn request_approval(
     let Some(tx) = approval_tx else {
         return false;
     };
-    let (resp_tx, resp_rx) = oneshot::channel::<bool>();
+    let (resp_tx, resp_rx) = oneshot::channel::<Verdict>();
     let req = ApprovalRequest {
+        asker: None,
         tool_name,
         args,
         response: resp_tx,
@@ -1345,7 +1415,7 @@ async fn request_approval(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => false,
-        r = resp_rx => r.unwrap_or(false),
+        r = resp_rx => matches!(r, Ok(Verdict::Yes)),
     }
 }
 
@@ -1778,7 +1848,9 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             exit_when_idle: false,
             approval_tx: None,
+            to_main: None,
             history,
+            outcome: TurnOutcome::Answered,
         };
         (agent, cancel)
     }
@@ -1793,6 +1865,8 @@ mod tests {
         Unfinished(Vec<ProviderEvent>),
         /// The response headers never arrive.
         Silent,
+        /// The request itself fails.
+        Refused(&'static str),
     }
 
     /// Plays its steps and records the messages of every call.
@@ -1844,6 +1918,7 @@ mod tests {
                     futures::stream::iter(events).chain(futures::stream::pending()),
                 )),
                 Some(Step::Silent) => std::future::pending().await,
+                Some(Step::Refused(why)) => Err(crate::error::AppError::Other(why.into())),
                 None => Ok(Box::pin(futures::stream::iter([ProviderEvent::Done]))),
             }
         }
@@ -2049,6 +2124,14 @@ mod tests {
         rig.cancel.cancel_own(2);
         rig.ask("one").await;
         rig.ask("two").await;
+        for _ in 0..2 {
+            let events = rig.turn().await;
+            assert!(matches!(events[0], AgentEvent::TurnStart));
+            assert_eq!(dones(&events), 1);
+            assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { .. })));
+        }
+        assert!(rig.provider.calls().is_empty(), "nothing was asked");
+        // Only now: it would be asked about before the line above looks.
         rig.input
             .send(AgentInput::PeerPrompt {
                 from: AgentId::new(),
@@ -2058,13 +2141,6 @@ mod tests {
             })
             .await
             .unwrap();
-        for _ in 0..2 {
-            let events = rig.turn().await;
-            assert!(matches!(events[0], AgentEvent::TurnStart));
-            assert_eq!(dones(&events), 1);
-            assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { .. })));
-        }
-        assert!(rig.provider.calls().is_empty(), "nothing was asked");
         let peer = rig.turn().await;
         assert!(peer
             .iter()
@@ -2206,7 +2282,7 @@ mod tests {
         // The question comes back, and its answer counts.
         let again = rig.approvals.recv().await.unwrap();
         assert!(question.response.is_closed());
-        again.response.send(true).unwrap();
+        again.response.send(Verdict::Yes).unwrap();
         let events = rig.turn().await;
         assert!(events.iter().any(|e| matches!(
             e,
@@ -3019,7 +3095,7 @@ mod tests {
         // Stub handler that returns y (true) for approval requests
         tokio::spawn(async move {
             while let Some(req) = approval_rx.recv().await {
-                let _ = req.response.send(true);
+                let _ = req.response.send(Verdict::Yes);
             }
         });
 
@@ -3087,7 +3163,7 @@ mod tests {
 
         tokio::spawn(async move {
             while let Some(req) = approval_rx.recv().await {
-                let _ = req.response.send(false);
+                let _ = req.response.send(Verdict::No);
             }
         });
 
@@ -3287,6 +3363,164 @@ mod tests {
         let _ = handle.await;
     }
 
+    /// Every way a turn can end, told to the asker by name. The same turns
+    /// must leave no turn state in the registry, or the parent's row for this
+    /// agent goes on showing work.
+    #[tokio::test]
+    async fn the_asker_learns_how_the_turn_ended() {
+        let failed = |message: &str| TurnOutcome::Failed {
+            message: message.into(),
+        };
+        let mid_answer = ProviderEvent::Error {
+            message: "reset".into(),
+        };
+        let cases = [
+            (
+                "answer",
+                vec![Step::Answer(vec![text("fine"), ProviderEvent::Done])],
+                TurnOutcome::Answered,
+                "fine",
+            ),
+            (
+                "no connection",
+                vec![Step::Refused("401")],
+                failed("401"),
+                "the turn failed: 401",
+            ),
+            (
+                "error in mid-answer",
+                vec![Step::Answer(vec![text("half"), mid_answer])],
+                failed("reset"),
+                "the turn failed: reset\npartial answer:\nhalf",
+            ),
+            (
+                "limit",
+                vec![Step::Answer(vec![bash("c1", "true"), ProviderEvent::Done])],
+                failed("max tool-use iterations reached"),
+                "the turn failed: max tool-use iterations reached",
+            ),
+            (
+                "cancel while answering",
+                vec![Step::Unfinished(vec![text("half")])],
+                TurnOutcome::Cancelled,
+                "turn was cancelled; no answer was produced\npartial answer:\nhalf",
+            ),
+            (
+                "cancel during a tool",
+                vec![Step::Answer(vec![
+                    bash("c1", "exec sleep 2"),
+                    ProviderEvent::Done,
+                ])],
+                TurnOutcome::Cancelled,
+                "turn was cancelled; no answer was produced",
+            ),
+        ];
+        for (name, steps, outcome, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut agent, cancel) = build_test_agent_with_cancel(
+                Vec::new(),
+                Agent::build_initial_history(&Persona::builtin_default()),
+            );
+            agent.provider = Box::new(StepProvider::new(steps));
+            agent.config.runtime.max_tool_iterations = 1;
+            agent.registry_dir = dir.path().to_path_buf();
+            let mut entry = hand_over::testing::entry(1, &dir.path().join("a.sock"));
+            entry.id = agent.id.clone();
+            let _registered = crate::ipc::registry::RegistryHandle::register(dir.path(), &entry)
+                .await
+                .unwrap();
+            let meta = dir.path().join(format!("{}.json", agent.id));
+
+            let socket = dir.path().join("reply.sock");
+            let mut server = crate::ipc::server::IpcServer::bind(socket.clone())
+                .await
+                .unwrap();
+            let mut replies = server.take_rx().unwrap();
+            let (in_tx, in_rx) = mpsc::channel(8);
+            let (ev_tx, mut ev_rx) = mpsc::channel(256);
+            let handle = tokio::spawn(agent.run(in_rx, ev_tx));
+            in_tx
+                .send(AgentInput::PeerPrompt {
+                    from: AgentId::new(),
+                    from_name: None,
+                    text: "go".into(),
+                    reply_to: Some(socket),
+                })
+                .await
+                .unwrap();
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    AgentEvent::Text { .. } if name == "cancel while answering" => cancel.cancel(),
+                    AgentEvent::ToolCall { .. } if name == "cancel during a tool" => {
+                        let raw = std::fs::read_to_string(&meta).unwrap();
+                        assert!(raw.contains("tool bash"), "{name}: {raw}");
+                        cancel.cancel();
+                    }
+                    AgentEvent::Done => break,
+                    _ => {}
+                }
+            }
+            let raw = std::fs::read_to_string(&meta).unwrap();
+            assert!(!raw.contains("\"turn\""), "{name}: {raw}");
+            match replies.recv().await {
+                Some(IpcMessage::PromptReply {
+                    text, outcome: got, ..
+                }) => {
+                    assert_eq!(got, Some(outcome), "{name}");
+                    assert_eq!(text, expected, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+            drop(in_tx);
+            handle.await.unwrap().unwrap();
+        }
+    }
+
+    /// The answer breaks off after it has asked for tools. None is run, and each
+    /// call still gets a result: without one the backends refuse every later
+    /// request that carries this history.
+    #[tokio::test]
+    async fn a_failed_answer_leaves_no_tool_call_without_a_result() {
+        let call = |id: &str| ProviderEvent::ToolUse {
+            id: id.into(),
+            name: "bash".into(),
+            args: serde_json::json!({ "command": "true" }),
+        };
+        let broken = ProviderEvent::Error {
+            message: "connection reset".into(),
+        };
+        let mut agent = build_test_agent(
+            vec![vec![call("c1"), call("c2"), broken]],
+            Agent::build_initial_history(&Persona::builtin_default()),
+        );
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        agent.process_turn(&ev_tx, None, 1).await.unwrap();
+        assert!(matches!(agent.outcome, TurnOutcome::Failed { .. }));
+        let results: Vec<_> = agent
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => Some((tool_use_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("c1", BROKEN_OFF_TOOL_OUTPUT),
+                ("c2", BROKEN_OFF_TOOL_OUTPUT)
+            ]
+        );
+        ev_rx.close();
+        while let Some(ev) = ev_rx.recv().await {
+            assert!(!matches!(ev, AgentEvent::ToolResult { .. }));
+        }
+    }
+
     /// Build the tool-call script both permission tests drive.
     fn bash_call(command: &str) -> Vec<Vec<ProviderEvent>> {
         vec![
@@ -3386,6 +3620,105 @@ mod tests {
             approval_rx.try_recv().is_err(),
             "an allow rule means the prompt is skipped"
         );
+    }
+
+    /// In a sub-agent the main agent decides, whatever the rules read here say
+    /// in favour of a call. A deny rule stays final and is not even asked about.
+    #[tokio::test]
+    async fn a_sub_agent_asks_despite_every_approval_it_has() {
+        for (deny, asks) in [(vec![], true), (vec!["bash(echo:*)".to_string()], false)] {
+            let history = Agent::build_initial_history(&Persona::builtin_default());
+            let mut agent = build_test_agent(bash_call("echo hi"), history);
+            agent.auto_approve.store(true, Ordering::SeqCst);
+            agent.permissions = Arc::new(crate::permissions::Ruleset::from_config(
+                &crate::config::PermissionsConfig {
+                    deny,
+                    allow: vec!["bash".into()],
+                    default_mode: Some("allow".into()),
+                },
+            ));
+            let (to_main, _main) = mpsc::unbounded_channel();
+            agent.to_main = Some(to_main);
+            let (approval_tx, mut approvals) = mpsc::channel::<ApprovalRequest>(4);
+            agent.approval_tx = Some(approval_tx);
+            let (in_tx, in_rx) = mpsc::channel(4);
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            in_tx
+                .send(AgentInput::Assigned {
+                    job: 1,
+                    text: "go".into(),
+                })
+                .await
+                .unwrap();
+            drop(in_tx);
+            let handle = tokio::spawn(agent.run(in_rx, ev_tx));
+            let asked = approvals.recv().await;
+            assert_eq!(asked.is_some(), asks);
+            // Dropping the question unanswered is a no.
+            drop(asked);
+            let mut results = Vec::new();
+            while let Some(ev) = ev_rx.recv().await {
+                if let AgentEvent::ToolResult { ok, output, .. } = ev {
+                    results.push((ok, output));
+                }
+            }
+            handle.await.unwrap().unwrap();
+            let expected = if asks {
+                "user denied tool execution"
+            } else {
+                "denied by permission rule: bash(echo:*)"
+            };
+            assert_eq!(results, vec![(false, expected.to_string())]);
+        }
+    }
+
+    /// The end of an assigned prompt goes to the main agent, unless the process
+    /// is stopping: then nobody cancelled it, and the end of the link says so.
+    #[tokio::test]
+    async fn an_assigned_prompt_ends_with_its_outcome() {
+        for (steps, cancelled, stopping, expected) in [
+            (
+                vec![Step::Answer(vec![text("whole"), ProviderEvent::Done])],
+                false,
+                false,
+                Some((TurnOutcome::Answered, "whole")),
+            ),
+            (vec![], true, false, Some((TurnOutcome::Cancelled, ""))),
+            (vec![], true, true, None),
+        ] {
+            let (mut agent, cancel) = build_test_agent_with_cancel(
+                Vec::new(),
+                Agent::build_initial_history(&Persona::builtin_default()),
+            );
+            agent.provider = Box::new(StepProvider::new(steps));
+            agent.stopping.store(stopping, Ordering::SeqCst);
+            let (to_main, mut main) = mpsc::unbounded_channel();
+            agent.to_main = Some(to_main);
+            if cancelled {
+                cancel.cancel_own(1);
+            }
+            let (in_tx, in_rx) = mpsc::channel(4);
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            in_tx
+                .send(AgentInput::Assigned {
+                    job: 7,
+                    text: "go".into(),
+                })
+                .await
+                .unwrap();
+            drop(in_tx);
+            let handle = tokio::spawn(agent.run(in_rx, ev_tx));
+            while ev_rx.recv().await.is_some() {}
+            handle.await.unwrap().unwrap();
+            assert_eq!(
+                main.recv().await,
+                expected.map(|(outcome, text)| ToMain::Done {
+                    job: 7,
+                    outcome,
+                    text: text.into(),
+                })
+            );
+        }
     }
 
     /// A prompt that already sits in the queue when the cancel is raised is

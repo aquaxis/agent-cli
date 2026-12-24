@@ -62,7 +62,7 @@ pub(super) async fn run_input_loop_line<R>(
                                 "{}",
                                 state.theme.out(
                                     Role::Confirm,
-                                    &format!("[tool approval] {} {}", req.tool_name, req.args),
+                                    &approval_text(&req),
                                 )
                             );
                             print!("{}", state.theme.out(Role::Confirm, "approve? [y/N]: "));
@@ -84,11 +84,11 @@ pub(super) async fn run_input_loop_line<R>(
 
                         // If AwaitingApproval, interpret input as y/N and send response to agent
                         if prompt_state.is_awaiting_approval() {
-                            let approved = is_approval_affirmative(&trimmed);
+                            let verdict = approval_verdict(&trimmed);
                             // Transition to Pending while extracting and sending the oneshot
                             let prev = std::mem::replace(&mut prompt_state, PromptState::Pending);
                             if let PromptState::AwaitingApproval(resp_tx) = prev {
-                                let _ = resp_tx.send(approved);
+                                let _ = resp_tx.send(verdict);
                             }
                             // Wait for tool execution -> follow-up -> Done. Drain stale idle notifications.
                             while agent_idle_rx.try_recv().is_ok() {}
@@ -172,7 +172,7 @@ pub(super) async fn run_input_loop_line<R>(
     if let PromptState::AwaitingApproval(resp_tx) =
         std::mem::replace(&mut prompt_state, PromptState::Ready)
     {
-        let _ = resp_tx.send(false);
+        let _ = resp_tx.send(Verdict::No);
     }
     let _ = shutdown_tx.send(true);
 }

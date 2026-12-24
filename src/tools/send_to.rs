@@ -382,7 +382,9 @@ async fn ask_peer_once(
     drop(reply_server);
 
     match result {
-        Ok(Some(IpcMessage::PromptReply { text, .. })) => Ok(text),
+        Ok(Some(IpcMessage::PromptReply { text, outcome, .. })) => {
+            crate::ipc::reply_result(text, outcome)
+        }
         Ok(Some(other)) => Err(format!("unexpected reply: {other:?}")),
         Err(_) | Ok(None) => {
             let why = match result {
@@ -475,6 +477,7 @@ mod tests {
         registry_dir: &Path,
         name: &str,
         reply_text: &str,
+        outcome: Option<crate::ipc::TurnOutcome>,
     ) -> crate::ipc::registry::RegistryEntry {
         use crate::ipc::registry::RegistryEntry;
         use chrono::Utc;
@@ -495,6 +498,7 @@ mod tests {
                 let reply = IpcMessage::PromptReply {
                     from: AgentId::new(),
                     text: reply_text,
+                    outcome,
                 };
                 let _ = client::send(&reply_socket, &reply).await;
             }
@@ -515,6 +519,25 @@ mod tests {
         };
         write_registry_entry(registry_dir, &entry);
         entry
+    }
+
+    /// Only an answer is a success: a failed or a cancelled turn comes back as
+    /// an error with the text the peer gave.
+    #[tokio::test]
+    async fn an_ask_whose_turn_did_not_answer_is_an_error() {
+        use crate::ipc::TurnOutcome;
+        for outcome in [
+            TurnOutcome::Failed {
+                message: "401".into(),
+            },
+            TurnOutcome::Cancelled,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let why = outcome.reply_text("");
+            setup_mock_peer_with_reply(dir.path(), "broken", &why, Some(outcome)).await;
+            let got = ask_peer_once(&AgentId::new(), dir.path(), "broken", "hello").await;
+            assert_eq!(got, Err(why));
+        }
     }
 
     /// Create a mock peer that does NOT send a reply (for fire-and-forget test).
@@ -741,7 +764,7 @@ mod tests {
         let registry_dir = dir.path().to_path_buf();
         std::fs::create_dir_all(&registry_dir).unwrap();
         let _entry =
-            setup_mock_peer_with_reply(&registry_dir, "mock-peer", "hello from peer").await;
+            setup_mock_peer_with_reply(&registry_dir, "mock-peer", "hello from peer", None).await;
         let mut ask = PeerAsk::spawn(
             &AgentId::new(),
             registry_dir,
@@ -844,7 +867,7 @@ mod tests {
         std::fs::create_dir_all(&registry_dir).unwrap();
 
         let _entry =
-            setup_mock_peer_with_reply(&registry_dir, "mock-peer", "hello from peer").await;
+            setup_mock_peer_with_reply(&registry_dir, "mock-peer", "hello from peer", None).await;
 
         let tool = SendToTool;
         let ctx = build_ctx(&registry_dir);

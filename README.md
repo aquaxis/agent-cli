@@ -8,9 +8,10 @@
 
 - Standalone — no tmux required. Just run `agent-cli` (the no-arg form is equivalent to `agent-cli run`).
 - Claude Code-equivalent REPL with built-in tools and thinking, implemented from scratch — the REPL and tools never call out to the `claude` CLI. (Driving that CLI is available separately, as the opt-in `claude-cli` backend below.)
+- Main agent and sub-agents — on a terminal, the agent you type to gives every prompt to a sub-agent and reports the answer when it is complete. The prompt stays free, several prompts can run at the same time, and tool calls are still approved by you. See [Main agent and sub-agents](#main-agent-and-sub-agents).
 - Nine backends: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`.
 - Multi-agent coordination — separate processes exchange prompts via `/send <peer> <text>` (a report that costs the peer no turn, or an ask that waits for its answer, with `--report` / `--ask`).
-- Detached agents — `agent-cli spawn` (or `/spawn`) creates a headless peer in its own session that outlives the launcher; stop it with `agent-cli stop <peer>` (or `/stop`). While a peer you spawned runs, the REPL stacks its run state — name and elapsed time, one row per live child, newest nearest the bottom — directly above the clock block, and the row is gone when the peer finishes.
+- Detached agents — `agent-cli spawn` (or `/spawn`) creates a headless peer in its own session that outlives the launcher; stop it with `agent-cli stop <peer>` (or `/stop`). While a peer you spawned runs, the REPL shows a row with its name and elapsed time above the prompt.
 - Groups — tag a launched cohort with `--group <id>` (detached children inherit it); filter with `agent-cli list --group <id>` and discover running cohorts with `agent-cli groups`.
 - Persona files (YAML frontmatter + Markdown body) define role, skills, tool allow / deny lists, model, and temperature.
 - Per-call permission rules — `[permissions]` in `config.toml` holds `deny` / `allow` lists of `tool(pattern)` rules, so "git is fine, `rm -rf ~` never" can be written down instead of being answered one y/N prompt at a time. A `deny` outranks `--auto-approve-tools` and `/auto on`, which makes it the gate that works for a headless `serve` agent. Inspect the rules in force with `/permissions`. They are a guardrail against mistakes, not a sandbox.
@@ -18,23 +19,22 @@
 - Built-in tools: `bash` / `read` / `write` / `send_to` / `edit` / `glob` / `grep` / `monitor` / `websearch` / `webfetch`. Approval mode can be flipped at runtime with `/auto on`.
 - Custom slash commands — drop a Markdown file into `.agent-cli/commands/` and it becomes `/<name>`, with `$ARGUMENTS` / `$1`…`$N` / `@file` expansion and prefix auto-execution.
 - Line editing at the prompt — `↑` / `↓` history browsing, `Ctrl+A` / `Ctrl+E`, `Esc` to clear, live command candidates shown above the prompt, and `Tab` completion for `/` commands.
-- Stop a running turn with `Esc` — pressing it while the agent is streaming, running a tool, or asking for approval hands the prompt straight back, without waiting for the model or the tool, and the conversation stays usable.
-- Live turn progress — what is being executed is shown on a single line (cut with `…` when it does not fit), with a spinner and the elapsed time on the line beneath it, which turns into `✔ <elapsed>` when the turn finishes. Tool results are cut to five rows on screen (`… +N more lines`) — screen only, the model and the conversation log still get the full text — and the model's reasoning streams live under the spinner, the last 10 rows at a time with a `… +N more` marker for the rest; clicking the block's reasoning rows expands it to everything the screen can hold, and clicking again collapses it (a click on the spinner-and-elapsed row itself does nothing).
+- Stop a running prompt with `Esc` — it drops the prompts that wait and cancels the one entered last; once more cancels the next. The line you are typing stays, and the conversation goes on.
+- Status at a glance — each working sub-agent has a row above the prompt with its name, the time since it got the prompt and what it is doing (`working`, `tool bash`, `waiting for approval`).
 - Results reported without a turn — a child can hand its finished work back with `send_to delivery="report"`, which is added to the parent's conversation and costs it **no** inference: the parent shows one line per report and integrates them when you ask. Sent as a prompt (the default) the peer answers in its own session; `delivery="ask"` waits for that answer. Fan out the work, let each child report, ask once for the summary.
-- Agents that manage their own agents — an agent can create a detached peer (`spawn`), talk to it (`send_to`), see the peers it created (`list_agents`) and shut one down (`stop_agent`), all as tools. Each agent sees and stops **only its own tree**; anything else is refused. Autonomous creation is bounded by `[spawn]` — live children per agent and depth of the chain — so a delegating agent cannot grow a tree nobody asked for. `agent-cli spawn` / `list` / `stop` / `groups` remain the unrestricted view for a person.
+- Agents that manage their own agents — an agent can create a detached peer (`spawn`), talk to it (`send_to`), see the peers it created (`list_agents`) and shut one down (`stop_agent`), all as tools. (`spawn` is opt-in and not offered in the interactive start.) Each agent sees and stops **only its own tree**; anything else is refused. Autonomous creation is bounded by `[spawn]` — live children per agent and depth of the chain — so a delegating agent cannot grow a tree nobody asked for. `agent-cli spawn` / `list` / `stop` / `groups` remain the unrestricted view for a person.
 - Shell commands from the prompt — type `!<command>` (as in Claude Code) and it runs in the shell straight away, with no approval prompt and no round trip through the model. The output streams into the session as it is produced, `Esc` cancels a long one, and the command and its output are handed to the model as context, so the next question can refer to what you just saw. `[shell]` configures the timeout, the context cap, and turns it off.
-- Mouse-wheel scrollback — turning the wheel scrolls the session log while the **prompt line stays where it is**, still showing what you typed and still editable, whether the agent is idle or **in the middle of a turn** (the turn keeps streaming into the log beneath while you read it); while you are scrolled back, the bottom line reads `Message below` in reverse video (inverted text and background) — and with a turn running the spinner-and-elapsed clock keeps counting on the pinned row, updated live. A turn that ends while you are scrolled still leaves its `✔ <elapsed>` line. Scroll back to the bottom or press `Esc` to return to the live view; `Esc` re-displays the prompt in every state. The keyboard is unchanged: `↑` / `↓` stay on the input history. `[ui] mouse_scroll` and `[ui] scrollback_lines` control it.
-- Select and copy with the mouse — **drag over the log** and the range is highlighted as you go; releasing copies it to the clipboard as plain text, with the colours stripped and the terminal's wrapping undone, so a wrapped line pastes as one line. It works in the live view, while scrolled back, and **while an agent turn runs**; what is copied is exactly the range highlighted at release. The text travels by OSC 52, so it reaches the clipboard of the machine you are looking at even over SSH; `[ui] copy_command` pipes it to `wl-copy` / `xclip` instead, and `[ui] mouse_select` turns it off.
-- Prompt available during a turn — while an agent runs, the prompt line keeps its place at the bottom of the screen: the text you type (characters, pastes, backspaces) is applied live to the line being composed, and Enter works: `/` commands and `!` commands run at once without stopping the turn, while prompts and custom commands are queued (`[queued] …`) and run in order, one turn each, when it ends. `Esc` / `Ctrl+C` keep their cancel meaning and drop what is queued, and the tool-approval prompt reads a y/N answer instead when one is up. `/background` moves the running turn to a new sub-agent and frees the prompt.
-- Colour-coded output — the prompt and tool names in cyan, arguments in grey, tool results and the spinner's elapsed time in dark yellow, the answer marker and the startup banner in magenta, `✔` in green, `✗` and errors in red, the approval prompt in yellow, and the scroll marker (`Message below`, while the log is scrolled back) in reverse video. The answer body itself is left uncoloured. Colour is written only to streams that are terminals, honours `NO_COLOR`, and can be forced or disabled with `[ui] color`.
+- Mouse-wheel scrollback — turning the wheel scrolls the session log while the **prompt line stays where it is**, still showing what you typed and still editable, also while sub-agents work; while you are scrolled back, the bottom line reads `Message below` in reverse video (inverted text and background), and answers that arrive wait until you return. Scroll back to the bottom or press `Esc` to return to the live view; `Esc` re-displays the prompt in every state. The keyboard is unchanged: `↑` / `↓` stay on the input history. `[ui] mouse_scroll` and `[ui] scrollback_lines` control it.
+- Select and copy with the mouse — **drag over the log** and the range is highlighted as you go; releasing copies it to the clipboard as plain text, with the colours stripped and the terminal's wrapping undone, so a wrapped line pastes as one line. It works in the live view, while scrolled back, and **while sub-agents work**; what is copied is exactly the range highlighted at release. The text travels by OSC 52, so it reaches the clipboard of the machine you are looking at even over SSH; `[ui] copy_command` pipes it to `wl-copy` / `xclip` instead, and `[ui] mouse_select` turns it off.
+- Colour-coded output — the prompt and tool names in cyan, arguments in grey, tool results in dark yellow, the answer line and the startup banner in magenta, failures and errors in red, the approval prompt in yellow, and the scroll marker (`Message below`, while the log is scrolled back) in reverse video. The answer body itself is left uncoloured. Colour is written only to streams that are terminals, honours `NO_COLOR`, and can be forced or disabled with `[ui] color`.
 - Scriptable — pipe a question straight into `agent-cli run`, or query a running agent with `agent-cli ask <peer> <text>` and get just the answer on stdout. `agent-cli one-shot "<prompt>"` answers one prompt and exits — no REPL, no peer registration — so scripts get exactly one answer per invocation (`--quiet` prints only the answer text).
-- Streaming responses are synchronized with the REPL prompt so a fresh `> ` is always redrawn after the response completes.
-- Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, or `SIGTERM` exits within ~1 s and cleans up the IPC socket and registry metadata automatically.
+- Answers and notices are printed above the prompt, which is redrawn with what you had typed.
+- Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, or `SIGTERM` exits and cleans up the IPC socket and registry metadata automatically, within about a second when nothing runs. Working sub-agents get one second to stop and are then ended.
 - Self-diagnostics with `agent-cli doctor` and a 5-stage smoke test with `agent-cli selftest` (Provider OK / bash tool / IPC / subprocess registration / subprocess AI response).
 - Self-update with `agent-cli update` — rebuilds from source into your install prefix, from `main` by default or from any tag/branch with `--ref`; `--check` reports the latest release without changing anything.
-- MCP client — declare external Model Context Protocol servers in `[[mcp.servers]]`; their tools are discovered at startup over **stdio** (a subprocess) or **http** (Streamable HTTP to a URL) and offered to the agent as `mcp__<server>__<tool>`. Inspect them with `agent-cli mcp list`.
+- MCP client — declare external Model Context Protocol servers in `[[mcp.servers]]`; their tools are discovered at startup (by each sub-agent in the interactive start) over **stdio** (a subprocess) or **http** (Streamable HTTP to a URL) and offered to the agent as `mcp__<server>__<tool>`. Inspect them with `agent-cli mcp list`.
 - Configurable tool-use loop cap via `[runtime] max_tool_iterations` (default 24, max `u32::MAX`) — see "[info] max tool-use iterations reached" below.
-- Ollama `message.thinking` field is decoded as `[thinking]` for thinking-capable models such as `glm-5.3-flash:cloud`.
+- Ollama `message.thinking` field is decoded as `[thinking]` (shown with piped input) for thinking-capable models such as `glm-5.3-flash:cloud`.
 - Opt-in context-efficiency features (all default OFF): Claude prompt caching, opencode local persistent session, and hybrid history-window management (summarize-then-drop). See [`doc/config.md`](doc/config.md) §11.
 
 ## Supported backends
@@ -363,7 +363,7 @@ See [`doc/config.md`](doc/config.md) for the full reference and [`doc/troublesho
 
 | Command | Purpose |
 |---------|---------|
-| `agent-cli run` | Start the REPL (one agent per process) |
+| `agent-cli run` | Start the REPL (on a terminal, sub-agents answer the prompts) |
 | `agent-cli spawn [...]` | Create a detached headless peer that outlives the launcher (same options as `run`) |
 | `agent-cli stop <peer>` | Stop a running peer (id or name); graceful IPC shutdown, `SIGTERM` fallback |
 | `agent-cli serve [...]` | Run headless (register + serve peers, no REPL) — the target `spawn` launches |
@@ -371,7 +371,7 @@ See [`doc/config.md`](doc/config.md) for the full reference and [`doc/troublesho
 | `agent-cli list [--group <id>]` | List running peers (with a `GROUP` column; `--group` filters to one group) |
 | `agent-cli groups` | Detect and list the groups currently running, with member counts |
 | `agent-cli send <peer> <text>` | Send a one-shot prompt to a peer (no response) |
-| `agent-cli ask <peer> <text> [--timeout <secs>]` | Send a prompt to a peer, wait for the answer, print it (default 120 s) |
+| `agent-cli ask <peer> <text> [--timeout <secs>]` | Send a prompt to a peer, wait for the answer, print it (default 120 s). A failed or cancelled turn is an error |
 | `agent-cli providers` | Show backend status |
 | `agent-cli doctor` | Sanity-check config / API keys / connectivity / registry / `bash` |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild and replace the binary from `main` (source build via `cargo`), or from `--ref` |
@@ -386,18 +386,18 @@ REPL commands inside `agent-cli run`:
 | Command | Purpose |
 |---------|---------|
 | `/list` | List running peers |
-| `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer |
-| `/spawn [name] [provider]` | Create a detached peer that outlives this session |
-| `/stop <peer>` | Stop a running peer (id or name), detached agents included |
-| `/background`, `/bg` | While a turn runs: move it to a new sub-agent, which goes on with it and reports the result back. It runs tools **without asking**; `[permissions]` deny rules still apply |
-| `/tools` | List tools enabled for this agent |
+| `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer. A refusal by the peer is shown |
+| `/spawn [name] [provider]` | Create a detached peer that outlives this session and approves its own tool calls; not one of the session's sub-agents |
+| `/stop <peer>` | Stop a running peer (id or name), detached agents and sub-agents included |
+| `/background`, `/bg` | Nothing to do: prompts already run in sub-agents |
+| `/tools` | List the enabled tools, and the MCP servers each sub-agent connects |
 | `/persona` | Show this agent's persona (role / skills / source path) |
-| `/reload-persona` | Re-resolve and reload the persona file (history is preserved) |
+| `/reload-persona` | Reload the persona file once the earlier prompts are done; new sub-agents start with it and get the conversation |
 | `/peer <id_or_name>` | Show a peer's persona summary |
 | `/history [n]` | Show last n (default 20) user inputs |
-| `/clear`, `/reset` | Clear conversation history (persona / system prompt are kept) |
-| `/cancel` | Stop the in-flight AI response or tool call (same signal as `Esc` during a turn) |
-| `/auto [on\|off\|status]` | Toggle tool-approval skip at runtime |
+| `/clear`, `/reset` | Once the earlier prompts are done, forget the conversation and end the sub-agents (the persona is kept) |
+| `/cancel` | Drop the waiting prompts and cancel the latest running one (same as `Esc`) |
+| `/auto [on\|off\|status]` | Toggle tool-approval skip at runtime, for running sub-agents too |
 | `/permissions` | Show the `[permissions]` rules in force, which config layer each came from, the effective `default_mode`, and any warnings |
 | `/commands` | List custom slash commands (name, first line, file path) |
 | `/reload-commands` | Re-scan the custom commands directory |
@@ -405,6 +405,38 @@ REPL commands inside `agent-cli run`:
 | `/quit`, `/exit` | Terminate (full aliases) |
 
 User prompts and executed slash commands are persisted to `<runtime.log_dir>/history.txt` (last 200 entries) and reloaded on next startup; `/quit` and `/exit` are excluded. See [`doc/usage.md`](doc/usage.md) for full details.
+
+### Main agent and sub-agents
+
+When `agent-cli` (or `agent-cli run`) is started on a terminal, the agent you
+type to does not answer itself. It gives each prompt to a **sub-agent**, a
+separate process, and prints the answer when it is complete:
+
+```text
+[answer] sub-7f3a-1 · 12.4s · fix the failing test in parser.rs
+The test failed because …
+```
+
+- An idle sub-agent is used again; otherwise a new one is started, up to
+  `[spawn] max_children` (default 4, `0` acts as `1`). Further prompts wait
+  (`[queued] …`).
+- A sub-agent gets the part of the conversation it does not know along with the
+  prompt, up to `[history] max_context_tokens`.
+- **Wait for an answer if the next prompt builds on it.** Entered before the
+  answer has arrived, the prompt goes to a sub-agent that does not know it.
+- Tool calls are approved at your prompt: `[tool approval] <sub-agent> <tool>
+  <args>`. The `[permissions]` rules and `/auto` of the main agent decide first.
+- Text, reasoning and tool results are not shown while they are produced. The
+  full record is in the sub-agent's conversation log.
+- Sub-agents work in the same directory. Two at the same time can overwrite each
+  other's edits; `[spawn] max_children = 1` makes prompts run one after another.
+  Several sub-agents also mean more model calls and MCP connections.
+- A command `bash` has started can go on after a cancel.
+- When you leave, the sub-agents end too.
+
+Piped input, `one-shot`, `serve` and agents made with `spawn` work without
+sub-agents: the process answers by itself. See
+[`doc/usage.md`](doc/usage.md#main-agent-and-sub-agents) for the details.
 
 ### Detached agents
 
@@ -467,7 +499,7 @@ See [`doc/usage.md`](doc/usage.md) "Updating".
 
 agent-cli can act as a **Model Context Protocol (MCP) client**: declare external
 servers under `[[mcp.servers]]`, and on `run` / `serve` their tools are
-discovered and offered to the agent as `mcp__<server>__<tool>` (alongside the
+discovered (in the interactive start by each sub-agent) and offered to the agent as `mcp__<server>__<tool>` (alongside the
 built-ins, through the same approval gate). Servers are reached over **stdio** (a
 subprocess) or **http** (Streamable HTTP to a URL); only MCP tools are consumed;
 Linux-only.
@@ -502,7 +534,7 @@ Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websear
 | CLI flag | `agent-cli run --auto-approve-tools` |
 | REPL command | `/auto on` (`/auto off` returns to approval mode, `/auto status` shows the current value) |
 
-In approval mode, each tool request shows `[tool approval] <tool> <args>` and `approve? [y/N]:`. Only `y` / `yes` is accepted; anything else (blank input, other words) counts as denial.
+In approval mode, each tool request shows `[tool approval] <tool> <args>` and `approve? [y/N]:`; in the interactive start the name of the sub-agent that asks stands before the tool. Only `y` / `yes` is accepted; anything else counts as denial. A question opens only after 700 ms without a key, so that it does not catch what you are typing. Control and invisible characters in a request are shown as `\u{…}`.
 
 This governs the tools `agent-cli` runs itself. With `kind = "claude-cli"` in
 `delegation` mode the tools run inside Claude Code, so none of the three methods
@@ -546,15 +578,14 @@ With a terminal attached, the prompt supports in-place editing and history brows
 
 | Key | Action |
 |-----|--------|
-| `Enter` | Submit the line |
 | `↑` / `↓` | Browse history (the in-progress draft is restored when you come back past the newest entry) |
 | `←` / `→` | Move the cursor one character |
 | `Ctrl+A` / `Home`, `Ctrl+E` / `End` | Jump to start / end of the line |
 | `Backspace` / `Delete` | Delete the character before / at the cursor |
 | `Tab` | Complete the slash command being typed |
-| `Enter` | Submit the line; while the agent is working, run a `/` or `!` command at once and queue anything else |
-| `Esc` | While the agent is working, stop the turn, drop the queued lines and return to the prompt immediately; while a `!` command runs, stop it (first, when a turn runs too); while the log is scrolled, return to the live view; at the approval prompt, deny the pending tool; at an idle prompt, leave history browsing or clear the line |
-| `Ctrl+C` | While the agent is working, same as `Esc`; at an idle prompt, clear the line, and exit when the line is empty — it keeps that exit meaning at the approval prompt, so deny with `Esc` there |
+| `Enter` | Submit the line; the prompt line is free again at once |
+| `Esc` | While the log is scrolled, return to the live view; at the approval prompt, deny the tool and cancel the prompt of the sub-agent that asks; while a `!` command runs, stop it; while sub-agents have prompts, drop the waiting ones and cancel the latest running one; otherwise leave history browsing or clear the line |
+| `Ctrl+C` | Same as `Esc` at the approval prompt, while a `!` command runs and while sub-agents have prompts; otherwise clear the line, and exit when the line is empty |
 | `Ctrl+D` | Exit on an empty line |
 | Mouse wheel | Scroll the session log with the prompt line pinned; while scrolled the bottom line reads `Message below` in reverse video (`[ui] mouse_scroll`) |
 | Mouse drag | Select a range of the log; releasing copies it to the clipboard (`[ui] mouse_select`). `Shift`-drag selects with the terminal instead |
@@ -563,7 +594,7 @@ While the line starts with `/` and has no space, the matching command names are 
 
 ### Suppressing `[thinking]` output
 
-Long-reasoning models such as `glm-5.3-flash:cloud` emit large amounts of thinking text, which can fill the REPL with `[thinking] ...` lines. Use `[ui] show_thinking` to control the display volume:
+Long-reasoning models such as `glm-5.3-flash:cloud` emit large amounts of thinking text. The interactive start does not show it. With piped input it can fill the output with `[thinking] ...` lines; use `[ui] show_thinking` to control the display volume:
 
 ```toml
 [ui]
@@ -582,10 +613,10 @@ Changes take effect on next `agent-cli` start. See [`doc/config.md`](doc/config.
 
 ### `[info] max tool-use iterations reached`
 
-This message appears in the REPL when the AI keeps emitting `tool_use` requests round after round and reaches the per-turn iteration cap without producing a final text answer. It is a guard against runaway loops.
+This message appears when the AI keeps emitting `tool_use` requests round after round and reaches the per-turn iteration cap without producing a final text answer. It is a guard against runaway loops.
 
-- **Not an error** — `[info]` prefix, not `[error]`. It is not written to error logs and does not trigger monitoring alerts.
-- The next `> ` prompt is redrawn immediately and conversation history is preserved.
+- In the interactive start the prompt is reported as `[failed]` with `max tool-use iterations reached` and what the model had written. With piped input it is an `[info]` line.
+- The conversation is preserved, so the next prompt can continue the work.
 - **Can it be changed via config?** Yes. Edit `[runtime] max_tool_iterations` in `~/.config/agent-cli/config.toml` and restart `agent-cli` (default `24`).
 - **Can it be set to "unlimited"?** Strictly no (a true uncapped mode is intentionally not provided to prevent runaway billing / GPU / stdout). The type is `u32`, so the practical maximum is `u32::MAX = 4,294,967,295` — effectively unlimited for any real workflow.
 - Recommended ranges: simple chat 4–8, design-then-debug orchestrators 24–48, long-running autonomous experiments 64–256.
@@ -593,13 +624,13 @@ This message appears in the REPL when the AI keeps emitting `tool_use` requests 
 
 ### Termination
 
-Any of the following terminates the process within ~1 s and removes the IPC socket (`<registry_dir>/<agent-id>.sock`) and registry metadata (`<registry_dir>/<agent-id>.json`). It works even mid-stream or while a tool is running.
+Any of the following terminates the process and removes the IPC socket (`<registry_dir>/<agent-id>.sock`) and registry metadata (`<registry_dir>/<agent-id>.json`). It works even mid-stream or while a tool is running. Without work in progress it takes about a second at most; working sub-agents get one second to stop and are then ended, and the prompts they had are lost.
 
 | Method | Action |
 |--------|--------|
 | REPL command | `/quit` or `/exit` |
 | EOF | `Ctrl+D` (stdin close) |
-| Signal | `Ctrl+C` (SIGINT) or `kill <pid>` (SIGTERM) |
+| Signal | `Ctrl+C` (on an empty line with nothing running) or `kill <pid>` (SIGTERM) |
 
 ## Verification
 

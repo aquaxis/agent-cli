@@ -58,6 +58,12 @@ fn init_tracing() {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
 
+    // Ahead of everything that can fail or start a process: the reason has to
+    // reach the main agent, and stdin must not reach a child.
+    if matches!(cli.command, Some(Command::Serve { sub_agent: true })) {
+        return app::run_sub_agent(&cli.config, cli.run_args).await;
+    }
+
     let source = config::resolve_path(&cli.config)?;
 
     match cli.command.unwrap_or(Command::Run) {
@@ -65,7 +71,7 @@ async fn run() -> Result<()> {
             let cfg = config::load(&source)?;
             app::run(cfg, source, cli.run_args).await
         }
-        Command::Serve => {
+        Command::Serve { .. } => {
             let cfg = config::load(&source)?;
             app::run_headless(cfg, source, cli.run_args).await
         }

@@ -335,6 +335,11 @@ pub(super) async fn begin_hand_over(
     hand_over: &mut HandOver,
     jobs: &mut JoinSet<Report>,
 ) {
+    if state.team.is_some() {
+        let line = "[background] prompts already run in sub-agents; the prompt is free";
+        raw_eprintln(true, &state.theme.err(Role::Info, line));
+        return;
+    }
     let setup = &state.hand_over;
     let persona = state.persona.read().await.clone();
     let refusal = hand_over_refusal(

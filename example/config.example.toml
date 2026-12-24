@@ -144,7 +144,7 @@ commands_dir       = ".agent-cli/commands"
 # One built-in is deliberately left out of the list below: `spawn`, which lets
 # the agent create detached agent-cli peers of its own. Creating processes is
 # more impactful than the rest, so it is opt-in — add "spawn" to `enabled` to
-# offer it, and see the [spawn] section for the limits that bound it. The agent
+# offer it (never in the interactive start), and see the [spawn] section for the limits that bound it. The agent
 # can already see and stop what it created (`list_agents` / `stop_agent`), and
 # hand work to peers with `send_to`.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -184,11 +184,14 @@ max_output_kb = 256      # truncate stdout/stderr beyond this (KB)
 # UI: what the REPL draws.
 # ─────────────────────────────────────────────────────────────────────────────
 [ui]
+# show_thinking and show_progress have no effect in the interactive start, where
+# sub-agents do the work and answers appear when they are complete.
 # Volume of thinking blocks: "collapsed" (default) | "expanded" | "hidden".
 show_thinking    = "collapsed"
-# Activity line + spinner/elapsed while a turn runs (interactive terminals only).
+# Activity line + spinner/elapsed while a turn runs in this process.
 show_progress    = true
-# Print the [tool-call] / [tool-result] lines at all. false silences the whole
+# Print the [tool-call] / [tool-result] lines at all (interactive start: one line
+# for each call that runs without a question). false silences the whole
 # tool traffic on screen (both lines, as one choice); the model still sees
 # every call and result in full, and the conversation log keeps the text.
 show_tool_results = true
@@ -212,13 +215,15 @@ mouse_select     = true
 copy_command     = ""
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Spawn: how far an agent may go in creating agents of its own. These bound the
+# Spawn: max_children is the number of sub-agents that answer prompts at the same
+# time in the interactive start (0 acts as 1 there; 1 = one prompt after another).
+# All three limit how far an agent may go in creating agents of its own with the
 # `spawn` *tool* (the path the model takes on its own); `agent-cli spawn` and
 # the REPL's /spawn are a person deciding and are not bounded. They have no
-# effect until "spawn" is in [tools] enabled above.
+# effect on the tool until "spawn" is in [tools] enabled above.
 # ─────────────────────────────────────────────────────────────────────────────
 [spawn]
-max_children = 4          # live direct children per agent (0 disables spawning)
+max_children = 4          # sub-agents at a time; live children per agent (0 disables the tool)
 max_depth    = 2          # depth of the spawn chain (0 disables spawning)
 exit_when_idle = true     # spawned peers end their session once idle (all spawn paths)
 
@@ -284,6 +289,8 @@ context       = true      # hand the command and its output to the model as cont
 # ─────────────────────────────────────────────────────────────────────────────
 # History: opt-in hybrid context-window management.
 # When disabled (default), the full conversation is replayed verbatim each turn.
+# max_context_tokens also limits what a sub-agent of the interactive start is told
+# of the conversation so far, even when enabled = false.
 # ─────────────────────────────────────────────────────────────────────────────
 [history]
 enabled            = false

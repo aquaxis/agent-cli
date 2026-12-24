@@ -257,7 +257,7 @@ Two consequences worth knowing before choosing this backend:
 
 | Key | Type | Default | Description |
 |------|----|------|------|
-| `auto_approve_tools` | bool | `false` | When `true`, skips the y/N approval prompt for tool execution. At runtime, the same toggle can be switched via REPL commands `/auto on` / `/auto off` / `/auto status` |
+| `auto_approve_tools` | bool | `false` | When `true`, skips the y/N approval prompt for tool execution. At runtime, the same toggle can be switched via REPL commands `/auto on` / `/auto off` / `/auto status`. In the interactive start the setting of the main agent decides for all its sub-agents |
 | `log_dir` | string | `~/.local/share/agent-cli/logs` | Directory where conversation logs are saved |
 | `registry_dir` | string | empty | Location of the agent registry. When empty, uses `$XDG_RUNTIME_DIR/agent-cli` or `/tmp/agent-cli` |
 | `agents_dir` | string | `~/.config/agent-cli/agents` | Directory to search for persona files (`<agents_dir>/<name>.md`). See [`doc/personas.md`](personas.md) for details |
@@ -268,7 +268,7 @@ Two consequences worth knowing before choosing this backend:
 
 #### Tuning `max_tool_iterations`
 
-This is the upper limit for the loop where the AI repeats `tool_use -> tool result -> tool_use -> ...` for a single user input. When the limit is reached, the REPL displays `[info] max tool-use iterations reached` and ends that turn as `Done` (this is an informational notification, not an error).
+This is the upper limit for the loop where the AI repeats `tool_use -> tool result -> tool_use -> ...` for a single user input. When the limit is reached, the turn ends. The interactive start reports the prompt as `[failed]` with `max tool-use iterations reached` and what the model had written; with piped input the line is `[info] max tool-use iterations reached`.
 
 **Q&A:**
 
@@ -291,7 +291,7 @@ This is the upper limit for the loop where the AI repeats `tool_use -> tool resu
 | Default (design-then-debug, etc.) | `24` (default) | Fits a typical workflow of design artifact generation -> verification -> lint fix -> write |
 | Multi-step orchestrator | `32-48` | When calling multiple tools sequentially |
 | Long autonomous execution (experimental) | `64-256` | When decomposing large tasks step by step |
-| Beyond that | Not recommended | You should suspect the AI is stuck in a loop. Operate with the assumption that you can intervene: `Esc` (or `Ctrl+C`, or `/cancel`) stops the running turn and returns you to the prompt |
+| Beyond that | Not recommended | You should suspect the AI is stuck in a loop. Operate with the assumption that you can intervene: `Esc` (or `Ctrl+C`, or `/cancel`) cancels the prompt |
 
 Configuration example:
 
@@ -308,7 +308,7 @@ max_tool_iterations = 48   # Multi-step orchestrator use case
 
 If the persona has `allowed_tools` / `denied_tools`, the **intersection / difference** with this list determines the final tool set.
 
-**`spawn` is opt-in.** It is the one built-in absent from the default list: it creates detached agent-cli peers, and creating processes is more impactful than the rest. Add `"spawn"` to `enabled` to offer it; `[spawn]` below then bounds how many and how deep. `list_agents` and `stop_agent` are enabled by default — listing is read-only and stopping cannot reach outside the agent's own tree — so an agent that can create peers can also see and stop them. See [`doc/tools.md`](tools.md).
+**`spawn` is opt-in**, and the interactive start never offers it: its sub-agents create no agents of their own. It is the one built-in absent from the default list: it creates detached agent-cli peers, and creating processes is more impactful than the rest. Add `"spawn"` to `enabled` to offer it; `[spawn]` below then bounds how many and how deep. `list_agents` and `stop_agent` are enabled by default — listing is read-only and stopping cannot reach outside the agent's own tree — so an agent that can create peers can also see and stop them. See [`doc/tools.md`](tools.md).
 
 **Legacy tool names.** The pre-rename names `shell`, `fs_read`, and `fs_write`
 are still accepted in `enabled` (and in persona `allowed_tools` / `denied_tools`)
@@ -350,13 +350,13 @@ provider    = "tavily"
 
 | Key | Type | Default | Description |
 |------|----|------|------|
-| `show_thinking` | string | `"collapsed"` | Thinking display mode: `"collapsed"` (truncated to the first 80 characters + first line) / `"expanded"` (full text) / `"hidden"` (not displayed). See "UI Display Mode" below for details |
-| `show_progress` | bool | `true` | Draw the progress indicator (activity line + spinner and elapsed time) while a turn runs. Only ever drawn when stdin and stderr are both terminals; see "UI Display Mode" below |
-| `show_tool_results` | bool | `true` | Print the `[tool-call]` and `[tool-result]` lines at all. `false` suppresses both lines entirely (they are hidden together, as one choice — not independently), whatever the progress indicator is doing; the model and the conversation log still receive every call and result in full; see "UI Display Mode" below |
+| `show_thinking` | string | `"collapsed"` | Thinking display mode: `"collapsed"` (truncated to the first 80 characters + first line) / `"expanded"` (full text) / `"hidden"` (not displayed). **No effect in the interactive start**, which shows no thinking. See "UI Display Mode" below for details |
+| `show_progress` | bool | `true` | Draw a progress indicator (activity line + spinner and elapsed time) while a turn runs. **No effect in the interactive start**, which shows a row for each working sub-agent instead, nor with piped input; see "UI Display Mode" below |
+| `show_tool_results` | bool | `true` | Print the `[tool-call]` and `[tool-result]` lines at all. `false` suppresses both lines entirely (they are hidden together, as one choice — not independently), whatever the progress indicator is doing; the model and the conversation log still receive every call and result in full. In the interactive start it governs the one line printed for a tool call that runs without a question; results are never printed there; see "UI Display Mode" below |
 | `color` | string | `"auto"` | Colour the output: `"auto"` (colour a stream only when it is an interactive terminal and `NO_COLOR` is unset), `"always"`, `"never"`. See "UI Display Mode" below |
 | `mouse_scroll` | bool | `true` | Scroll the session log with the mouse wheel, keeping the prompt line pinned. Only active when stdin and stderr are both terminals; see "UI Display Mode" below |
 | `scrollback_lines` | integer | `2000` | Lines of session output kept for scrolling back. `0` keeps none, which also disables the wheel scrollback |
-| `mouse_select` | bool | `true` | Drag the left button over the log to select it; the selection is copied to the clipboard on release. The copied range is what was highlighted at release, and a turn streaming lines under the drag does not shift it. Only active while `mouse_scroll` is on |
+| `mouse_select` | bool | `true` | Drag the left button over the log to select it; the selection is copied to the clipboard on release. The copied range is what was highlighted at release. Only active while `mouse_scroll` is on |
 | `copy_command` | string | `""` | Command a copied selection is piped to (e.g. `"wl-copy"`, `"xclip -selection clipboard"`). Empty writes it to the terminal as OSC 52, which works over SSH — inside tmux both the bare and the passthrough form are written, and `agent-cli doctor` reports which tmux settings deliver each |
 
 ### `[shell]`
@@ -382,11 +382,15 @@ The defaults for `timeout_ms` and `max_output_kb` match `[tools.bash]`, so a com
 
 ### `[spawn]`
 
-How far an agent may go in creating agents of its own with the `spawn` tool (see [`doc/tools.md`](tools.md)). These bound the **tool** — the path the model takes on its own. The `agent-cli spawn` subcommand and the REPL's `/spawn` are a person deciding and are not bounded, and these keys have no effect until `"spawn"` is in `[tools] enabled` (it is opt-in).
+Two things: how many sub-agents answer your prompts in the interactive start, and how far an agent may go in creating agents of its own with the `spawn` tool (see [`doc/tools.md`](tools.md)).
+
+**Interactive start.** `max_children` is the number of sub-agents, and so the number of prompts that run at the same time; further prompts wait. `0` acts as `1` here. `1` makes prompts run one after another in one sub-agent, which avoids sub-agents overwriting each other's edits. Agents made with `/spawn` do not count, and the other two keys do not apply. See [`doc/usage.md`](usage.md#main-agent-and-sub-agents).
+
+**The `spawn` tool.** All three keys bound the tool — the path the model takes on its own. The `agent-cli spawn` subcommand and the REPL's `/spawn` are a person deciding and are not bounded. For the tool the keys have no effect until `"spawn"` is in `[tools] enabled` (it is opt-in).
 
 | Key | Type | Default | Description |
 |------|----|------|------|
-| `max_children` | integer | `4` | Live direct children one agent may have. A child that has exited frees its slot. `0` disables autonomous spawning |
+| `max_children` | integer | `4` | Interactive start: sub-agents at the same time, at least 1. `spawn` tool: live direct children one agent may have; a child that has exited frees its slot, and `0` disables autonomous spawning |
 | `max_depth` | integer | `2` | Generations of tool-spawned agents: with `2`, a root spawns a child and that child spawns a grandchild, which may not spawn further. `0` disables autonomous spawning |
 | `exit_when_idle` | bool | `true` | Peers launched by the `spawn` tool end their own session once their queue is quiet (`--exit-when-idle`); the tool's `exit_when_idle` argument overrides it per launch. Like the two keys above it does not reach the other paths: `agent-cli spawn` launches its peer with `--exit-when-idle` only when the flag is given, and `/spawn` always sets it |
 
@@ -423,12 +427,13 @@ default_mode = "ask"
 ### `[history]`
 
 Opt-in hybrid history-window management. When `enabled = false` (default), the
-full conversation is replayed verbatim every turn (unchanged behavior).
+full conversation is replayed verbatim every turn (unchanged behavior). In the
+interactive start this applies to the conversation of each sub-agent.
 
 | Key | Type | Default | Description |
 |------|----|------|------|
 | `enabled` | bool | `false` | Master switch. When false, no summarization or trimming occurs |
-| `max_context_tokens` | int | `24000` | Approx. budget (estimated tokens ≈ chars/4). Compaction runs when exceeded |
+| `max_context_tokens` | int | `24000` | Approx. budget (estimated tokens ≈ chars/4). Compaction runs when exceeded. In the interactive start it is also the most that is passed along to a sub-agent of the conversation it does not know, **even with `enabled = false`** |
 | `keep_recent_turns` | int | `6` | Most-recent messages always kept verbatim (system/persona prefix is always kept too) |
 
 See §11 for the compaction algorithm.
@@ -474,7 +479,9 @@ built-ins); a declared, enabled server's tools are available by default, subject
 to the persona `allowed_tools` / `denied_tools` filter (which may name an
 individual `mcp__…` tool). MCP tool calls pass through the normal approval gate.
 A server that fails to launch, handshake, or list is logged and skipped, so a bad
-server never aborts startup.
+server never aborts startup. In the interactive start every sub-agent connects
+all enabled servers itself: a stdio server runs once per sub-agent, and a skipped
+one is not reported on screen (`agent-cli mcp list` shows it).
 
 ```toml
 [mcp]
@@ -741,6 +748,8 @@ Notes:
 
 ## 8. UI Display Mode
 
+In the interactive start, sub-agents do the work and their answers appear when they are complete (see [`doc/usage.md`](usage.md#main-agent-and-sub-agents)). `show_thinking` and `show_progress` have no effect there. `show_tool_results` decides only whether a tool call that runs without a question prints its one line, `[tool-call] <sub-agent> <tool> <arguments>`.
+
 `ui.show_thinking` controls the display volume of thinking blocks (Claude's `thinking_delta` / Ollama's `message.thinking`). It is interpreted at `agent-cli` startup; unknown values (e.g., `"verbose"`) fall back to the default `"collapsed"`.
 
 | Value | Behavior |
@@ -749,27 +758,16 @@ Notes:
 | `"expanded"` | Displays the full received thinking text in real time (`[thinking] <text>`) |
 | `"hidden"` | Does not display thinking lines at all (discards `AgentEvent::Thinking` on the REPL side) |
 
-`ui.show_progress` controls the progress indicator drawn while a turn runs: the line being executed (a tool call, cut to one terminal row with `…`) and, beneath it, a spinner with the elapsed time, replaced by `✔ <elapsed>` (or `✗ <elapsed>` after an error) when the turn ends.
-
-| Value | Behavior |
-|----|------|
-| `true` (default) | The indicator is drawn, the `[tool-call]` line is shortened to a single row and a `[tool-result]` to five rows (`… +N more lines`) so the spinner stays close to them, and reasoning is shown live under the spinner instead of being streamed into the scrollback |
-| `false` | Nothing is drawn; `[tool-call]` lines keep their full arguments and `[tool-result]` its full output |
+`ui.show_progress` controls the progress indicator, which needs a turn in this process **and** stdin and stderr on a terminal. The interactive start has no such turn, and piped input or `agent-cli serve` has no such terminal, so the key matters only on a terminal that cannot be switched to raw mode. `true` (default) draws a spinner with the elapsed time and shortens tool lines; `false` prints them in full.
 
 `ui.show_tool_results` controls whether the `[tool-call]` and `[tool-result]` lines are printed on screen at all:
 
 | Value | Behavior |
 |----|------|
-| `true` (default) | The lines are printed as `ui.show_progress` describes |
-| `false` | Neither line is printed at all, whatever the indicator is doing — the whole `[tool-call]` / `[tool-result]` traffic is silenced |
+| `true` (default) | The lines are printed |
+| `false` | Neither line is printed — the whole `[tool-call]` / `[tool-result]` traffic is silenced |
 
-The two keys are read together: `show_tool_results = false` wins over any `show_progress` value, and with it off a turn keeps its `[answer]` text and the completion mark only. The setting shortens what the screen shows, nothing more: the model still receives every tool result in full, and the conversation log keeps the complete text.
-
-`show_thinking` decides what the live reasoning block contains: with `"hidden"` there is none, otherwise the last 10 rows are shown and a mouse click expands the block to as much as the screen can hold. (Mouse reporting itself is governed by `ui.mouse_scroll` below, which is on by default and enables it for the whole session; only with `mouse_scroll = false` does reporting depend on this setting and on a turn being in progress.) Because the block replaces the inline `[thinking]` output, reasoning is no longer kept in the scrollback while the indicator is on — it is still written to the conversation log.
-
-Shortening affects the screen only: the model receives every tool result in full, and the conversation log keeps the complete text.
-
-The indicator additionally requires stdin **and** stderr to be interactive terminals: with piped or redirected output, and in `agent-cli serve`, it is never drawn regardless of this setting.
+The setting affects the screen only: the model receives every tool result in full, and the conversation log keeps the complete text.
 
 `ui.color` controls the colour scheme described in [`doc/usage.md`](usage.md) ("Colours on Screen"). Unknown values fall back to the default `"auto"`.
 
@@ -785,13 +783,13 @@ stdout and stderr are decided independently, so `agent-cli run > answer.txt` sta
 
 | Setting | Behavior |
 |----|------|
-| `mouse_scroll = true` (default) | The terminal reports mouse events to agent-cli for the whole session: the wheel scrolls the log, dragging selects it (`mouse_select`), and a click still expands the reasoning block during a turn. Your terminal's own selection stays available under its override, usually `Shift` |
+| `mouse_scroll = true` (default) | The terminal reports mouse events to agent-cli for the whole session: the wheel scrolls the log, dragging selects it (`mouse_select`). Your terminal's own selection stays available under its override, usually `Shift` |
 | `mouse_scroll = false` | No mouse reporting at the prompt and no wheel scrollback; the wheel, selection and the terminal's own scrollback behave exactly as they did before the feature existed |
 | `scrollback_lines` | How many lines of output are kept to scroll back over. `0` keeps none and disables the feature as completely as `mouse_scroll = false` |
 | `mouse_select = true` (default) | Dragging the left button over the log selects it and copies the selection on release. `false` keeps the wheel but leaves dragging to the terminal |
 | `copy_command` | Where a copied selection goes. Empty (the default) writes it to the terminal as OSC 52, which works over SSH; set it to a command — `"wl-copy"`, `"xclip -selection clipboard"` — and the text is piped to that instead |
 
-Like the progress indicator, the scrollback needs stdin **and** stderr to be interactive terminals: with piped or redirected output, and in `agent-cli serve`, no transcript is kept and nothing changes. The keyboard is untouched — `↑` / `↓` stay on the input history and the arrows stay in the line being edited.
+The scrollback needs stdin **and** stderr to be interactive terminals: with piped or redirected output, and in `agent-cli serve`, no transcript is kept and nothing changes. The keyboard is untouched — `↑` / `↓` stay on the input history and the arrows stay in the line being edited.
 
 Configuration changes take effect after restarting `agent-cli`. Dynamic switching at runtime is not supported.
 
@@ -828,8 +826,9 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 ## 10. Applying Configuration Changes and Restarting
 
 - Most settings are **loaded at process startup**, so restart `agent-cli` after making changes.
+- The sub-agents of an interactive session read the configuration when **they** start. A changed file therefore reaches sub-agents started later in the same session, for example with another model. The `[permissions]` rules read by the main agent and `/auto` still decide about every tool call, so a new `allow` rule takes no effect before a restart.
 - As exceptions, the following can be changed dynamically from a running REPL:
-  - **Persona file**: Reload with `/reload-persona` in the REPL (updates the system prompt only; conversation history is preserved).
+  - **Persona file**: Reload with `/reload-persona` in the REPL (conversation history is preserved). In the interactive start, new sub-agents take over the whole file; with piped input only the system prompt is updated.
   - **Tool approval skip**: `/auto on` / `/auto off` / `/auto status` in the REPL (overrides `auto_approve_tools` on the spot).
 - `--provider` / `--model` / `--persona` / `--auto-approve-tools` can be overridden via CLI options (per process).
 
@@ -893,7 +892,8 @@ never summarized or dropped. A summary an earlier compaction left behind
 the old span, so a later compaction folds it into the new summary or drops it,
 and a long session's history stays within the budget. Summarization is best-effort: a failed
 summarization call degrades to drop-only and never fails the turn. The REPL
-prints an `[info]` line reporting what was compacted. Works with any provider.
+prints an `[info]` line reporting what was compacted (not in the interactive
+start, where each sub-agent compacts its own conversation). Works with any provider.
 
 > Provider-side note: at the network layer every send is still an independent
 > request (claude/ollama/codex/opencode-cloud APIs are stateless); only the
@@ -1004,7 +1004,12 @@ is the only thing standing in front of it.
 among them — have no agent-cli equivalent; they are accepted with a warning and
 treated as `"ask"`. `defaultMode` is accepted as a spelling of `default_mode`.
 
-A refusal names the rule that caused it, both on screen and to the model:
+In the interactive start the sub-agents apply the deny rules themselves and ask
+the main agent about every other call. The rules the main agent read at its start
+then decide, so a rule cannot be loosened during a session.
+
+A refusal names the rule that caused it to the model and, with piped input, on
+screen. In the interactive start it is in the log of the sub-agent:
 
 ```text
 denied by permission rule: deny "bash(rm -rf ~/**)"

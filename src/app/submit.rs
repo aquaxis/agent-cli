@@ -98,11 +98,13 @@ impl LineQueue {
     pub(super) fn drop_all(&mut self) -> Option<String> {
         let count = self.0.len();
         self.0.clear();
-        (count > 0).then(|| {
-            let lines = if count == 1 { "line" } else { "lines" };
-            format!("[info] {count} queued {lines} dropped (still in the input history)")
-        })
+        (count > 0).then(|| dropped_notice(count))
     }
+}
+
+pub(super) fn dropped_notice(count: usize) -> String {
+    let lines = if count == 1 { "line" } else { "lines" };
+    format!("[info] {count} queued {lines} dropped (still in the input history)")
 }
 
 /// What a cancel request stops.
@@ -201,6 +203,11 @@ pub(super) fn turn_holds_the_order(state: &ReplState) -> bool {
     let own = state.turns.own_open.load(Ordering::SeqCst);
     (own > 0 && !state.cancel.own_cancelled(own))
         || (state.turns.peer_open() && state.suppress.load(Ordering::SeqCst) == 0)
+}
+
+/// Whether a prompt is with the sub-agents, or waits for one.
+pub(super) fn prompts_are_open(state: &ReplState) -> bool {
+    state.team.as_ref().is_some_and(|t| t.open_prompts() > 0)
 }
 
 /// Cancel what the user sees as running: every turn submitted here so far,
@@ -349,7 +356,7 @@ pub(super) async fn submit_line(
             match run_repl_command(rest, work.agent_tx, state, true, record).await {
                 CommandResult::Quit => return Flow::Exit,
                 CommandResult::SubmittedPrompt => {
-                    enter_turn(&mut view, work.prompt_state, work.own_turns).await;
+                    enter_turn(&mut view, work.prompt_state, work.own_turns, echo_hold).await;
                 }
                 CommandResult::Continue => {
                     // Redraw prompt after command
@@ -400,7 +407,7 @@ pub(super) async fn submit_line(
             {
                 return Flow::Exit;
             }
-            enter_turn(&mut view, work.prompt_state, work.own_turns).await;
+            enter_turn(&mut view, work.prompt_state, work.own_turns, echo_hold).await;
         }
     }
     Flow::Stay
@@ -408,11 +415,19 @@ pub(super) async fn submit_line(
 
 /// A turn has been submitted: wait for it, and hand the live screen to the
 /// turn zone — the prompt re-paints as the pinned span below the beat's rows.
+/// With sub-agents there is nothing to wait for: the prompt stays where it is.
 async fn enter_turn(
     view: &mut PromptView<'_>,
     prompt_state: &mut PromptState,
     own_turns: &mut OwnTurns,
+    echo_hold: Hold,
 ) {
+    if let Some(team) = &view.state.team {
+        team.prompt_sent();
+        view.renderer.reset_holding(echo_hold);
+        view.paint().await;
+        return;
+    }
     own_turns.submit();
     *prompt_state = PromptState::Pending;
     zone_arm(view.state);

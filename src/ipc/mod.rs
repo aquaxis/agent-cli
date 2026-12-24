@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::AgentId;
 
 pub mod client;
+pub mod link;
 pub mod registry;
 pub mod server;
 
@@ -31,8 +32,12 @@ pub enum IpcMessage {
     PromptReply {
         /// Sender AgentId (the responding agent).
         from: AgentId,
-        /// Assistant response text.
+        /// Assistant response text. When the turn did not end with an answer
+        /// it says so itself, for a receiver that does not know `outcome`.
         text: String,
+        /// How the turn ended. Absent from an agent older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<TurnOutcome>,
     },
     /// Acknowledgment of successful receipt.
     Ack {
@@ -67,6 +72,49 @@ pub enum IpcMessage {
     /// this and then converges on its normal shutdown/cleanup sequence. Used to
     /// stop a headless (detached `serve`) agent that has no controlling TTY.
     Shutdown,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum TurnOutcome {
+    /// The model finished its answer; the text of it may still be empty.
+    Answered,
+    /// The provider failed, or the turn hit its iteration limit.
+    Failed {
+        message: String,
+    },
+    Cancelled,
+}
+
+impl TurnOutcome {
+    /// The text of a `PromptReply`: a failure or a cancellation is named in it,
+    /// because an older receiver sees nothing but this text.
+    pub fn reply_text(&self, answer: &str) -> String {
+        let what = match self {
+            TurnOutcome::Answered if answer.is_empty() => return "(no text response)".to_string(),
+            TurnOutcome::Answered => return answer.to_string(),
+            TurnOutcome::Failed { message } => format!("the turn failed: {message}"),
+            TurnOutcome::Cancelled => "turn was cancelled; no answer was produced".to_string(),
+        };
+        if answer.is_empty() {
+            what
+        } else {
+            format!("{what}\npartial answer:\n{answer}")
+        }
+    }
+}
+
+/// What an asker makes of a `PromptReply`: only an answer is a success. A reply
+/// without an outcome comes from an older agent and is taken as an answer.
+pub fn reply_result(
+    text: String,
+    outcome: Option<TurnOutcome>,
+) -> std::result::Result<String, String> {
+    match outcome {
+        None | Some(TurnOutcome::Answered) => Ok(text),
+        Some(TurnOutcome::Failed { .. } | TurnOutcome::Cancelled) => Err(text),
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +198,7 @@ mod tests {
                 IpcMessage::PromptReply {
                     from: id.clone(),
                     text: "r".into(),
+                    outcome: None,
                 },
                 r#"{"kind":"prompt_reply","from":"agent-01ABC","text":"r"}"#,
             ),
@@ -183,6 +232,7 @@ mod tests {
         let msg = IpcMessage::PromptReply {
             from: AgentId::new(),
             text: "response text".into(),
+            outcome: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(
@@ -196,16 +246,72 @@ mod tests {
         let msg = IpcMessage::PromptReply {
             from: AgentId::new(),
             text: "roundtrip text".into(),
+            outcome: Some(TurnOutcome::Failed {
+                message: "no key".into(),
+            }),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let deserialized: IpcMessage = serde_json::from_str(&json).unwrap();
         match deserialized {
-            IpcMessage::PromptReply { from, text } => {
+            IpcMessage::PromptReply {
+                from,
+                text,
+                outcome,
+            } => {
                 assert_eq!(text, "roundtrip text");
+                assert_eq!(
+                    outcome,
+                    Some(TurnOutcome::Failed {
+                        message: "no key".into()
+                    })
+                );
                 // from is an AgentId — we can't compare directly, but verify it exists
                 let _ = from;
             }
             other => panic!("expected PromptReply, got {:?}", other),
         }
+    }
+
+    /// Both directions of a mixed pair: an older agent's reply has no outcome,
+    /// and an older agent ignores a field it does not know.
+    #[test]
+    fn a_reply_without_an_outcome_is_an_answer() {
+        let old = r#"{"kind":"prompt_reply","from":"agent-01ABC","text":"r"}"#;
+        match serde_json::from_str::<IpcMessage>(old).unwrap() {
+            IpcMessage::PromptReply { text, outcome, .. } => {
+                assert_eq!(outcome, None);
+                assert_eq!(reply_result(text, outcome), Ok("r".to_string()));
+            }
+            other => panic!("expected PromptReply, got {other:?}"),
+        }
+        let newer = r#"{"kind":"prompt_reply","from":"agent-01ABC","text":"r","later":{"a":1}}"#;
+        assert!(serde_json::from_str::<IpcMessage>(newer).is_ok());
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_turn_is_an_error_and_its_text_says_so() {
+        for (outcome, expected) in [
+            (
+                TurnOutcome::Failed {
+                    message: "401".into(),
+                },
+                "the turn failed: 401",
+            ),
+            (
+                TurnOutcome::Cancelled,
+                "turn was cancelled; no answer was produced",
+            ),
+        ] {
+            assert_eq!(outcome.reply_text(""), expected);
+            let partial = outcome.reply_text("half");
+            assert_eq!(partial, format!("{expected}\npartial answer:\nhalf"));
+            assert_eq!(
+                reply_result(partial.clone(), Some(outcome)),
+                Err(partial),
+                "never taken for an answer"
+            );
+        }
+        assert_eq!(TurnOutcome::Answered.reply_text("a"), "a");
+        assert_eq!(TurnOutcome::Answered.reply_text(""), "(no text response)");
     }
 }
