@@ -121,6 +121,7 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
         // The shutdown path raises it so the in-flight turn closes cleanly
         // (`finish_cancelled`, not a silent drop).
         cancel: cancel.clone(),
+        hand_over: Arc::default(),
         stopping: stopping.clone(),
         // A headless agent launched with the `--exit-when-idle` flag ends
         // its loop when its work is done (the input channel is empty after
@@ -168,6 +169,25 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
         })
     };
 
+    // `--await-hand-over`: until there is work, this agent exists only for the
+    // one that started it. Should that one disappear without a word — killed,
+    // for example — nobody is left to stop this one.
+    let has_work = Arc::new(AtomicBool::new(false));
+    if let (true, Some(parent)) = (args.await_hand_over, ancestors.last().cloned()) {
+        let (has_work, shutdown_tx) = (has_work.clone(), shutdown_tx.clone());
+        let registry_dir = registry_dir.clone();
+        tokio::spawn(async move {
+            while !has_work.load(Ordering::SeqCst) {
+                if crate::ipc::registry::resolve_peer(&registry_dir, parent.as_str()).is_err() {
+                    tracing::info!("the agent that started this one is gone; ending");
+                    let _ = shutdown_tx.send(true);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+
     // Forward IPC prompts to the agent; an IpcMessage::Shutdown triggers shutdown.
     // The forwarder owns the only sender: the input channel closes when it
     // ends (aborted at teardown), which is what lets the agent loop drain and
@@ -182,6 +202,7 @@ pub async fn run_headless(mut config: Config, source: ConfigSource, args: RunArg
                     res = ipc_rx.recv() => {
                         match res {
                             Some(IpcMessage::Prompt { from, from_name, text, reply_to }) => {
+                                has_work.store(true, Ordering::SeqCst);
                                 if input_tx_for_ipc
                                     .send(AgentInput::PeerPrompt { from, from_name, text, reply_to })
                                     .await
@@ -404,6 +425,7 @@ pub async fn run_oneshot(
         auto_approve,
         permissions,
         cancel: cancel.clone(),
+        hand_over: Arc::default(),
         stopping: Arc::new(AtomicBool::new(false)),
         exit_when_idle: true,
         approval_tx: None,

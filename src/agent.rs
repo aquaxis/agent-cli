@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use futures::stream::StreamExt;
@@ -9,7 +9,10 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use crate::ai::{Message, Provider, ProviderEvent, ToolCall};
 use crate::config::{Config, ConfigSource};
 use crate::error::Result;
+use crate::hand_over::{self, HandOverNews, HandOverRequest, HandOverSlot};
 use crate::id::AgentId;
+use crate::ipc::client::Delivery;
+use crate::ipc::IpcMessage;
 use crate::log::{ConversationLog, LogEvent};
 use crate::persona::Persona;
 use crate::tools::{ToolCtx, ToolRegistry};
@@ -25,31 +28,60 @@ pub struct ApprovalRequest {
 
 /// Cooperative cancellation shared by the REPL input loop and the agent task.
 ///
-/// `flag` makes the state pollable at loop boundaries, `notify` wakes up an
-/// in-flight await so a cancel is noticed without waiting for the next provider
-/// chunk or for a tool to return. Shared as `Arc<CancelToken>`, in the same way
-/// as `Agent::auto_approve`.
+/// Two kinds of request end up here. `flag` cancels the turn that is running,
+/// whoever started it. `own_up_to` cancels the user's own turns by number, up
+/// to and including the one it holds: the user can ask to stop a prompt before
+/// the agent has started on it, and a flag alone would be cleared when that
+/// turn begins. Own turns are counted from 1 in the order they were submitted;
+/// the input loop, the agent and the display each count the same sequence.
+///
+/// `notify` wakes up an in-flight await so a cancel is noticed without waiting
+/// for the next provider chunk or for a tool to return. Shared as
+/// `Arc<CancelToken>`, in the same way as `Agent::auto_approve`.
 #[derive(Debug, Default)]
 pub struct CancelToken {
     flag: AtomicBool,
+    /// The number of the running turn if it is the user's own, else 0.
+    running_own: AtomicUsize,
+    own_up_to: AtomicUsize,
     notify: Notify,
 }
 
 impl CancelToken {
-    /// Raise the cancellation (idempotent) and wake every `cancelled()` waiter.
+    /// Cancel the running turn (idempotent) and wake every `cancelled()`
+    /// waiter.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
+    /// Cancel the user's own turns up to number `turn`, started or not.
+    pub fn cancel_own(&self, turn: usize) {
+        self.own_up_to.fetch_max(turn, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
-    /// Clear the flag. Called at the start of every turn so a cancellation
-    /// raised while the agent was idle never leaks into a later turn.
-    pub fn reset(&self) {
+    /// Whether the user's own turn number `turn` has been cancelled.
+    pub fn own_cancelled(&self, turn: usize) -> bool {
+        turn > 0 && turn <= self.own_up_to.load(Ordering::SeqCst)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+            || self.own_cancelled(self.running_own.load(Ordering::SeqCst))
+    }
+
+    /// Called at the start of every turn: `own` is its number, 0 for a turn
+    /// another agent asked for. Clears the flag, so a cancellation raised while
+    /// the agent was idle never leaks into a later turn.
+    pub fn begin_turn(&self, own: usize) {
         self.flag.store(false, Ordering::SeqCst);
+        self.running_own.store(own, Ordering::SeqCst);
+    }
+
+    /// The cancelled turn has unwound.
+    pub fn reset(&self) {
+        self.begin_turn(0);
     }
 
     /// Resolve as soon as the token is cancelled. The `notified()` future is
@@ -149,6 +181,11 @@ pub enum AgentEvent {
     /// turn. It prints nothing; it is the boundary the REPL's progress
     /// indicator starts its spinner and elapsed-time count from.
     TurnStart,
+    /// The next turn answers another agent's prompt, not a line typed here.
+    /// Emitted right before that turn's `TurnStart`; it prints nothing. The
+    /// REPL waits for the end of the turn it submitted, so it has to tell the
+    /// two apart.
+    PeerTurn,
     Thinking {
         text: String,
     },
@@ -164,7 +201,11 @@ pub enum AgentEvent {
         ok: bool,
         output: String,
     },
+    /// End of a turn: the last event of every turn, emitted exactly once,
+    /// after a failure and after a cancellation too.
     Done,
+    /// Something went wrong during the turn. Never the end of it: the turn's
+    /// `Done` follows, and a stream may report more than one error before it.
     Error {
         message: String,
     },
@@ -202,6 +243,9 @@ pub struct Agent {
     /// session — the flag is cleared when the unwind lands so queued prompts
     /// advance without human input.
     pub cancel: Arc<CancelToken>,
+    /// Where `/background` leaves its request to move the running turn to a
+    /// sub-agent; watched wherever the turn waits, except on a running tool.
+    pub hand_over: Arc<HandOverSlot>,
     /// Shared with the IPC server's accept loop (the same flag the front-door
     /// gate answers `agent is stopping; message not accepted` with). THE skip
     /// condition of a dequeued peer prompt: only a genuinely stopping session
@@ -240,6 +284,8 @@ impl Agent {
         // then on the loop only drains what was accepted before the door
         // closed, then ends (see the quiet-check below the match).
         let mut closing = false;
+        // Number of the user's own turns so far; see `CancelToken`.
+        let mut own_turns = 0usize;
         loop {
             let msg = if closing {
                 match tokio::time::timeout(QUIET_EXIT_SETTLE, input_rx.recv()).await {
@@ -269,7 +315,9 @@ impl Agent {
                         l.write(LogEvent::User { text: &text }).await.ok();
                     }
                     self.history.push(Message::User { content: text });
-                    self.process_turn(&event_tx, log.as_ref()).await?;
+                    own_turns += 1;
+                    self.process_turn(&event_tx, log.as_ref(), own_turns)
+                        .await?;
                 }
                 AgentInput::PeerPrompt {
                     from,
@@ -341,7 +389,8 @@ impl Agent {
                             message: format!("peer prompt received from {}", from.as_str()),
                         })
                         .await;
-                    self.process_turn(&event_tx, log.as_ref()).await?;
+                    let _ = event_tx.send(AgentEvent::PeerTurn).await;
+                    self.process_turn(&event_tx, log.as_ref(), 0).await?;
 
                     if let Some(reply_socket) = reply_to {
                         // The turn's own messages follow its prompt. History
@@ -502,19 +551,27 @@ impl Agent {
         rx.is_empty()
     }
 
+    /// Run one turn. `own` is its number when the user submitted it here, 0
+    /// when another agent did.
     async fn process_turn(
         &mut self,
         event_tx: &mpsc::Sender<AgentEvent>,
         log: Option<&ConversationLog>,
+        own: usize,
     ) -> Result<()> {
         // A cancellation raised while the agent was idle (e.g. `/cancel` at the
-        // prompt) must not cancel this fresh turn.
-        self.cancel.reset();
+        // prompt) must not cancel this fresh turn; one aimed at this very turn
+        // before it began does.
+        self.cancel.begin_turn(own);
 
         // Mark the turn boundary for the REPL's progress indicator. Emitted
         // before anything else of this turn (including compaction), so the
         // elapsed time it shows covers the whole turn.
         let _ = event_tx.send(AgentEvent::TurnStart).await;
+        // Cancelled before it began: nothing is asked of the provider.
+        if self.cancel.is_cancelled() {
+            return self.finish_cancelled(event_tx, log, &[]).await;
+        }
         // The peer's situation face: the registry entry's turn field is the
         // parent's read at its beat — coarse boundaries only (never per delta,
         // the stream's rate would make the writes churn). Turn start: announce
@@ -528,7 +585,7 @@ impl Agent {
         // Hybrid history-window management (opt-in `[history]`). Runs before
         // the provider call so the compacted history is what gets sent.
         if self.config.history.enabled {
-            self.maybe_compact_history(event_tx).await;
+            self.maybe_compact_history(event_tx, own).await;
         }
 
         // Configurable cap (config.toml: [runtime] max_tool_iterations).
@@ -536,14 +593,29 @@ impl Agent {
         // orchestrators (the AI conductor generates HDL, then iterates on
         // lint feedback) finish their final fs_write inside the loop.
         let max_iterations = self.config.runtime.max_tool_iterations.max(1);
-        for _ in 0..max_iterations {
+        // Only a backend whose requests stand alone may have one dropped before
+        // it answered.
+        let interruptible = self.provider.turn_can_move();
+        let mut iteration = 0;
+        while iteration < max_iterations {
             if self.cancel.is_cancelled() {
+                crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
                 return self.finish_cancelled(event_tx, log, &[]).await;
             }
+            if self.try_hand_over(event_tx, log, own, &[]).await? {
+                return Ok(());
+            }
             let specs = self.tools.specs();
-            let mut stream = match self.provider.complete_stream(&self.history, &specs).await {
-                Ok(s) => s,
-                Err(e) => {
+            let mut stream = match tokio::select! {
+                biased;
+                _ = self.cancel.cancelled(), if interruptible => None,
+                _ = self.hand_over.offered(own), if interruptible => None,
+                opened = self.provider.complete_stream(&self.history, &specs) => Some(opened),
+            } {
+                // The head of the loop finds out which of the two it was.
+                None => continue,
+                Some(Ok(s)) => s,
+                Some(Err(e)) => {
                     let message = e.to_string();
                     if let Some(l) = log {
                         l.write(LogEvent::Error { message: &message }).await.ok();
@@ -566,6 +638,7 @@ impl Agent {
             let mut pending_tools: Vec<(String, String, Value)> = Vec::new();
             let mut had_error = false;
             let mut cancelled = false;
+            let mut moving = false;
 
             loop {
                 // `biased` so a raised cancellation wins over an already-ready
@@ -575,6 +648,10 @@ impl Agent {
                     biased;
                     _ = self.cancel.cancelled() => {
                         cancelled = true;
+                        break;
+                    }
+                    _ = self.hand_over.offered(own) => {
+                        moving = true;
                         break;
                     }
                     ev = stream.next() => match ev {
@@ -617,6 +694,19 @@ impl Agent {
             // Release the borrow on `self.provider` (and end the response body
             // read when the drain was cut short by a cancellation).
             drop(stream);
+
+            // The unfinished answer is dropped and leaves no trace in the
+            // history: the sub-agent, or this agent if the hand-over fails,
+            // asks the model again from the last complete state.
+            if moving {
+                // What was shown of it ends here, so the next message starts on
+                // a line of its own.
+                if !assistant_text.is_empty() && !assistant_text.ends_with('\n') {
+                    let _ = event_tx.send(AgentEvent::Text { delta: "\n".into() }).await;
+                }
+                continue;
+            }
+            iteration += 1;
 
             // Record the assistant turn (with the tool calls it made) BEFORE
             // any ToolResult is appended. A tool-only turn has empty text but
@@ -687,6 +777,14 @@ impl Agent {
                 if self.cancel.is_cancelled() {
                     let unresolved = pending_tools[next_tool..].to_vec();
                     return self.finish_cancelled(event_tx, log, &unresolved).await;
+                }
+                // Between two calls everything started is finished, and what is
+                // left of the batch can still go to the sub-agent.
+                if self
+                    .try_hand_over(event_tx, log, own, &pending_tools[next_tool..])
+                    .await?
+                {
+                    return Ok(());
                 }
                 let (id, name, args) = pending_tools[next_tool].clone();
                 next_tool += 1;
@@ -761,13 +859,29 @@ impl Agent {
                 };
 
                 if !skip_approval && !self.auto_approve.load(Ordering::SeqCst) {
-                    let approved = request_approval(
-                        self.approval_tx.as_ref(),
-                        name.clone(),
-                        args.clone(),
-                        &self.cancel,
-                    )
-                    .await;
+                    let approved = loop {
+                        let answer = tokio::select! {
+                            biased;
+                            // Dropping the question closes it on the screen.
+                            _ = self.hand_over.offered(own) => None,
+                            approved = request_approval(
+                                self.approval_tx.as_ref(),
+                                name.clone(),
+                                args.clone(),
+                                &self.cancel,
+                            ) => Some(approved),
+                        };
+                        if let Some(approved) = answer {
+                            break approved;
+                        }
+                        if self
+                            .try_hand_over(event_tx, log, own, &pending_tools[next_tool - 1..])
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                        // The work stays here, so the question is asked again.
+                    };
                     if !approved {
                         let output = "user denied tool execution";
                         if let Some(l) = log {
@@ -853,6 +967,180 @@ impl Agent {
         Ok(())
     }
 
+    /// Move the turn to a sub-agent if the user asked for it. `not_run` are the
+    /// calls of the current batch that were never started.
+    ///
+    /// Returns whether the turn has ended here: because the sub-agent has it,
+    /// because it was cancelled meanwhile, or because nobody can tell whether
+    /// the sub-agent has it. `false` means the turn goes on in this agent.
+    async fn try_hand_over(
+        &mut self,
+        event_tx: &mpsc::Sender<AgentEvent>,
+        log: Option<&ConversationLog>,
+        own: usize,
+        not_run: &[(String, String, Value)],
+    ) -> Result<bool> {
+        let Some(HandOverRequest {
+            mut child,
+            child_prompt,
+            news,
+            ..
+        }) = self.hand_over.take(own)
+        else {
+            return Ok(false);
+        };
+        let label = child.label();
+        let prompt = IpcMessage::Prompt {
+            from: self.id.clone(),
+            from_name: None,
+            text: hand_over::continuation_prompt(&hand_over::Continuation {
+                parent: &self.id,
+                history: &self.history,
+                child_prompt: child_prompt.as_deref(),
+                not_run,
+            }),
+            reply_to: None,
+        };
+        let sent = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            sent = crate::ipc::client::deliver(
+                &child.entry().socket,
+                &prompt,
+                hand_over::DELIVERY_LIMIT,
+            ) => Some(sent),
+        };
+        // The one point that decides: a cancellation seen up to here wins over
+        // the sub-agent's confirmation.
+        let cancelled = self.cancel.is_cancelled();
+        match sent {
+            Some(Delivery::Accepted) if !cancelled => {
+                child.keep();
+                let message = format!(
+                    "moved to the sub-agent {label}: it goes on from here and reports back. It \
+                     runs tools without asking; [permissions] deny rules still apply"
+                );
+                self.leave_turn_to(
+                    event_tx,
+                    log,
+                    not_run,
+                    &label,
+                    hand_over::moved_note(&label),
+                    message,
+                )
+                .await;
+                let _ = news.send(HandOverNews::Moved { child: label });
+                let _ = event_tx.send(AgentEvent::Done).await;
+                Ok(true)
+            }
+            Some(Delivery::Refused(why)) if !cancelled => {
+                let _ = news.send(HandOverNews::Unused {
+                    child: Box::new(child),
+                    why: "it did not take the work".to_string(),
+                });
+                let _ = event_tx
+                    .send(AgentEvent::Info {
+                        message: format!(
+                            "the sub-agent {label} did not take the work ({why}); the turn goes on here"
+                        ),
+                    })
+                    .await;
+                Ok(false)
+            }
+            Some(Delivery::Unknown(why)) if !cancelled => {
+                let _ = event_tx
+                    .send(AgentEvent::Info {
+                        message: format!(
+                            "the sub-agent {label} did not confirm the work ({why}); stopping it first"
+                        ),
+                    })
+                    .await;
+                let ended = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => None,
+                    ended = child.end() => Some(ended),
+                };
+                match ended {
+                    None => {
+                        let _ = news.send(HandOverNews::Unused {
+                            child: Box::new(child),
+                            why: "the turn was cancelled".to_string(),
+                        });
+                        self.finish_cancelled(event_tx, log, not_run).await?;
+                        Ok(true)
+                    }
+                    Some(true) => {
+                        let _ = news.send(HandOverNews::Settled);
+                        let _ = event_tx
+                            .send(AgentEvent::Info {
+                                message: format!("{label} has ended; the turn goes on here"),
+                            })
+                            .await;
+                        Ok(false)
+                    }
+                    Some(false) => {
+                        let message = format!(
+                            "{label} could not be stopped and may have the work; the turn ends here \
+                             so that it is not done twice. Look at pid {} before asking again",
+                            child.entry().pid
+                        );
+                        self.leave_turn_to(
+                            event_tx,
+                            log,
+                            not_run,
+                            &label,
+                            hand_over::uncertain_note(&label),
+                            message,
+                        )
+                        .await;
+                        let _ = news.send(HandOverNews::Settled);
+                        let _ = event_tx.send(AgentEvent::Done).await;
+                        Ok(true)
+                    }
+                }
+            }
+            _ => {
+                let _ = news.send(HandOverNews::Unused {
+                    child: Box::new(child),
+                    why: "the turn was cancelled".to_string(),
+                });
+                self.finish_cancelled(event_tx, log, not_run).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Close this agent's side of a turn that a sub-agent has: every call gets
+    /// a result, so the history stays a valid request, and `note` keeps the
+    /// model from doing the work again. The caller emits the `Done`.
+    async fn leave_turn_to(
+        &mut self,
+        event_tx: &mpsc::Sender<AgentEvent>,
+        log: Option<&ConversationLog>,
+        not_run: &[(String, String, Value)],
+        child: &str,
+        note: String,
+        message: String,
+    ) {
+        for (id, _name, _args) in not_run {
+            self.history.push(Message::ToolResult {
+                tool_use_id: id.clone(),
+                content: hand_over::not_run_output(child),
+                is_error: true,
+            });
+        }
+        if let Some(l) = log {
+            l.write(LogEvent::System { message: &note }).await.ok();
+        }
+        self.history.push(Message::Assistant {
+            content: note,
+            tool_calls: Vec::new(),
+            reasoning_content: None,
+        });
+        crate::ipc::registry::clear_turn_state(&self.registry_dir, &self.id).await;
+        let _ = event_tx.send(AgentEvent::Info { message }).await;
+    }
+
     /// Close out a cancelled turn: give every tool call that never produced a
     /// result the `cancelled by user` placeholder (so the history stays a valid
     /// request), then emit exactly one terminal `Done` preceded by an `Info`.
@@ -905,7 +1193,10 @@ impl Agent {
     /// degrades to drop-only and never fails the turn. The leading
     /// system/persona prefix and the most recent `keep_recent_turns` are
     /// always preserved verbatim.
-    async fn maybe_compact_history(&mut self, event_tx: &mpsc::Sender<AgentEvent>) {
+    ///
+    /// A cancellation or a hand-over does not wait for the summary; the history
+    /// is then left as it was.
+    async fn maybe_compact_history(&mut self, event_tx: &mpsc::Sender<AgentEvent>, own: usize) {
         let max = self.config.history.max_context_tokens;
         let keep = self.config.history.keep_recent_turns;
         if crate::history::estimate_tokens(&self.history) <= max {
@@ -931,16 +1222,26 @@ impl Agent {
             },
         ];
 
-        let mut summary = String::new();
-        if let Ok(mut stream) = self.provider.complete_stream(&summ_msgs, &[]).await {
-            while let Some(ev) = stream.next().await {
-                match ev {
-                    ProviderEvent::Text { delta } => summary.push_str(&delta),
-                    ProviderEvent::Done | ProviderEvent::Error { .. } => break,
-                    _ => {}
+        let summarize = async {
+            let mut summary = String::new();
+            if let Ok(mut stream) = self.provider.complete_stream(&summ_msgs, &[]).await {
+                while let Some(ev) = stream.next().await {
+                    match ev {
+                        ProviderEvent::Text { delta } => summary.push_str(&delta),
+                        ProviderEvent::Done | ProviderEvent::Error { .. } => break,
+                        _ => {}
+                    }
                 }
             }
-        }
+            summary
+        };
+        let interruptible = self.provider.turn_can_move();
+        let summary = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled(), if interruptible => return,
+            _ = self.hand_over.offered(own), if interruptible => return,
+            summary = summarize => summary,
+        };
         let summary = summary.trim().to_string();
 
         if !summary.is_empty() {
@@ -1207,7 +1508,7 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        agent.process_turn(&ev_tx, None).await.unwrap();
+        agent.process_turn(&ev_tx, None, 1).await.unwrap();
         let elapsed = started.elapsed();
         drop(ev_tx);
         let events = collector.await.unwrap();
@@ -1275,7 +1576,7 @@ mod tests {
         agent.cancel.cancel();
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(32);
-        agent.process_turn(&ev_tx, None).await.unwrap();
+        agent.process_turn(&ev_tx, None, 1).await.unwrap();
         drop(ev_tx);
 
         let mut text = String::new();
@@ -1440,7 +1741,7 @@ mod tests {
         assert!(crate::history::estimate_tokens(&agent.history) > 1000);
         let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(64);
         tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
-        agent.maybe_compact_history(&ev_tx).await;
+        agent.maybe_compact_history(&ev_tx, 1).await;
         assert!(crate::history::estimate_tokens(&agent.history) <= 1000);
         assert!(matches!(
             &agent.history[0],
@@ -1473,12 +1774,525 @@ mod tests {
             auto_approve: Arc::new(AtomicBool::new(true)),
             permissions: Arc::new(crate::permissions::Ruleset::default()),
             cancel: cancel.clone(),
+            hand_over: Arc::default(),
             stopping: Arc::new(AtomicBool::new(false)),
             exit_when_idle: false,
             approval_tx: None,
             history,
         };
         (agent, cancel)
+    }
+
+    // --- Cancelling before the start, and moving a turn (`/background`) ---
+
+    /// One provider call of a [`StepProvider`].
+    enum Step {
+        /// The whole answer.
+        Answer(Vec<ProviderEvent>),
+        /// These events, then nothing: an answer that is still being written.
+        Unfinished(Vec<ProviderEvent>),
+        /// The response headers never arrive.
+        Silent,
+    }
+
+    /// Plays its steps and records the messages of every call.
+    #[derive(Clone, Default)]
+    struct StepProvider {
+        steps: Arc<std::sync::Mutex<std::collections::VecDeque<Step>>>,
+        calls: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+        called: Arc<Notify>,
+    }
+
+    impl StepProvider {
+        fn new(steps: Vec<Step>) -> Self {
+            Self {
+                steps: Arc::new(std::sync::Mutex::new(steps.into())),
+                ..Self::default()
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<Message>> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for StepProvider {
+        fn name(&self) -> &'static str {
+            "steps"
+        }
+        fn capabilities(&self) -> crate::ai::Capabilities {
+            Default::default()
+        }
+        fn model(&self) -> &str {
+            "steps"
+        }
+        fn turn_can_move(&self) -> bool {
+            true
+        }
+        async fn complete_stream(
+            &self,
+            messages: &[Message],
+            _tools: &[crate::ai::ToolSpec],
+        ) -> Result<crate::ai::EventStream<'_>> {
+            self.calls.lock().unwrap().push(messages.to_vec());
+            let step = self.steps.lock().unwrap().pop_front();
+            self.called.notify_one();
+            match step {
+                Some(Step::Answer(events)) => Ok(Box::pin(futures::stream::iter(events))),
+                Some(Step::Unfinished(events)) => Ok(Box::pin(
+                    futures::stream::iter(events).chain(futures::stream::pending()),
+                )),
+                Some(Step::Silent) => std::future::pending().await,
+                None => Ok(Box::pin(futures::stream::iter([ProviderEvent::Done]))),
+            }
+        }
+    }
+
+    fn text(delta: &str) -> ProviderEvent {
+        ProviderEvent::Text {
+            delta: delta.into(),
+        }
+    }
+
+    fn bash(id: &str, command: &str) -> ProviderEvent {
+        ProviderEvent::ToolUse {
+            id: id.into(),
+            name: "bash".into(),
+            args: serde_json::json!({ "command": command }),
+        }
+    }
+
+    /// Every tool call has exactly one result behind it, and no result lacks
+    /// its call: what the providers require of a request.
+    fn assert_valid_request(messages: &[Message]) {
+        let mut open: Vec<String> = Vec::new();
+        for m in messages {
+            match m {
+                Message::ToolResult { tool_use_id, .. } => {
+                    let at = open.iter().position(|id| id == tool_use_id);
+                    open.remove(at.expect("a result without its call"));
+                }
+                other => {
+                    assert!(open.is_empty(), "calls without a result: {open:?}");
+                    if let Message::Assistant { tool_calls, .. } = other {
+                        open = tool_calls.iter().map(|c| c.id.clone()).collect();
+                    }
+                }
+            }
+        }
+        assert!(open.is_empty(), "calls without a result: {open:?}");
+    }
+
+    /// A running agent with everything a test of its turns needs.
+    struct TurnRig {
+        provider: StepProvider,
+        cancel: Arc<CancelToken>,
+        slot: Arc<HandOverSlot>,
+        input: mpsc::Sender<AgentInput>,
+        events: mpsc::Receiver<AgentEvent>,
+        approvals: mpsc::Receiver<ApprovalRequest>,
+        dir: tempfile::TempDir,
+        _task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    fn turn_rig(steps: Vec<Step>, auto_approve: bool) -> TurnRig {
+        let provider = StepProvider::new(steps);
+        let (mut agent, cancel) = build_test_agent_with_cancel(
+            Vec::new(),
+            Agent::build_initial_history(&Persona::builtin_default()),
+        );
+        let (approval_tx, approvals) = mpsc::channel(8);
+        agent.provider = Box::new(provider.clone());
+        agent.approval_tx = Some(approval_tx);
+        agent.auto_approve = Arc::new(AtomicBool::new(auto_approve));
+        let slot = agent.hand_over.clone();
+        let (input, in_rx) = mpsc::channel(8);
+        let (ev_tx, events) = mpsc::channel(256);
+        TurnRig {
+            provider,
+            cancel,
+            slot,
+            input,
+            events,
+            approvals,
+            dir: tempfile::tempdir().unwrap(),
+            _task: tokio::spawn(agent.run(in_rx, ev_tx)),
+        }
+    }
+
+    impl TurnRig {
+        async fn ask(&self, prompt: &str) {
+            self.input
+                .send(AgentInput::UserPrompt(prompt.into()))
+                .await
+                .unwrap();
+        }
+
+        /// The events up to and including the next `Done`.
+        async fn turn(&mut self) -> Vec<AgentEvent> {
+            let mut seen = Vec::new();
+            loop {
+                let ev =
+                    tokio::time::timeout(std::time::Duration::from_secs(20), self.events.recv())
+                        .await
+                        .expect("the turn ends")
+                        .expect("the agent runs");
+                let done = matches!(ev, AgentEvent::Done);
+                seen.push(ev);
+                if done {
+                    return seen;
+                }
+            }
+        }
+
+        /// Wait for an event that `f` accepts.
+        async fn until(&mut self, f: impl Fn(&AgentEvent) -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !f(&self.events.recv().await.expect("the agent runs")) {}
+            })
+            .await
+            .expect("the event arrives");
+        }
+
+        /// Ask for the hand-over of turn 1 to a sub-agent whose socket is
+        /// served by the caller and whose process is a plain `sleep`.
+        fn offer(&self, script: &str) -> (oneshot::Receiver<HandOverNews>, u32) {
+            let pid = hand_over::testing::stray_process(script);
+            let entry = hand_over::testing::entry(pid, &self.socket());
+            let (news, rx) = oneshot::channel();
+            self.slot.offer(HandOverRequest {
+                turn: 1,
+                child: hand_over::SpareAgent::new(entry),
+                child_prompt: Some(Persona::builtin_default().to_system_prompt()),
+                news,
+            });
+            (rx, pid)
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.dir.path().join("child.sock")
+        }
+
+        /// A sub-agent's socket that accepts whatever comes.
+        async fn accepting_child(
+            &self,
+        ) -> (crate::ipc::server::IpcServer, mpsc::Receiver<IpcMessage>) {
+            let mut server = crate::ipc::server::IpcServer::bind(self.socket())
+                .await
+                .unwrap();
+            let rx = server.take_rx().unwrap();
+            (server, rx)
+        }
+
+        /// One whose first message is read and then met with `answer`, or with
+        /// a closed connection.
+        fn odd_child(&self, answer: Option<&'static str>) {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let listener = tokio::net::UnixListener::bind(self.socket()).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                BufReader::new(read).lines().next_line().await.unwrap();
+                if let Some(answer) = answer {
+                    write.write_all(answer.as_bytes()).await.unwrap();
+                }
+            });
+        }
+
+        /// The history as the next request shows it.
+        async fn next_request(&mut self) -> Vec<Message> {
+            self.ask("next").await;
+            self.turn().await;
+            let messages = self.provider.calls().pop().unwrap();
+            assert_valid_request(&messages);
+            messages
+        }
+    }
+
+    fn texts(messages: &[Message]) -> String {
+        format!("{messages:?}")
+    }
+
+    fn dones(events: &[AgentEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Done))
+            .count()
+    }
+
+    async fn delivered(rx: &mut mpsc::Receiver<IpcMessage>) -> String {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the work arrives")
+        {
+            Some(IpcMessage::Prompt { text, .. }) => text,
+            other => panic!("expected the work, got {other:?}"),
+        }
+    }
+
+    async fn end(pid: u32) {
+        let mut spare = hand_over::SpareAgent::new(hand_over::testing::entry(
+            pid,
+            std::path::Path::new("/nonexistent"),
+        ));
+        assert!(spare.end().await);
+    }
+
+    #[tokio::test]
+    async fn turns_cancelled_before_they_begin_ask_nothing_and_later_ones_run() {
+        let mut rig = turn_rig(
+            vec![Step::Answer(vec![text("later"), ProviderEvent::Done])],
+            true,
+        );
+        // Esc came while turns 1 and 2 were still on their way.
+        rig.cancel.cancel_own(2);
+        rig.ask("one").await;
+        rig.ask("two").await;
+        rig.input
+            .send(AgentInput::PeerPrompt {
+                from: AgentId::new(),
+                from_name: None,
+                text: "from a peer".into(),
+                reply_to: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let events = rig.turn().await;
+            assert!(matches!(events[0], AgentEvent::TurnStart));
+            assert_eq!(dones(&events), 1);
+            assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { .. })));
+        }
+        assert!(rig.provider.calls().is_empty(), "nothing was asked");
+        let peer = rig.turn().await;
+        assert!(peer
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Text { delta } if delta == "later")));
+        rig.next_request().await;
+        assert_eq!(rig.provider.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_does_not_wait_for_the_response_headers() {
+        let mut rig = turn_rig(vec![Step::Silent], true);
+        rig.ask("one").await;
+        rig.provider.called.notified().await;
+        rig.cancel.cancel_own(1);
+        assert_eq!(dones(&rig.turn().await), 1);
+        rig.next_request().await;
+    }
+
+    /// The two waits on the model: before the first byte, and mid-answer.
+    #[tokio::test]
+    async fn a_turn_moves_while_the_model_is_answering() {
+        for step in [Step::Silent, Step::Unfinished(vec![text("half an ans")])] {
+            let streaming = matches!(step, Step::Unfinished(_));
+            let mut rig = turn_rig(vec![step], true);
+            let (_server, mut work) = rig.accepting_child().await;
+            rig.ask("count the files").await;
+            rig.provider.called.notified().await;
+            if streaming {
+                rig.until(|e| matches!(e, AgentEvent::Text { .. })).await;
+            }
+            let (news, pid) = rig.offer("exec sleep 60");
+            let events = rig.turn().await;
+            assert_eq!(dones(&events), 1);
+            // The half answer's line is closed before anything else is said.
+            assert_eq!(
+                matches!(&events[0], AgentEvent::Text { delta } if delta == "\n"),
+                streaming
+            );
+            assert!(events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Info { message }
+                    if message.contains("moved to the sub-agent bg-test")
+                        && message.contains("without asking")
+                        && message.contains("deny rules still apply")
+            )));
+            assert!(matches!(news.await, Ok(HandOverNews::Moved { .. })));
+
+            let prompt = delivered(&mut work).await;
+            assert!(prompt.contains("<current_request>\ncount the files"));
+            assert!(prompt.contains("delivery=\"report\""));
+            assert!(!prompt.contains("half an ans"));
+            assert!(!prompt.contains("# Role"), "same persona");
+
+            let next = texts(&rig.next_request().await);
+            assert!(next.contains("moved to the sub-agent bg-test"), "{next}");
+            assert!(!next.contains("half an ans"));
+            end(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_tool_finishes_first_and_the_rest_of_the_batch_is_not_run() {
+        let mark = tempfile::tempdir().unwrap();
+        let (first, second) = (mark.path().join("first"), mark.path().join("second"));
+        let mut rig = turn_rig(
+            vec![Step::Answer(vec![
+                bash(
+                    "c1",
+                    &format!("sleep 1; touch {}; echo FIRST-OUT", first.display()),
+                ),
+                bash("c2", &format!("touch {}", second.display())),
+                ProviderEvent::Done,
+            ])],
+            true,
+        );
+        let (_server, mut work) = rig.accepting_child().await;
+        rig.ask("build").await;
+        rig.until(|e| matches!(e, AgentEvent::ToolCall { .. }))
+            .await;
+        let (news, pid) = rig.offer("exec sleep 60");
+        rig.turn().await;
+        assert!(matches!(news.await, Ok(HandOverNews::Moved { .. })));
+        assert!(first.exists() && !second.exists());
+
+        let prompt = delivered(&mut work).await;
+        for expected in [
+            "FIRST-OUT",
+            "- finished: bash (id c1)",
+            "- not run: bash (id c2)",
+        ] {
+            assert!(prompt.contains(expected), "{expected}: {prompt}");
+        }
+        let next = texts(&rig.next_request().await);
+        assert!(next.contains("not run here"), "{next}");
+        end(pid).await;
+    }
+
+    #[tokio::test]
+    async fn an_open_approval_closes_and_its_call_goes_along() {
+        let mut rig = turn_rig(
+            vec![Step::Answer(vec![
+                bash("c1", "echo no"),
+                ProviderEvent::Done,
+            ])],
+            false,
+        );
+        let (_server, mut work) = rig.accepting_child().await;
+        rig.ask("build").await;
+        let question = rig.approvals.recv().await.unwrap();
+        let (news, pid) = rig.offer("exec sleep 60");
+        let events = rig.turn().await;
+        assert!(question.response.is_closed());
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolResult { .. })));
+        assert!(matches!(news.await, Ok(HandOverNews::Moved { .. })));
+        assert!(delivered(&mut work)
+            .await
+            .contains("- not run: bash (id c1)"));
+        rig.next_request().await;
+        end(pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_hand_over_leaves_the_turn_here() {
+        let mut rig = turn_rig(
+            vec![
+                Step::Answer(vec![bash("c1", "echo RAN-HERE"), ProviderEvent::Done]),
+                Step::Answer(vec![text("finished"), ProviderEvent::Done]),
+            ],
+            false,
+        );
+        rig.odd_child(Some(
+            "{\"kind\":\"error\",\"message\":\"agent is stopping\"}\n",
+        ));
+        rig.ask("build").await;
+        let question = rig.approvals.recv().await.unwrap();
+        let (news, pid) = rig.offer("exec sleep 60");
+        // The question comes back, and its answer counts.
+        let again = rig.approvals.recv().await.unwrap();
+        assert!(question.response.is_closed());
+        again.response.send(true).unwrap();
+        let events = rig.turn().await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Info { message }
+                if message.contains("agent is stopping") && message.contains("goes on here")
+        )));
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::ToolResult { output, .. } if output.contains("RAN-HERE"))
+        ));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Text { delta } if delta == "finished")));
+        assert_eq!(dones(&events), 1);
+        // The loop gets the unused sub-agent back.
+        let Ok(HandOverNews::Unused { mut child, .. }) = news.await else {
+            panic!("the sub-agent is unused");
+        };
+        assert_eq!(child.entry().pid, pid);
+        assert!(child.end().await);
+        assert!(!texts(&rig.next_request().await).contains("moved to"));
+    }
+
+    #[tokio::test]
+    async fn without_a_clear_answer_the_sub_agent_is_gone_before_the_turn_goes_on() {
+        let mut rig = turn_rig(
+            vec![
+                Step::Unfinished(vec![text("half")]),
+                Step::Answer(vec![text("whole"), ProviderEvent::Done]),
+            ],
+            true,
+        );
+        rig.odd_child(None);
+        rig.ask("build").await;
+        rig.until(|e| matches!(e, AgentEvent::Text { .. })).await;
+        let (news, pid) = rig.offer("exec sleep 60");
+        rig.until(|e| matches!(e, AgentEvent::Info { message } if message.contains("has ended")))
+            .await;
+        assert!(!crate::ipc::registry::pid_alive(pid));
+        let events = rig.turn().await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Text { delta } if delta == "whole")));
+        assert!(matches!(news.await, Ok(HandOverNews::Settled)));
+        assert!(!texts(&rig.next_request().await).contains("moved to"));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_hand_over_gives_the_sub_agent_back() {
+        let mut rig = turn_rig(vec![Step::Unfinished(vec![text("half")])], true);
+        // A sub-agent that takes the connection and says nothing.
+        let _listener = tokio::net::UnixListener::bind(rig.socket()).unwrap();
+        rig.ask("build").await;
+        rig.until(|e| matches!(e, AgentEvent::Text { .. })).await;
+        let (news, _pid) = rig.offer("exec sleep 60");
+        while rig.slot.withdraw().map(|r| rig.slot.offer(r)).is_some() {
+            tokio::task::yield_now().await;
+        }
+        rig.cancel.cancel_own(1);
+        assert_eq!(dones(&rig.turn().await), 1);
+        let Ok(HandOverNews::Unused { mut child, .. }) = news.await else {
+            panic!("the sub-agent is unused");
+        };
+        assert!(child.end().await);
+        assert!(!texts(&rig.next_request().await).contains("moved to"));
+    }
+
+    #[tokio::test]
+    async fn a_request_for_another_turn_is_left_alone() {
+        let mut rig = turn_rig(Vec::new(), true);
+        rig.ask("one").await;
+        rig.turn().await;
+        let (_news, pid) = rig.offer("exec sleep 60");
+        // Turn 2 and a peer's turn both pass it by.
+        rig.next_request().await;
+        rig.input
+            .send(AgentInput::PeerPrompt {
+                from: AgentId::new(),
+                from_name: None,
+                text: "hi".into(),
+                reply_to: None,
+            })
+            .await
+            .unwrap();
+        rig.turn().await;
+        assert!(rig.slot.withdraw().is_some());
+        end(pid).await;
     }
 
     /// The quiet exit: a flagged agent whose input channel goes quiet after

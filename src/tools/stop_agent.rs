@@ -59,7 +59,7 @@ impl Tool for StopAgentTool {
         }
 
         match crate::commands::stop_peer(&ctx.registry_dir, key).await {
-            Ok(()) => Ok(ToolOutput::ok(format!(
+            Ok(_) => Ok(ToolOutput::ok(format!(
                 "stopped {} (name={})",
                 target.id,
                 target.name.as_deref().unwrap_or("-")

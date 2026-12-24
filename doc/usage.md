@@ -303,6 +303,7 @@ In the REPL, lines starting with `/` are commands; everything else is a normal p
 | `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer |
 | `/spawn [name] [provider]` | Create a detached agent peer (see [Detached agents](#detached-agents)) that outlives this session |
 | `/stop <peer>` | Stop a running peer (id or name), including detached agents |
+| `/background`, `/bg` | Move the running turn to a new sub-agent and free the prompt (see [Moving a turn to a sub-agent](#moving-a-turn-to-a-sub-agent)) |
 | `/tools` | List tools enabled for this agent (agent-cli's own registry; not offered to the model under `claude-cli` delegation) |
 | `/persona` | Show this agent's persona (role / skills / description / tool restrictions / source path) |
 | `/reload-persona` | Re-resolve and reload the persona file, updating the system prompt (history preserved) |
@@ -323,13 +324,13 @@ When stdin is a terminal, the prompt runs in raw mode and supports in-place line
 
 | Key | Action |
 |-----|--------|
-| `Enter` | Submit the line |
+| `Enter` | Submit the line. While the agent is working: run a `/` or `!` command at once, queue anything else (see "Commands and prompts while a turn runs" below) |
 | `↑` / `↓` | Browse input history (older / newer) |
 | `←` / `→` | Move the cursor one character |
 | `Ctrl+A` / `Home` | Move to the start of the line |
 | `Ctrl+E` / `End` | Move to the end of the line |
 | `Backspace` / `Delete` | Delete the character before / at the cursor |
-| `Esc` | While the agent is working, stop the turn and return to the prompt at once; while a `!` command is running, stop it; while the log is scrolled, return to the live view with the prompt re-displayed, whatever the REPL's state (the next press does the above); at the approval prompt, deny the pending tool; at an idle prompt, leave history browsing or clear the line |
+| `Esc` | While the agent is working, stop the turn, drop the queued lines and return to the prompt at once; while a `!` command is running, stop it (when a turn runs too, the first press stops the command and the next the turn); while the log is scrolled, return to the live view with the prompt re-displayed, whatever the REPL's state (the next press does the above); at the approval prompt, deny the pending tool; at an idle prompt, leave history browsing or clear the line |
 | `Ctrl+C` | While the agent is working, same as `Esc`; at an idle prompt, clear the line, and on an empty line, exit — **including at the approval prompt**, where it keeps that exit meaning rather than denying the tool |
 | `Ctrl+D` | Exit on an empty line; ignored otherwise |
 | `Tab` | Complete the slash command being typed (see below) |
@@ -340,8 +341,29 @@ Notes:
 - **Command candidates**: while the line starts with `/` and contains no space, the matching command names are listed on the line **above** the prompt, so the line you are typing stays put instead of being pushed around. Keep typing to narrow the list, or press `Enter` — prefix resolution is described under "Custom Slash Commands".
 - **Tab completion**: `Tab` completes the command name from that same candidate list. One match completes it and adds a space, ready for an argument (`/sen` → `/send `). Several matches extend the line as far as the candidates agree (`/rel` → `/reload-`), leaving the list on screen to choose from. When there is nothing to add — no match, an already-settled name, or an argument already started — `Tab` does nothing. Built-in and custom commands complete alike.
 - **Stopping a turn**: while the agent is streaming a response or running a tool, `Esc` (or `Ctrl+C`) prints `[info] cancelled by user` and hands the prompt straight back — it does not wait for the model or the tool. The remaining output of that turn is discarded, a tool call cut short is recorded as `cancelled by user`, and the next prompt continues the same conversation. At the **approval prompt**, `Esc` denies the pending tool and stops the turn the same way — but `Ctrl+C` keeps its ordinary meaning there and **exits agent-cli** on an empty line, so use `Esc` (or answer `n`). See "Cancelling a running turn" in [`doc/troubleshooting.md`](troubleshooting.md) for what cancelling does *not* stop.
+- **Commands and prompts while a turn runs**: `Enter` works during a turn, whether you or a peer started it.
+  - Built-in `/` commands and `!` commands run at once and their output goes into the log; the turn goes on. `/quit` and `/exit` leave right away, and `/cancel` does what `Esc` does.
+  - Prompts, custom commands (by full name or prefix) and the built-ins that change the conversation — `/clear`, `/reset`, `/reload-persona` — are queued. `[queued] <text>` confirms each, and they run in the order you submitted them, one turn each, once the turn (and any `!` command) has ended.
+  - Cancelling the turn drops the queue and says how many lines went. Every line enters the input history when you submit it, so `↑` brings a dropped one back.
+  - Pasting several lines submits each of them, so during a turn each becomes a queued line of its own.
+  - `/send`, `/stop` and `/spawn` do their waiting in the background, at rest as well: the prompt comes back at once and the result is printed when it arrives.
+  - With the scrollback off (`[ui] mouse_scroll = false` or `[ui] scrollback_lines = 0`), what a command prints during a turn may not be shown.
 - **Display width**: full-width characters (CJK) are counted as two columns, so cursor positioning stays correct in mixed-width lines.
 - **TTY requirement**: raw mode is only enabled when stdin is a terminal. With piped or redirected input the REPL falls back to line-buffered reading, where the editing keys, the candidate list, and `Tab` completion are unavailable — everything else (tools, custom commands, peer messaging) works unchanged. See "Non-interactive / Scripted Use".
+
+### Moving a Turn to a Sub-Agent
+
+`/background` (or `/bg`), typed while a turn runs, hands that turn to a new sub-agent. The prompt is then free, lines queued behind the turn run here, and the sub-agent goes on with the work, reports the result into this conversation and ends.
+
+- **It runs tools without asking.** Nobody sits in front of the sub-agent, so there is no y/N prompt; `[permissions]` deny rules still apply. The line that confirms the move says so.
+- It has the same provider, model, persona, working directory and configuration, and gets the conversation so far, with every tool call and its result. It is an ordinary detached agent named `bg-…`: it has a row in the status display, and `/stop` and `/list` know it.
+- The turn goes on here until the sub-agent is ready. It is then taken over at once while the model is answering (the unfinished answer is dropped and written anew by the sub-agent), or after the tool that is running has finished. Tool calls that had not started are passed on as not run. An approval prompt that is open at that moment closes without running its tool. The approval prompt itself reads only an answer, so `/background` has to be entered before it opens, or in the next turn.
+- `Esc`, `Ctrl+C`, `/cancel` or `/quit` before the move is complete stops the turn and the unused sub-agent.
+- If the sub-agent does not start or does not accept the work, the turn goes on here and a message says why.
+- The sub-agent keeps working if you leave this session, but its report then has nowhere to go.
+- **If it fails or is ended before it reports, this session is not told**: its status row disappears and no result arrives. Its conversation log, `<log_dir>/<agent-id>/<timestamp>.jsonl` (`[runtime] log_dir`, default `~/.local/share/agent-cli/logs`), shows what happened; the agent id is in the line that confirmed the move. Enter the request again if you still need it.
+
+It is refused, with the reason, when no turn of yours is running, when another agent started the turn, while a hand-over is already in progress, with backends that run their own tool loop or session (`claude-cli`, `codex-cli`, `opencode` against a local server), and when the sub-agent could not report because `send_to` is not enabled for it (`[tools] enabled`, the persona's tool lists, or a deny rule).
 
 ### While a Turn Is Running
 
@@ -366,7 +388,7 @@ On an interactive terminal, the REPL shows what it is doing while a turn runs:
 - **Tool results are cut to 5 rows** while the indicator is on, ending in `… +N more lines`, so a large `bash` output cannot push the spinner down the screen. The full result is in the conversation log (`[runtime] log_dir`), and the model always receives it in full — only the on-screen copy is shortened.
 - Mouse reporting is on for the whole session while the wheel scrollback is enabled (`[ui] mouse_scroll`, on by default), which is what makes the wheel, this click and drag-to-select work. While it is on, dragging selects the log through agent-cli itself (see "Selecting and Copying From the Log" below); your terminal's own selection is still there under its usual override, normally holding **Shift**. With `[ui] mouse_scroll = false` the reporting is limited to a running turn, and only when reasoning is actually shown (`[ui] show_thinking` other than `"hidden"`); with `show_thinking = "hidden"` as well, it is never enabled and there is nothing to click.
 - While an answer is streaming the spinner is not drawn: the text itself flows down the screen, which shows the turn is alive.
-- **What you type mid-turn stays on the line**: while a turn runs, an interactive (raw-mode) REPL keeps the prompt editable — characters, pastes, backspaces and the editing keys all work on the line being typed, and Enter is held (it submits nothing) until the turn ends, so the line waits ready at the prompt's return. `Esc` / `Ctrl+C` keep their cancel meaning; the tool-approval prompt is the other exception and reads your y/N answer instead. With piped input, the lines already sent wait and are read once the turn ends. Peer messages are the other way round: a prompt or report arriving mid-turn is queued and delivered in order, never dropped (see [`doc/tools.md`](tools.md)).
+- **What you type mid-turn stays on the line**: while a turn runs, an interactive (raw-mode) REPL keeps the prompt editable — characters, pastes, backspaces and the editing keys all work on the line being typed, and `Enter` runs or queues it (see "Commands and prompts while a turn runs" under [REPL Input Editing](#repl-input-editing)). A line you have not submitted is still there when the turn ends. `Esc` / `Ctrl+C` keep their cancel meaning; the tool-approval prompt is the other exception and reads your y/N answer instead. With piped input, the lines already sent wait and are read once the turn ends. Peer messages are the other way round: a prompt or report arriving mid-turn is queued and delivered in order, never dropped (see [`doc/tools.md`](tools.md)).
 
 It is drawn only when both stdin and stderr are terminals, so piped or redirected output is unaffected, and it can be turned off with `[ui] show_progress = false` (see [`doc/config.md`](config.md)). With it off, tool calls are printed in full again exactly as before.
 
@@ -417,7 +439,9 @@ While the line you are typing starts with `!`, the prompt is drawn in yellow, so
 - **The model is given the command and its output afterwards**, without a turn being started — nothing is sent to the provider until you ask something. So `!git diff` followed by "why did this break?" works without pasting anything. Set `[shell] context = false` to keep commands entirely to yourself.
 - **`Esc` (or `Ctrl+C`) cancels** a running command: the whole job is stopped and the prompt comes straight back. A command that outlives `[shell] timeout_ms` (two minutes by default) is stopped the same way.
 - **A non-zero exit is reported** as `[shell] exit <code>`; a successful command shows nothing but its own output.
-- **While a command runs the prompt is busy**: every key except `Esc` / `Ctrl+C` is ignored until it ends, so a line typed meanwhile is not lost in the output. A bare `!` with nothing after it prints `usage: !<command>` and changes nothing, and leading spaces before the `!` are fine.
+- **While a command runs on its own the prompt is busy**: every key except `Esc` / `Ctrl+C` is ignored until it ends, so a line typed meanwhile is not lost in the output.
+- **A command can run beside a turn**: submitted while the agent is working, it starts at once and the prompt stays usable. Only one runs at a time — a second `!` is refused and stays on the line. The first `Esc` stops the command, the next the turn. If the turn ends first, the prompt is busy until the command ends; queued lines run after that.
+- A bare `!` with nothing after it prints `usage: !<command>` and changes nothing, and leading spaces before the `!` are fine.
 - **Only a line you typed here can run a command.** A prompt that arrives from a peer agent — or anything the model produces — is text, never a command: it does not pass through this part of the REPL at all. The model's own shell access is the `bash` tool, which still asks for approval.
 - **`[permissions]` rules do not apply to `!`.** They gate tool calls the *model* asked for; a `!` line is your own command, so a rule there would gate you against yourself. `[permissions] deny = ["bash(rm:*)"]` stops the model running `rm` and leaves `!rm` alone. Turn `!` off entirely with `[shell] enabled = false`.
 

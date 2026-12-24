@@ -168,6 +168,11 @@ pub struct RunArgs {
     /// `[spawn] exit_when_idle` (on by default) and `/spawn` always sets it.
     #[arg(long, global = true)]
     pub exit_when_idle: bool,
+
+    /// Set by `/background` on the sub-agent it starts: end the session if the
+    /// agent that started it disappears before it has handed over any work.
+    #[arg(long, hide = true)]
+    pub await_hand_over: bool,
 }
 
 #[derive(Subcommand, Debug)]

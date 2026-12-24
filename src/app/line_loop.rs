@@ -117,6 +117,10 @@ pub(super) async fn run_input_loop_line<R>(
                                     prompt_state = PromptState::Pending;
                                 }
                                 CommandResult::Continue => {}
+                                // Raw mode only.
+                                CommandResult::HandOver => {}
+                                // Raw mode only; here the command has waited itself.
+                                CommandResult::Background(command) => command.0.await.print(false),
                                 // No select arm here (line mode has no prompt
                                 // state to redraw through): the ask outcome is
                                 // waited for synchronously, out of band. No

@@ -1,5 +1,89 @@
 use super::*;
 
+use futures::future::BoxFuture;
+
+/// Where a command's messages to the agent go. The line loop waits on the
+/// agent's own bounded channel; the raw loop may not wait on anything, so it
+/// hands them to the relay's unbounded one.
+pub(super) trait AgentOutlet {
+    async fn deliver(&self, input: AgentInput) -> std::result::Result<(), String>;
+}
+
+impl AgentOutlet for mpsc::Sender<AgentInput> {
+    async fn deliver(&self, input: AgentInput) -> std::result::Result<(), String> {
+        self.send(input).await.map_err(|e| e.to_string())
+    }
+}
+
+impl AgentOutlet for mpsc::UnboundedSender<AgentInput> {
+    async fn deliver(&self, input: AgentInput) -> std::result::Result<(), String> {
+        self.send(input).map_err(|e| e.to_string())
+    }
+}
+
+/// The one message a command that had to wait for something ends with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Report {
+    pub(super) failed: bool,
+    pub(super) text: String,
+}
+
+impl Report {
+    /// Nothing to print.
+    pub(super) fn silent() -> Self {
+        Self::done("")
+    }
+
+    pub(super) fn done(text: impl Into<String>) -> Self {
+        Self {
+            failed: false,
+            text: text.into(),
+        }
+    }
+
+    pub(super) fn failed(text: impl Into<String>) -> Self {
+        Self {
+            failed: true,
+            text: text.into(),
+        }
+    }
+
+    pub(super) fn print(&self, raw_mode: bool) {
+        if self.text.is_empty() {
+            return;
+        }
+        if self.failed {
+            raw_eprintln(raw_mode, &self.text);
+        } else {
+            raw_println(raw_mode, &self.text);
+        }
+    }
+}
+
+/// The waiting part of a command, not started yet. The raw loop runs it on a
+/// task of its own and prints the [`Report`] when it arrives.
+pub(super) struct BackgroundCommand(pub(super) BoxFuture<'static, Report>);
+
+impl std::fmt::Debug for BackgroundCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackgroundCommand")
+    }
+}
+
+/// Finish a command that has to wait. In raw mode the work is handed to the
+/// caller, because the loop that would wait here is the one that reads the
+/// keys. Elsewhere there are no keys to read, so it is simply awaited.
+async fn wait_or_hand_over(
+    raw_mode: bool,
+    work: impl std::future::Future<Output = Report> + Send + 'static,
+) -> CommandResult {
+    if raw_mode {
+        return CommandResult::Background(BackgroundCommand(Box::pin(work)));
+    }
+    work.await.print(raw_mode);
+    CommandResult::Continue
+}
+
 /// Outcome of `handle_repl_command` (custom-command support).
 ///
 /// - `Continue`: command completed (or unknown); redraw the prompt (existing behavior).
@@ -10,12 +94,18 @@ use super::*;
 /// - `SpawnedAsk`: a `/send --ask` was handed to a background runner; the
 ///   caller stores it and lets a dedicated select arm print the outcome, so
 ///   the loop keeps taking keys while the reply is unpaid on its way.
+/// - `Background`: raw mode only — the rest of the command waits for another
+///   process; the caller runs it off the loop and prints its report.
+/// - `HandOver`: raw mode only — `/background`; the loop knows whether a turn
+///   runs that can move.
 #[derive(Debug)]
 pub(super) enum CommandResult {
     Continue,
     SubmittedPrompt,
     Quit,
     SpawnedAsk(crate::tools::send_to::PeerAsk),
+    Background(BackgroundCommand),
+    HandOver,
 }
 
 /// `/auto [on|off|status]` handler.
@@ -122,6 +212,8 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "list",
     "send",
     "spawn",
+    "background",
+    "bg",
     "stop",
     "tools",
     "persona",
@@ -249,15 +341,68 @@ pub(super) fn truncate_suggestion(s: &str, max_chars: usize) -> String {
     t
 }
 
-pub(super) async fn handle_repl_command(
-    rest: &str,
-    input_tx: &mpsc::Sender<AgentInput>,
-    state: &Arc<ReplState>,
-    raw_mode: bool,
-) -> CommandResult {
+/// Split what follows the `/` into the command name and its argument.
+pub(super) fn split_command(rest: &str) -> (&str, &str) {
     let mut parts = rest.splitn(2, ' ');
     let cmd = parts.next().unwrap_or("").trim();
     let arg = parts.next().unwrap_or("").trim();
+    (cmd, arg)
+}
+
+/// What a name that is not a built-in resolves to among the custom commands.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CustomMatch {
+    /// A command of exactly this name (its index).
+    Exact(usize),
+    /// The only command whose name starts with it (its index).
+    Prefix(usize),
+    /// Several commands start with it (their indices).
+    Ambiguous(Vec<usize>),
+    Unknown,
+}
+
+/// Resolve `cmd` against the custom command names: the exact name first, then
+/// a prefix that names one command only. Pure, and shared by the dispatch and
+/// by the mid-turn classification, so a line cannot be sorted as one thing and
+/// run as another.
+pub(super) fn match_custom<'a>(cmd: &str, names: impl Iterator<Item = &'a str>) -> CustomMatch {
+    let mut prefixed = Vec::new();
+    for (i, name) in names.enumerate() {
+        if name == cmd {
+            return CustomMatch::Exact(i);
+        }
+        if name.starts_with(cmd) {
+            prefixed.push(i);
+        }
+    }
+    match prefixed.len() {
+        0 => CustomMatch::Unknown,
+        1 => CustomMatch::Prefix(prefixed[0]),
+        _ => CustomMatch::Ambiguous(prefixed),
+    }
+}
+
+pub(super) async fn handle_repl_command(
+    rest: &str,
+    input_tx: &impl AgentOutlet,
+    state: &Arc<ReplState>,
+    raw_mode: bool,
+) -> CommandResult {
+    run_repl_command(rest, input_tx, state, raw_mode, true).await
+}
+
+/// [`handle_repl_command`] with the history write as a parameter: a queued
+/// line was recorded when it was submitted, so `record` is `false` when it
+/// finally runs.
+pub(super) async fn run_repl_command(
+    rest: &str,
+    input_tx: &impl AgentOutlet,
+    state: &Arc<ReplState>,
+    raw_mode: bool,
+    record: bool,
+) -> CommandResult {
+    let (cmd, arg) = split_command(rest);
+    let mut result = CommandResult::Continue;
     match cmd {
         "quit" | "exit" => return CommandResult::Quit,
         "help" => {
@@ -277,6 +422,9 @@ pub(super) async fn handle_repl_command(
             raw_println(raw_mode, "  /persona                    Show this agent's persona (role / skills / source path).");
             raw_println(raw_mode, "  /reload-persona             Re-resolve and reload the persona; system prompt is replaced, history kept.");
             raw_println(raw_mode, "  /spawn [name] [provider]    Create a detached agent-cli peer that outlives this session.");
+            raw_println(raw_mode, "  /background, /bg            Move the running turn to a new sub-agent, which goes on with it,");
+            raw_println(raw_mode, "                              runs tools without asking (deny rules still apply) and");
+            raw_println(raw_mode, "                              reports the result back here; the prompt is free at once.");
             raw_println(raw_mode, "  /stop <peer>                Stop a running peer (id or name); detached agents too.");
             raw_println(
                 raw_mode,
@@ -318,7 +466,14 @@ pub(super) async fn handle_repl_command(
                 raw_mode,
                 "                              terminal instead ([ui] mouse_select, copy_command).",
             );
-            raw_println(raw_mode, "  Esc                         Stop a running turn or shell command; at the tool-approval");
+            raw_println(raw_mode, "  Enter while a turn runs     / and ! commands run at once, without stopping the turn;");
+            raw_println(
+                raw_mode,
+                "                              prompts, custom commands, /clear, /reset and",
+            );
+            raw_println(raw_mode, "                              /reload-persona are queued and run in order after it.");
+            raw_println(raw_mode, "  Esc                         Stop a running turn or shell command (the shell command");
+            raw_println(raw_mode, "                              first, if both run) and drop the queue; at the tool-approval");
             raw_println(raw_mode, "                              prompt, deny the pending tool. After the stop, the line");
             raw_println(
                 raw_mode,
@@ -366,7 +521,7 @@ pub(super) async fn handle_repl_command(
         "permissions" => handle_permissions_command(state, raw_mode),
         "clear" | "reset" => {
             // Clear conversation history (keep only system prompt).
-            if input_tx.send(AgentInput::ClearHistory).await.is_err() {
+            if input_tx.deliver(AgentInput::ClearHistory).await.is_err() {
                 raw_eprintln(raw_mode, "[error] failed to send clear request");
             }
         }
@@ -389,20 +544,28 @@ pub(super) async fn handle_repl_command(
         }
         "list" => list_peers(&state.registry_dir, raw_mode),
         "send" => {
-            if let CommandResult::SpawnedAsk(ask) = send_to_peer(
+            result = send_to_peer(
                 arg,
                 &state.registry_dir,
                 &state.id,
                 state.name.as_deref(),
                 raw_mode,
             )
-            .await
-            {
-                return CommandResult::SpawnedAsk(ask);
+            .await;
+        }
+        "spawn" => result = spawn_peer(arg, state, raw_mode).await,
+        "background" | "bg" => {
+            if raw_mode {
+                result = CommandResult::HandOver;
+            } else {
+                // Lines are read between turns only.
+                raw_eprintln(
+                    raw_mode,
+                    "[background] nothing to hand over: no turn is running",
+                );
             }
         }
-        "spawn" => spawn_peer(arg, state, raw_mode).await,
-        "stop" => stop_peer_cmd(arg, &state.registry_dir, raw_mode).await,
+        "stop" => result = stop_peer_cmd(arg, &state.registry_dir, raw_mode).await,
         "tools" => {
             if state.tool_names.is_empty() {
                 raw_println(raw_mode, "(no tools enabled)");
@@ -424,7 +587,7 @@ pub(super) async fn handle_repl_command(
             // unwinding, and the unwind-end clear never runs) and every later
             // peer prompt would skip until a manual prompt ran.
             raise_cancel_if_turn_in_flight(&state.cancel, &state.turn_in_flight);
-            let _ = input_tx.send(AgentInput::Cancel).await;
+            let _ = input_tx.deliver(AgentInput::Cancel).await;
         }
         "commands" => {
             // List custom commands with file path and first line.
@@ -455,64 +618,48 @@ pub(super) async fn handle_repl_command(
         }
         _ => {
             // Built-in commands take precedence; otherwise look up a custom
-            // command file and, if found, send its expanded content as a user
-            // prompt.
-            let cc = {
-                let cmds = state.commands.read().await;
-                cmds.iter().find(|c| c.name == cmd).cloned()
-            };
-            if let Some(cc) = cc {
-                let prompt = custom_commands::expand_template(&cc.content, arg);
-                if input_tx.send(AgentInput::UserPrompt(prompt)).await.is_err() {
-                    raw_eprintln(raw_mode, "[error] failed to send custom command prompt");
-                    return CommandResult::Continue;
-                }
-                // Record in history.
-                let full_cmd = if arg.is_empty() {
-                    format!("/{}", cmd)
-                } else {
-                    format!("/{} {}", cmd, arg)
-                };
-                push_history(state, &full_cmd).await;
-                return CommandResult::SubmittedPrompt;
-            }
-            // Prefix match on custom commands. If exactly one custom command starts
-            // with `cmd`, auto-execute it. If multiple, list candidates.
-            let prefix_matches: Vec<CustomCommand> = {
-                let cmds = state.commands.read().await;
-                cmds.iter()
-                    .filter(|c| c.name.starts_with(cmd))
-                    .cloned()
-                    .collect()
-            };
-            match prefix_matches.len() {
-                0 => {
-                    raw_eprintln(raw_mode, &format!("unknown command: {cmd}"));
-                }
-                1 => {
-                    let cc = &prefix_matches[0];
-                    let resolved_name = cc.name.clone();
-                    let prompt = custom_commands::expand_template(&cc.content, arg);
-                    raw_println(raw_mode, &format!("[auto] /{} → /{}", cmd, resolved_name));
-                    if input_tx.send(AgentInput::UserPrompt(prompt)).await.is_err() {
-                        raw_eprintln(raw_mode, "[error] failed to send custom command prompt");
-                        return CommandResult::Continue;
-                    }
-                    let full_cmd = if arg.is_empty() {
-                        format!("/{}", resolved_name)
-                    } else {
-                        format!("/{} {}", resolved_name, arg)
-                    };
-                    push_history(state, &full_cmd).await;
-                    return CommandResult::SubmittedPrompt;
-                }
-                _ => {
+            // command file — by its name, or by a prefix only one of them has
+            // — and send its expanded content as a user prompt.
+            let cmds = state.commands.read().await.clone();
+            let (cc, by_prefix) = match match_custom(cmd, cmds.iter().map(|c| c.name.as_str())) {
+                CustomMatch::Exact(i) => (Some(&cmds[i]), false),
+                CustomMatch::Prefix(i) => (Some(&cmds[i]), true),
+                CustomMatch::Ambiguous(matches) => {
                     raw_println(raw_mode, &format!("ambiguous command: /{cmd} matches:"));
-                    for cc in &prefix_matches {
+                    for cc in matches.into_iter().map(|i| &cmds[i]) {
                         let first_line = cc.content.lines().next().unwrap_or("");
                         raw_println(raw_mode, &format!("  /{}  {}", cc.name, first_line));
                     }
+                    (None, false)
                 }
+                CustomMatch::Unknown => {
+                    raw_eprintln(raw_mode, &format!("unknown command: {cmd}"));
+                    (None, false)
+                }
+            };
+            if let Some(cc) = cc {
+                let prompt = custom_commands::expand_template(&cc.content, arg);
+                if by_prefix {
+                    raw_println(raw_mode, &format!("[auto] /{} → /{}", cmd, cc.name));
+                }
+                if input_tx
+                    .deliver(AgentInput::UserPrompt(prompt))
+                    .await
+                    .is_err()
+                {
+                    raw_eprintln(raw_mode, "[error] failed to send custom command prompt");
+                    return CommandResult::Continue;
+                }
+                // Recorded under the resolved name.
+                let full_cmd = if arg.is_empty() {
+                    format!("/{}", cc.name)
+                } else {
+                    format!("/{} {}", cc.name, arg)
+                };
+                if record {
+                    push_history(state, &full_cmd).await;
+                }
+                return CommandResult::SubmittedPrompt;
             }
         }
     }
@@ -522,14 +669,21 @@ pub(super) async fn handle_repl_command(
     } else {
         format!("/{} {}", cmd, arg)
     };
-    push_history(state, &full_cmd).await;
-    CommandResult::Continue
+    if record {
+        push_history(state, &full_cmd).await;
+    }
+    result
 }
+
+/// Serializes `/spawn`: the new peer is told from the others by what the
+/// registry holds before and after the launch, so two launches must not
+/// overlap now that neither holds the prompt.
+pub(super) static SPAWN_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `/spawn [name] [provider]` — launch a detached agent-cli peer sharing this
 /// session's config (and therefore its `registry_dir`). The child outlives this
 /// process (design §5, §6).
-pub(super) async fn spawn_peer(arg: &str, state: &Arc<ReplState>, raw_mode: bool) {
+pub(super) async fn spawn_peer(arg: &str, state: &Arc<ReplState>, raw_mode: bool) -> CommandResult {
     let mut it = arg.split_whitespace();
     let name = it.next().map(|s| s.to_string());
     let provider = it.next().map(|s| s.to_string());
@@ -544,42 +698,51 @@ pub(super) async fn spawn_peer(arg: &str, state: &Arc<ReplState>, raw_mode: bool
         // A peer the REPL's /spawn creates exits when its work is done,
         // matching the spawn tool's children.
         exit_when_idle: true,
+        await_hand_over: false,
     };
     // A peer the REPL spawns belongs to this session's tree.
     // The child's chain is this session's chain plus this session itself.
     let mut chain = state.ancestors.clone();
     chain.push(state.id.clone());
-    match crate::commands::spawn_detached(
-        state.config_source.chain(),
-        &state.registry_dir,
-        &run_args,
-        &chain,
-    )
-    .await
-    {
-        Ok(entry) => raw_println(
-            raw_mode,
-            &format!(
+    let config_chain = state.config_source.chain().to_vec();
+    let registry_dir = state.registry_dir.clone();
+    if raw_mode {
+        raw_println(raw_mode, "[spawn] starting a detached agent");
+    }
+    wait_or_hand_over(raw_mode, async move {
+        let _one_at_a_time = SPAWN_GATE.lock().await;
+        match crate::commands::spawn_detached(&config_chain, &registry_dir, &run_args, &chain).await
+        {
+            Ok(entry) => Report::done(format!(
                 "[spawn] detached agent id={} name={} pid={}",
                 entry.id,
                 entry.name.as_deref().unwrap_or("-"),
                 entry.pid
-            ),
-        ),
-        Err(e) => raw_eprintln(raw_mode, &format!("[spawn] failed: {e}")),
-    }
+            )),
+            Err(e) => Report::failed(format!("[spawn] failed: {e}")),
+        }
+    })
+    .await
 }
 
 /// `/stop <peer>` — request a peer (id or name) to shut down (design §7).
-pub(super) async fn stop_peer_cmd(arg: &str, registry_dir: &Path, raw_mode: bool) {
-    let peer = arg.trim();
+pub(super) async fn stop_peer_cmd(arg: &str, registry_dir: &Path, raw_mode: bool) -> CommandResult {
+    let peer = arg.trim().to_string();
     if peer.is_empty() {
         raw_eprintln(raw_mode, "usage: /stop <peer>");
-        return;
+        return CommandResult::Continue;
     }
-    if let Err(e) = crate::commands::stop_peer(registry_dir, peer).await {
-        raw_eprintln(raw_mode, &format!("[stop] {e}"));
+    let registry_dir = registry_dir.to_path_buf();
+    if raw_mode {
+        raw_println(raw_mode, &format!("[stop] asking {peer} to shut down"));
     }
+    wait_or_hand_over(raw_mode, async move {
+        match crate::commands::stop_peer(&registry_dir, &peer).await {
+            Ok(outcome) => Report::done(outcome),
+            Err(e) => Report::failed(format!("[stop] {e}")),
+        }
+    })
+    .await
 }
 
 pub(super) fn list_peers(registry_dir: &Path, raw_mode: bool) {
@@ -712,21 +875,25 @@ pub(super) async fn send_to_peer(
         Ok(p) => match delivery {
             Delivery::Prompt => {
                 let msg = send_prompt_message(own_id, own_name, text);
-                if let Err(e) = crate::ipc::client::send(&p.socket, &msg).await {
-                    raw_eprintln(raw_mode, &format!("[error] {e}"));
-                } else {
-                    raw_println(raw_mode, &format!("delivered to {}", p.id));
-                }
-                CommandResult::Continue
+                wait_or_hand_over(raw_mode, async move {
+                    match crate::ipc::client::send(&p.socket, &msg).await {
+                        Ok(_) => Report::done(format!("delivered to {}", p.id)),
+                        Err(e) => Report::failed(format!("[error] {e}")),
+                    }
+                })
+                .await
             }
             Delivery::Report => {
-                match crate::tools::send_to::deliver_report(own_id, registry_dir, &peer_name, &text)
-                    .await
-                {
-                    Ok(outcome) => raw_println(raw_mode, &outcome),
-                    Err(why) => raw_eprintln(raw_mode, &format!("[error] {why}")),
-                }
-                CommandResult::Continue
+                use crate::tools::send_to::deliver_report;
+                let (sender, registry_dir) = (own_id.clone(), registry_dir.to_path_buf());
+                wait_or_hand_over(raw_mode, async move {
+                    let own_id = &sender;
+                    match deliver_report(own_id, &registry_dir, &peer_name, &text).await {
+                        Ok(outcome) => Report::done(outcome),
+                        Err(why) => Report::failed(format!("[error] {why}")),
+                    }
+                })
+                .await
             }
             // The runner binds the reply socket and waits on its own task; the
             // loop keeps taking keys and the ask arm below prints the outcome
@@ -791,7 +958,7 @@ pub(super) fn print_persona(persona: &Persona, raw_mode: bool) {
 
 pub(super) async fn reload_persona(
     state: &Arc<ReplState>,
-    input_tx: &mpsc::Sender<AgentInput>,
+    input_tx: &impl AgentOutlet,
     raw_mode: bool,
 ) {
     let resolution = match persona::resolve(
@@ -812,7 +979,7 @@ pub(super) async fn reload_persona(
         let mut guard = state.persona.write().await;
         *guard = resolution.persona;
     }
-    if let Err(e) = input_tx.send(AgentInput::SetSystemPrompt(prompt)).await {
+    if let Err(e) = input_tx.deliver(AgentInput::SetSystemPrompt(prompt)).await {
         raw_eprintln(raw_mode, &format!("[error] {e}"));
         return;
     }
@@ -1038,6 +1205,105 @@ mod tests {
         // test ends it by dropping the mock peer (the server's socket goes
         // with it) — the outcome is the disambiguated failure, never a reply.
         drop(ask);
+    }
+
+    /// Registers an agent that acknowledges nothing: the socket accepts the
+    /// connection and never answers, so whoever waits for it waits long.
+    fn silent_peer(registry_dir: &Path, name: &str) -> std::os::unix::net::UnixListener {
+        let id = AgentId::new();
+        let socket = registry_dir.join(format!("{}.sock", id.as_str()));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let entry = crate::ipc::registry::RegistryEntry {
+            id: id.clone(),
+            name: Some(name.into()),
+            group: None,
+            pid: std::process::id(),
+            started_at: chrono::Utc::now(),
+            provider: "mock".into(),
+            model: "mock".into(),
+            socket,
+            persona: None,
+            ancestors: Vec::new(),
+            turn: None,
+        };
+        std::fs::write(
+            registry_dir.join(format!("{}.json", id.as_str())),
+            serde_json::to_vec_pretty(&entry).unwrap(),
+        )
+        .unwrap();
+        listener
+    }
+
+    #[tokio::test]
+    async fn in_raw_mode_no_command_waits_for_another_process() {
+        // The loop that awaits the command is the one that reads the keys, so
+        // the waiting part has to come back as work to run elsewhere.
+        let dir = tempfile::TempDir::new().unwrap();
+        let _peer = silent_peer(dir.path(), "kid");
+        let own_id = AgentId::new();
+        let bound = std::time::Duration::from_secs(1);
+        for arg in ["kid hello", "--report kid hello"] {
+            let result =
+                tokio::time::timeout(bound, send_to_peer(arg, dir.path(), &own_id, None, true))
+                    .await
+                    .expect("/send returns at once");
+            assert!(matches!(result, CommandResult::Background(_)), "{arg}");
+        }
+        let result = tokio::time::timeout(bound, stop_peer_cmd("kid", dir.path(), true))
+            .await
+            .expect("/stop returns at once");
+        assert!(matches!(result, CommandResult::Background(_)));
+        // A usage error has nothing to wait for.
+        assert!(matches!(
+            stop_peer_cmd("  ", dir.path(), true).await,
+            CommandResult::Continue
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_background_command_ends_with_its_report() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_seen_rx, peer_id) = mock_peer(dir.path(), "kid").await;
+        let own_id = AgentId::new();
+        let CommandResult::Background(command) =
+            send_to_peer("kid hello", dir.path(), &own_id, None, true).await
+        else {
+            panic!("not handed over");
+        };
+        assert_eq!(
+            command.0.await,
+            Report::done(format!("delivered to {peer_id}"))
+        );
+        let CommandResult::Background(command) = stop_peer_cmd("nobody", dir.path(), true).await
+        else {
+            panic!("not handed over");
+        };
+        let report = command.0.await;
+        assert!(report.failed && report.text.starts_with("[stop] "));
+    }
+
+    #[test]
+    fn a_custom_name_resolves_exactly_then_by_a_prefix_of_one() {
+        let names = ["deploy", "deliver", "review", "rev"];
+        let find = |cmd| match_custom(cmd, names.into_iter());
+        assert_eq!(find("rev"), CustomMatch::Exact(3));
+        assert_eq!(find("revi"), CustomMatch::Prefix(2));
+        assert_eq!(find("de"), CustomMatch::Ambiguous(vec![0, 1]));
+        assert_eq!(find("nope"), CustomMatch::Unknown);
+    }
+
+    #[tokio::test]
+    async fn the_raw_loops_outlet_never_waits() {
+        // The agent reads nothing while a turn runs.
+        let (tx, mut rx) = mpsc::unbounded_channel::<AgentInput>();
+        for i in 0..100 {
+            tx.deliver(AgentInput::UserPrompt(i.to_string()))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(rx.try_recv(), Ok(AgentInput::UserPrompt(s)) if s == "0"));
+        drop(rx);
+        assert!(tx.deliver(AgentInput::Cancel).await.is_err());
     }
 
     #[test]

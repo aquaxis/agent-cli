@@ -176,7 +176,7 @@ pub fn list_entries(dir: &Path) -> Result<Vec<RegistryEntry>> {
     Ok(out)
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     PathBuf::from(format!("/proc/{pid}")).exists()
 }
 

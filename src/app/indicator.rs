@@ -62,7 +62,7 @@ impl DisplayState {
     /// The separating newline is added around the styled text, never inside it,
     /// so a blank row never carries a colour into a region the display erases.
     fn section_header_styled(&mut self, styled: &str) {
-        raw_eprintln(
+        stream_eprintln(
             self.raw_mode,
             &section_header_text(styled, self.section_printed),
         );
@@ -228,7 +228,7 @@ pub(super) fn event_ends_at_line_start(
 ) -> bool {
     match ev {
         // Prints nothing: the indicator alone reacts to it.
-        AgentEvent::TurnStart => prev,
+        AgentEvent::TurnStart | AgentEvent::PeerTurn => prev,
         // Captured by the indicator, so nothing reaches the cursor.
         AgentEvent::Thinking { .. } if capture_thinking => prev,
         AgentEvent::Text { delta } => {
@@ -807,7 +807,7 @@ pub(super) fn display_event(
     match ev {
         // The turn boundary drives the progress indicator only; it prints
         // nothing itself, so every non-interactive path stays byte-identical.
-        AgentEvent::TurnStart => {}
+        AgentEvent::TurnStart | AgentEvent::PeerTurn => {}
         AgentEvent::Text { delta } => {
             if !state.answer_printed {
                 state.section_header("[answer]", Role::AnswerMarker);
@@ -851,25 +851,25 @@ pub(super) fn display_event(
         AgentEvent::ToolResult { name, ok, output } if state.show_tool_results => {
             let mark = if ok { "ok" } else { "ERR" };
             let line = tool_result_line(state.compact_output, mark, &name, &output);
-            raw_eprintln(rm, &style_rows(&state.theme, Role::ToolOutput, &line));
+            stream_eprintln(rm, &style_rows(&state.theme, Role::ToolOutput, &line));
         }
         AgentEvent::ToolResult { .. } => {}
         AgentEvent::Done => {
             state.reset();
-            raw_println(rm, "");
+            stream_println(rm, "");
         }
         AgentEvent::Error { message } => {
             state.reset();
             let line = format!("[error] {message}");
             // The separating newline stays outside the sequence.
-            raw_eprintln(
+            stream_eprintln(
                 rm,
                 &format!("\n{}", style_rows(&state.theme, Role::Failure, &line)),
             );
         }
         AgentEvent::Info { message } => {
             let line = format!("[info] {message}");
-            raw_eprintln(rm, &style_rows(&state.theme, Role::Info, &line));
+            stream_eprintln(rm, &style_rows(&state.theme, Role::Info, &line));
         }
     }
 }

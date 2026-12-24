@@ -84,6 +84,32 @@ impl Transcript {
         self.open = false;
     }
 
+    /// Record a complete message that is not part of the streamed text — a
+    /// command's output, a notice. While a streamed line is still open the
+    /// message goes in above it: it starts on a row of its own, and the
+    /// stream's next chunk still continues the line it belongs to.
+    pub fn record_message(&mut self, msg: &str) {
+        if self.limit == 0 {
+            return;
+        }
+        let streamed = if self.open {
+            self.lines.pop_back()
+        } else {
+            None
+        };
+        self.open = false;
+        self.record_line(msg);
+        if let Some(line) = streamed {
+            self.push(line);
+            self.open = true;
+        }
+    }
+
+    /// Close the line a stream left open, because nothing will continue it.
+    pub fn close_line(&mut self) {
+        self.open = false;
+    }
+
     fn push(&mut self, line: String) {
         self.lines.push_back(line);
         while self.lines.len() > self.limit {
@@ -396,6 +422,31 @@ pub fn record_line(line: &str) {
     });
 }
 
+/// Record a message that is not part of the streamed text, if a transcript is
+/// installed (see [`Transcript::record_message`]).
+pub fn record_message(msg: &str) {
+    if !may_record() {
+        return;
+    }
+    with_lock(|slot| {
+        if let Some(t) = slot.as_mut() {
+            t.record_message(msg);
+        }
+    });
+}
+
+/// Close the line a stream left open, if a transcript is installed.
+pub fn close_line() {
+    if !may_record() {
+        return;
+    }
+    with_lock(|slot| {
+        if let Some(t) = slot.as_mut() {
+            t.close_line();
+        }
+    });
+}
+
 /// Read the transcript, if there is one.
 pub fn with<R>(f: impl FnOnce(&Transcript) -> R) -> Option<R> {
     with_lock(|slot| slot.as_ref().map(f))
@@ -454,6 +505,46 @@ mod tests {
             t.lines().collect::<Vec<_>>(),
             vec!["the answer text", "next line"]
         );
+    }
+
+    #[test]
+    fn a_message_inside_a_stream_keeps_its_own_rows_and_the_streamed_line_whole() {
+        let mut t = Transcript::new(100);
+        t.record("[answer]\n");
+        t.record("the ans");
+        t.record_message("> /tools");
+        t.record_message("tools: bash\nread");
+        t.record("wer goes on\n");
+        assert_eq!(
+            t.lines().collect::<Vec<_>>(),
+            vec![
+                "[answer]",
+                "> /tools",
+                "tools: bash",
+                "read",
+                "the answer goes on"
+            ]
+        );
+        // With no line open a message is an ordinary line.
+        t.record_message("[info] done");
+        t.record("next");
+        assert_eq!(t.lines().last(), Some("next"));
+        // A cancelled stream's line is closed, so what follows goes below it.
+        t.close_line();
+        t.record_message("[info] cancelled by user");
+        assert_eq!(
+            t.lines().rev().take(2).collect::<Vec<_>>(),
+            vec!["[info] cancelled by user", "next"]
+        );
+    }
+
+    #[test]
+    fn a_message_inside_a_stream_respects_the_line_limit() {
+        let mut t = Transcript::new(2);
+        t.record("open");
+        t.record_message("one\ntwo\nthree");
+        t.record(" line");
+        assert_eq!(t.lines().collect::<Vec<_>>(), vec!["three", "open line"]);
     }
 
     #[test]

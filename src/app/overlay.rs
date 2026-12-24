@@ -483,7 +483,13 @@ pub(super) fn draw_scroll_overlay(
             let _ = crossterm::queue!(stdout, Print(painted));
         }
     }
-    let _ = crossterm::queue!(stdout, MoveTo(0, body as u16));
+    // The block below starts clean: its height changes when a turn starts or
+    // ends under the scrolled view, and its rows are printed, not erased.
+    let _ = crossterm::queue!(
+        stdout,
+        MoveTo(0, body as u16),
+        terminal::Clear(ClearType::FromCursorDown)
+    );
     let _ = stdout.flush();
 
     // The prompt goes through its own renderer, so the cursor arithmetic —

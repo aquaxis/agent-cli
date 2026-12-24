@@ -240,7 +240,7 @@ impl PromptRenderer {
             self.clear_block(stdout, false);
             let styled_prompt = theme.out(prompt_role, prompt);
             let styled_line = theme.out(Role::InputText, line);
-            crate::scroll::record_line(&format!("{styled_prompt}{styled_line}"));
+            crate::scroll::record_message(&format!("{styled_prompt}{styled_line}"));
             return Hold::NONE;
         }
         // Remove the interactive render (cursor may be mid-line) before echoing.
@@ -250,7 +250,7 @@ impl PromptRenderer {
         let styled_prompt = theme.out(prompt_role, prompt);
         let styled_line = theme.out(Role::InputText, line);
         // The echo is what stays on screen — the block being edited is not.
-        crate::scroll::record_line(&format!("{styled_prompt}{styled_line}"));
+        crate::scroll::record_message(&format!("{styled_prompt}{styled_line}"));
         let _ = stdout.execute(Print(&styled_prompt));
         let _ = stdout.execute(Print(&styled_line));
         // Advance to a fresh line; CR+LF is required in raw mode.

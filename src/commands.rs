@@ -66,6 +66,9 @@ pub async fn spawn_detached(
     for layer in config_chain {
         cmd.arg("--config").arg(layer);
     }
+    if args.await_hand_over {
+        cmd.arg("--await-hand-over");
+    }
     cmd.arg("serve");
     if let Some(name) = &args.name {
         cmd.arg("--name").arg(name);
@@ -155,41 +158,40 @@ pub async fn spawn_detached(
 
 /// Stop a running peer by id or name.
 pub async fn stop(cfg: &Config, peer: &str) -> Result<()> {
-    stop_peer(&cfg.registry_dir()?, peer).await
+    println!("{}", stop_peer(&cfg.registry_dir()?, peer).await?);
+    Ok(())
 }
 
 /// Resolve `peer` in `registry_dir` and request a graceful shutdown over IPC;
 /// on transport failure, fall back to SIGTERM by the registered pid. Shared by
-/// the `stop` subcommand and the REPL `/stop` command.
+/// the `stop` subcommand, the REPL's `/stop` command and the `stop_agent` tool.
+/// The outcome is returned as text and never printed here: the REPL owns its
+/// screen, and a tool call has no business writing to it.
 ///
 /// The IPC ack means "received", not "stopped": the agent may still be
 /// draining its current turn (a bounded grace, shorter than the agent's own
 /// `SHUTDOWN_DRAIN_TIMEOUT`). The reported result is the truth: the entry is
 /// polled until the registry no longer resolves it.
-pub async fn stop_peer(registry_dir: &Path, peer: &str) -> Result<()> {
+pub async fn stop_peer(registry_dir: &Path, peer: &str) -> Result<String> {
     let entry = registry::resolve_peer(registry_dir, peer)?;
     match client::send(&entry.socket, &IpcMessage::Shutdown).await {
         Ok(IpcMessage::Ack { .. }) => {
             let deadline = tokio::time::Instant::now() + STOP_POLL_TIMEOUT;
             loop {
                 if registry::resolve_peer(registry_dir, peer).is_err() {
-                    println!("stopped: {} ({peer})", entry.id);
-                    break;
+                    return Ok(format!("stopped: {} ({peer})", entry.id));
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    println!("stop queued: {} ({peer}) still draining", entry.id);
-                    break;
+                    return Ok(format!("stop queued: {} ({peer}) still draining", entry.id));
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Ok(())
         }
         other => {
             // Transport failed or unexpected reply: fall back to SIGTERM by pid.
             let rc = unsafe { libc::kill(entry.pid as libc::pid_t, libc::SIGTERM) };
             if rc == 0 {
-                println!("sent SIGTERM to {} (pid {})", entry.id, entry.pid);
-                Ok(())
+                Ok(format!("sent SIGTERM to {} (pid {})", entry.id, entry.pid))
             } else {
                 Err(AppError::Other(format!(
                     "failed to stop {} ({peer}); ipc reply: {other:?}",

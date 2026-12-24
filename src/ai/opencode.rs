@@ -677,6 +677,12 @@ impl Provider for OpenCodeProvider {
         &self.model
     }
 
+    fn turn_can_move(&self) -> bool {
+        // The cloud endpoint is stateless; a local server keeps the session and
+        // runs the tools itself.
+        self.api_key.is_some()
+    }
+
     async fn complete_stream(
         &self,
         messages: &[Message],

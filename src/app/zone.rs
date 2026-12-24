@@ -228,26 +228,39 @@ pub(super) fn zone_disarm() {
     let Some(z) = guard.take() else {
         return;
     };
-    let width = z.width.max(1) as usize;
-    let height = z.height;
-    let painted_top = z.painted_top;
-    // Rows painted_top..=height−2: every transient row the zone could have
-    // put on screen, the span's rows included. The record's tail replays
-    // ending on that row — the outcome line the indicator's `finish` recorded
-    // at the terminal event is the tail's newest row — so the shipped render
-    // below draws the prompt on a fresh, empty bottom row, exactly where a
-    // `reset` puts it after a newline-terminated print. One queued pass, so
-    // the repair paints atomically.
-    let plan = zone_disarm_plan(height, painted_top);
+    let seq = zone_disarm_frame(z.width.max(1) as usize, z.height, z.painted_top);
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+/// The one pass the disarm writes.
+///
+/// Whatever was printed since the last beat is in the record only, and a turn
+/// that was over before its first beat has never been painted at all. So the
+/// handoff paints the record itself, over the whole region a beat would have
+/// painted, and does not go by how far up earlier beats got: measured by those,
+/// a quick turn had no rows for its own answer, and lines that came after the
+/// last beat pushed as many older ones off the screen. Without a record there
+/// is nothing to repaint, and only the zone's own rows are cleared.
+pub(super) fn zone_disarm_frame(width: usize, height: u16, painted_top: u16) -> String {
+    let recorded = crate::scroll::with(|_| ()).is_some();
+    let top = if recorded { 0 } else { painted_top };
+    // The replay ends on the row above the bottom one, with the outcome line
+    // the indicator's `finish` recorded as its newest row, so the shipped
+    // render draws the prompt on a fresh, empty bottom row, exactly where a
+    // `reset` puts it after a newline-terminated print.
+    let plan = zone_disarm_plan(height, top);
     let mut seq = String::new();
-    for row in painted_top..=plan.tail_floor {
+    for row in top..=plan.tail_floor {
         seq.push_str(&zone_csi_clear_row(row));
     }
     if plan.budget > 0 {
         if let Some(rows) = crate::scroll::tail_for_region(width, plan.budget) {
-            let top = plan.tail_floor + 1 - rows.len() as u16;
-            for (i, line) in rows.iter().enumerate().take(plan.budget) {
-                seq.push_str(&zone_csi_move(0, top + i as u16));
+            let first = plan.tail_floor + 1 - rows.len() as u16;
+            for (i, line) in rows.iter().enumerate() {
+                seq.push_str(&zone_csi_move(0, first + i as u16));
                 seq.push_str("\x1b[2K");
                 seq.push_str(line);
             }
@@ -258,11 +271,8 @@ pub(super) fn zone_disarm() {
     // continues from, so the handoff lands where the shipped flow puts the
     // cursor after the outcome line's newline.
     seq.push_str("\x1b[0m");
-    seq.push_str(&zone_csi_move(0, height - 1));
-    let out = std::io::stdout();
-    let mut out = out.lock();
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
+    seq.push_str(&zone_csi_move(0, height.saturating_sub(1)));
+    seq
 }
 
 /// Park the caret where the renderer last placed it. Every zone write ends
@@ -311,8 +321,8 @@ pub(super) fn zone_beat_plan(span_top: u16, block_n: u16, peers_n: u16) -> ZoneB
     }
 }
 
-/// The disarm's geometry, pure: the erase starts at `painted_top` (every row
-/// the zone ever painted) and the record's tail replays ending on `tail_floor`
+/// The disarm's geometry, pure: the erase starts at `painted_top` (0 when the
+/// record is replayed, see [`zone_disarm_frame`]) and the record's tail replays ending on `tail_floor`
 /// = height−2 — the row above the bottom row, so the normal render draws the
 /// prompt on a fresh bottom row with the outcome line above it. Pure so the pin
 /// binds the same arithmetic the disarm paints with.

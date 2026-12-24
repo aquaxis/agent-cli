@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,6 +178,9 @@ pub enum ShellLine {
 pub struct ShellRun {
     rx: mpsc::Receiver<ShellLine>,
     cancel: Arc<Notify>,
+    /// Whether a stop has been asked for, so a second request can mean
+    /// something else while the command is still on its way out.
+    stopping: AtomicBool,
     command: String,
     /// The tail of the output, bounded by the configured cap as it grows, so a
     /// command that prints for an hour cannot grow the process.
@@ -203,6 +207,7 @@ impl ShellRun {
         Self {
             rx,
             cancel,
+            stopping: AtomicBool::new(false),
             command: command.to_string(),
             collected: VecDeque::new(),
             collected_bytes: 0,
@@ -241,8 +246,17 @@ impl ShellRun {
 
     /// Ask the command to stop: the runner terminates it, then kills it if it
     /// does not go, and ends with [`ShellStatus::Cancelled`].
+    ///
+    /// `notify_one` keeps the request when the runner is not waiting for it at
+    /// this instant (it may be handing over a line), so one request is enough.
     pub fn cancel(&self) {
-        self.cancel.notify_waiters();
+        self.stopping.store(true, Ordering::SeqCst);
+        self.cancel.notify_one();
+    }
+
+    /// Whether [`Self::cancel`] has been called.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// Everything the model is told about this command.
@@ -539,6 +553,27 @@ mod tests {
         assert_eq!(status, ShellStatus::Cancelled);
         let out = run.finish(ShellStatus::Cancelled);
         assert!(out.output.contains("first"), "partial output is kept");
+    }
+
+    #[tokio::test]
+    async fn one_cancel_stops_a_command_whose_output_is_backed_up() {
+        // Nothing reads the output, so the runner is blocked handing a line
+        // over when the request comes. The request must not be lost.
+        let mut run = ShellRun::spawn("yes", &cfg(30_000, 1));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while run.rx.len() < 256 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the output backs up");
+        assert!(!run.is_stopping());
+        run.cancel();
+        assert!(run.is_stopping());
+        let (_, status) = tokio::time::timeout(Duration::from_secs(10), drain(&mut run))
+            .await
+            .expect("one request is enough");
+        assert_eq!(status, ShellStatus::Cancelled);
     }
 
     #[tokio::test]

@@ -1256,6 +1256,7 @@ impl Config {
             "claude-cli" => self.provider.claude_code.as_ref(),
             "codex" => self.provider.codex.as_ref(),
             "codex-cli" => self.provider.codex_code.as_ref(),
+            "strata" => self.provider.strata.as_ref(),
             "ollama" => self.provider.ollama.as_ref(),
             "opencode" | "opencode-go" => self.provider.opencode.as_ref(),
             "llama.cpp" => self.provider.llamacpp.as_ref(),
@@ -1311,6 +1312,7 @@ impl Config {
                     .get_or_insert_with(Default::default),
             ),
 
+            "strata" => Some(self.provider.strata.get_or_insert_with(Default::default)),
             "ollama" => Some(self.provider.ollama.get_or_insert_with(Default::default)),
             "opencode" | "opencode-go" => {
                 Some(self.provider.opencode.get_or_insert_with(Default::default))
@@ -2513,6 +2515,24 @@ kind = "strata"
         );
         // The codex table is untouched by the alias resolution.
         assert!(cfg.provider.codex.is_none());
+    }
+
+    #[test]
+    fn a_model_override_reaches_the_strata_entry() {
+        // With and without a `[provider.strata]` table.
+        for table in ["", "[provider.strata]\nmodel = \"from-file\"\n"] {
+            let mut cfg: Config =
+                toml::from_str(&format!("[provider]\nkind = \"codex\"\n{table}")).unwrap();
+            cfg.apply_overrides(Some("strata"), Some("from-flag"));
+            cfg.apply_strata_defaults();
+            let provider = crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap();
+            assert_eq!(provider.model(), "from-flag");
+            assert_eq!(
+                cfg.provider_entry("strata")
+                    .and_then(|e| e.model.as_deref()),
+                Some("from-flag")
+            );
+        }
     }
 
     #[test]

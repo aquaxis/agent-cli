@@ -499,7 +499,7 @@ User-side workarounds (in recommended order):
 
 ### Cancelling a running turn
 
-Press `Esc` (or `Ctrl+C`) while the agent is streaming a response or running a tool: `[info] cancelled by user` is printed and the prompt comes back immediately. At the **tool-approval prompt** press `Esc`, which denies the pending tool and stops the turn — `Ctrl+C` keeps its ordinary exit meaning there and quits agent-cli on an empty line. `/cancel` sends the same signal, which is the way to stop a turn that a peer prompt started while your prompt is idle.
+Press `Esc` (or `Ctrl+C`) while the agent is streaming a response or running a tool: `[info] cancelled by user` is printed and the prompt comes back immediately. At the **tool-approval prompt** press `Esc`, which denies the pending tool and stops the turn — `Ctrl+C` keeps its ordinary exit meaning there and quits agent-cli on an empty line. `/cancel` sends the same signal, which is the way to stop a turn that a peer prompt started while your prompt is idle. If a `!` command runs beside the turn, the first `Esc` (or `/cancel`) stops that command and the next one the turn.
 
 What cancelling does — and does not — do:
 
@@ -507,12 +507,29 @@ What cancelling does — and does not — do:
 |------|-----------|
 | The prompt | Returns at once; it never waits for the model or the tool. The next prompt is accepted straight away |
 | Remaining output | The cancelled turn's remaining output is discarded, so it cannot print over the new prompt |
+| Queued lines | Dropped, with a notice giving the count (`[info] 2 queued lines dropped (still in the input history)`). `↑` brings each back |
 | Conversation history | Preserved. The partial answer stays, and any tool call left without a result is recorded as `cancelled by user`, so the next prompt is a valid request (no provider `HTTP 400`) |
 | A process the tool already spawned | **Not killed.** A `bash` command that was already running keeps running until it finishes or hits the tool's own `timeout_ms` (`[tools.bash] timeout_ms`). Its output is discarded |
 | Approval prompt | `Esc` there denies the pending tool and cancels the turn. `Ctrl+C` keeps its usual meaning (clear the line; exit on an empty line) |
 | An idle prompt | Unchanged: `Esc` leaves history browsing or clears the line, and `Ctrl+C` on an empty line exits |
 
 If a long shell command must be stoppable, give it a shorter `timeout_ms` in the tool call, or lower `[tools.bash] timeout_ms`.
+
+### `/background` does not move the turn
+
+| Message | Meaning |
+|---------|---------|
+| `nothing to hand over: no turn is running` | Only a running turn can be moved; a `!` command cannot |
+| `the running turn was started by another agent …` | That agent waits for the answer from this session |
+| `[background] no sub-agent: …` | The sub-agent did not start (for example, it did not register within 5 s). The turn is not affected |
+| `… did not take the work (…); the turn goes on here` | The sub-agent refused the hand-over or could not be reached. It is stopped |
+| `… did not confirm the work (…); stopping it first` | It is unknown whether the sub-agent has the work, so it is ended before the turn goes on. This can take up to half a minute; `Esc` cancels the turn meanwhile |
+
+A tool that is running is never interrupted: the move waits until it has finished. The conversation of the sub-agent is in its own log, `<log_dir>/<agent-id>/<timestamp>.jsonl` (`[runtime] log_dir`, default `~/.local/share/agent-cli/logs`).
+
+### A turn moved with `/background` never reports back
+
+If the sub-agent fails or is ended before it reports, the session that started it is not told: the status row disappears and no result arrives. Look in the sub-agent's conversation log (path above; the agent id is in the `moved to the sub-agent …` line) for what happened, then enter the request again.
 
 ### The spinner / elapsed time is missing, or looks wrong
 
@@ -573,6 +590,8 @@ An agent manages its own peers with the `spawn`, `list_agents` and `stop_agent` 
 | `[shell] timed out after 120000 ms` | The command outran `[shell] timeout_ms` and the whole job was killed. Raise the setting, or run long jobs in another terminal |
 | The model does not seem to know the output | `[shell] context = false` keeps commands to yourself. With it on, the output is added to the conversation and is used from the **next** question onwards; `/clear` discards it like any other message |
 | The model got only part of a long output | `[shell] max_output_kb` bounds the copy the model receives, keeping the end of the output. The screen still showed everything, and the full text is in the conversation log |
+| `[shell] a command is still running (Esc stops it)` | Only one `!` command runs at a time. The line stays typed: press `Enter` again once the first has ended, or stop that one with `Esc` |
+| A prompt submitted during a turn does not start when the turn ends | A `!` command started during the turn is still running. Queued lines wait for it; `Esc` stops it |
 | A command survived after agent-cli was killed | `Esc`, the timeout, `/quit`, `Ctrl+D` and a `SIGTERM` shutdown all stop the job. A `SIGKILL`, or closing the terminal window outright, leaves no chance to clean up |
 
 ### The mouse wheel does not scroll, or the mouse behaves oddly

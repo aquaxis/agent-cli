@@ -11,6 +11,7 @@ mod config;
 mod custom_commands;
 mod editor;
 mod error;
+mod hand_over;
 mod history;
 mod id;
 mod ipc;

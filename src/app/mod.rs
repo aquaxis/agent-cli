@@ -28,20 +28,24 @@ use crate::persona::{self, Persona, PersonaResolution};
 use crate::theme::{Role, Theme};
 use crate::tools::ToolRegistry;
 
+mod background;
 mod indicator;
 mod line_loop;
 mod overlay;
 mod prompt;
 mod runners;
 mod slash;
+mod submit;
 mod zone;
 
+use self::background::*;
 use self::indicator::*;
 use self::line_loop::*;
 use self::overlay::*;
 use self::prompt::*;
 pub(crate) use self::runners::*;
 use self::slash::*;
+use self::submit::*;
 use self::zone::*;
 
 /// In raw mode, the terminal does not convert LF to CR+LF. These helpers ensure
@@ -53,9 +57,24 @@ use self::zone::*;
 /// When no transcript is installed (piped input, `serve`, the scrollback turned
 /// off) recording is a no-op and nothing is allocated.
 ///
+/// A message printed while an answer streams is recorded above the line still
+/// being streamed. The text of the turn itself goes through the `stream_*` pair
+/// below instead: a whole line of it closes the streamed one.
+///
 /// Print a string to stdout, replacing LF with CR+LF, then append CR+LF.
 fn raw_println(raw: bool, msg: &str) {
+    crate::scroll::record_message(msg);
+    put_out_line(raw, msg);
+}
+
+/// [`raw_println`] for the display task: the line belongs to the turn.
+fn stream_println(raw: bool, msg: &str) {
     crate::scroll::record_line(msg);
+    put_out_line(raw, msg);
+}
+
+/// The screen half of the two above.
+fn put_out_line(raw: bool, msg: &str) {
     if zone_armed() {
         // The armed zone owns the screen: the record is the sole truth and
         // the beat will surface this line with its next repaint.
@@ -92,7 +111,18 @@ fn raw_print_str(raw: bool, msg: &str) {
 
 /// Print a string to stderr, replacing LF with CR+LF, then append CR+LF.
 fn raw_eprintln(raw: bool, msg: &str) {
+    crate::scroll::record_message(msg);
+    put_err_line(raw, msg);
+}
+
+/// [`raw_eprintln`] for the display task: the line belongs to the turn.
+fn stream_eprintln(raw: bool, msg: &str) {
     crate::scroll::record_line(msg);
+    put_err_line(raw, msg);
+}
+
+/// The screen half of the two above.
+fn put_err_line(raw: bool, msg: &str) {
     if zone_armed() {
         return;
     }
@@ -160,6 +190,11 @@ pub(crate) struct ReplState {
     /// consults it so a cancellation raised while the agent is idle cannot arm
     /// a suppression counter that no terminal event would consume.
     turn_in_flight: Arc<AtomicBool>,
+    /// Whether a turn is still on screen, and how many of the user's own have
+    /// ended: what the raw loop orders its submissions by.
+    turns: Arc<TurnProgress>,
+    /// What `/background` needs to move a turn to a sub-agent.
+    hand_over: HandOverSetup,
     /// Progress indicator for the running turn, shared with the display task.
     /// The input loop suspends it before writing at the bottom of the screen,
     /// so the two writers never interleave escape sequences.
@@ -297,6 +332,9 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         resolution.persona.frontmatter.temperature,
     );
 
+    // Building the provider resolves aliases in place; `/background` launches
+    // its sub-agent with the kind as it was asked for.
+    let launch_kind = config.provider.kind.clone();
     // Build provider (pre-connection validation)
     let provider = ai::build(&mut config, &source)?;
     let caps = provider.capabilities();
@@ -356,6 +394,7 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
     let cancel = Arc::new(CancelToken::default());
     let suppress = Arc::new(AtomicUsize::new(0));
     let turn_in_flight = Arc::new(AtomicBool::new(false));
+    let turns = Arc::new(TurnProgress::default());
     // Progress indicator for the running turn. Shared with the input loop so it
     // can clear the block before writing at the bottom of the screen itself.
     // Only ever drawn on an interactive terminal.
@@ -404,6 +443,15 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
     report_permission_warnings(&permissions, &theme);
 
     let initial_persona = resolution.persona.clone();
+    let hand_over_slot = Arc::<crate::hand_over::HandOverSlot>::default();
+    let hand_over = HandOverSetup {
+        turn_can_move: provider.turn_can_move(),
+        launch_kind,
+        kind: config.provider.kind.clone(),
+        model: provider.model().to_string(),
+        config: config.clone(),
+        slot: hand_over_slot.clone(),
+    };
     let agent = Agent {
         id: id.clone(),
         group: group.clone(),
@@ -418,6 +466,7 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         auto_approve: auto_approve.clone(),
         permissions: permissions.clone(),
         cancel: cancel.clone(),
+        hand_over: hand_over_slot.clone(),
         stopping: stopping.clone(),
         // Interactive only: the REPL keeps waiting for the next line after a
         // turn, so `--exit-when-idle`'s quiet-exit would kill the session
@@ -449,6 +498,8 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         cancel: cancel.clone(),
         suppress: suppress.clone(),
         turn_in_flight: turn_in_flight.clone(),
+        turns: turns.clone(),
+        hand_over,
         indicator: indicator.clone(),
         commands_dir,
         commands: RwLock::new(initial_commands),
@@ -476,7 +527,7 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
     let (turn_in_flight_tx, turn_in_flight_rx) = watch::channel(false);
 
     // AI response completion notification channel. Fired when display_task observes
-    // `Done`, releasing the input loop from `Pending` state.
+    // a turn's `Done`, releasing the input loop from `Pending` state.
     let (agent_idle_tx, agent_idle_rx) = mpsc::channel::<()>(8);
 
     // Out-of-band notices: an `[info]` line the agent emits with no turn in
@@ -598,9 +649,10 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         })
     };
 
-    // Display events. On `Done` or `Error`, notify the input loop of idle state. Treating
-    // `Error` as idle is a defensive measure to prevent the input loop from getting stuck
-    // in Pending forever if Provider construction fails without a `Done`.
+    // Display events. On `Done`, the one event that ends every turn, notify the input
+    // loop of idle state. A turn can end without it only if the agent task itself dies;
+    // that closes the event channel, the display task ends, and the closed idle channel
+    // is what releases the input loop.
     let show_thinking = config.ui.show_thinking_mode();
     let display_suppress = suppress.clone();
     let display_turn_flag = turn_in_flight.clone();
@@ -612,6 +664,8 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         display_indicator,
         display_suppress,
         display_turn_flag,
+        turns: turns.clone(),
+        cancel: cancel.clone(),
         turn_in_flight_tx: display_turn_tx,
         notice_tx,
         show_thinking,
@@ -663,6 +717,8 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
     let _ = agent_handle.await;
     abort_timer.abort();
     let _ = abort_timer.await;
+    // A request nobody took: dropping it stops the sub-agent.
+    drop(hand_over_slot.withdraw());
     // event_tx is dropped when the agent closure ends, causing display_task to exit
     let _ = display_task.await;
 
@@ -677,7 +733,8 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
 /// Input loop state.
 ///
 /// - `Ready`: Render prompt and read from stdin.
-/// - `Pending`: Waiting for AI response to the previous user input; normal stdin reads are suppressed.
+/// - `Pending`: Waiting for AI response to the previous user input; the raw loop keeps the line
+///   editable and `Enter` working (see `submit.rs`), the line loop stops reading stdin.
 /// - `AwaitingApproval(resp_tx)`: Agent is requesting tool execution approval.
 ///   The next stdin line is interpreted as y/N and returned to the agent via `resp_tx`.
 enum PromptState {
@@ -688,11 +745,17 @@ enum PromptState {
     /// `Esc` cancels it, and the prompt is not accepting a line. The agent is
     /// not involved — nothing was sent to it and nothing is waited on. The run
     /// itself lives next to this state, so the loop can poll it and the other
-    /// branches can still look at the state.
+    /// branches can still look at the state. A command running beside a turn
+    /// leaves the state to the turn; this one follows if the turn ends first.
     Shell,
 }
 
 impl PromptState {
+    /// An approval is on screen that nobody waits for any more.
+    fn approval_withdrawn(&self) -> bool {
+        matches!(self, PromptState::AwaitingApproval(answer) if answer.is_closed())
+    }
+
     fn is_ready(&self) -> bool {
         matches!(self, PromptState::Ready)
     }
@@ -866,11 +929,10 @@ fn is_prompt_enter_event(key_event: &KeyEvent) -> bool {
 /// Whether the mid-turn (Pending) editing arm serves the key through the
 /// shared editor dispatch: any press except `Tab` — the completion the arm
 /// above serves — and Enter in every shape `is_prompt_enter_event` names
-/// (the plain key and the ⏎ glyph alike). Enter is dropped here rather
-/// than passed on: the dispatch's Enter arm consumes the buffer
-/// (`submit()` takes the line), and a refusal after that would drop the
-/// text the user keeps through the turn (R7.3, R7.5). Pure, so the gate
-/// is unit-testable without a TTY.
+/// (the plain key and the ⏎ glyph alike). Enter never gets this far: it is
+/// routed before (`route_submission`), because the dispatch's Enter arm
+/// consumes the buffer and a line that is refused must stay typed. Pure, so
+/// the gate is unit-testable without a TTY.
 fn pending_edit_dispatch_key(key_event: &KeyEvent) -> bool {
     key_event.kind != crossterm::event::KeyEventKind::Release
         && !matches!(key_event.code, KeyCode::Tab)
@@ -886,6 +948,8 @@ struct DisplayTaskArgs {
     display_indicator: Arc<std::sync::Mutex<StatusIndicator>>,
     display_suppress: Arc<AtomicUsize>,
     display_turn_flag: Arc<AtomicBool>,
+    turns: Arc<TurnProgress>,
+    cancel: Arc<CancelToken>,
     turn_in_flight_tx: watch::Sender<bool>,
     /// Where an idle-time notice goes instead of being printed here (see
     /// [`idle_notice_line`]); `None` when no raw input loop drains it.
@@ -898,10 +962,13 @@ struct DisplayTaskArgs {
 }
 
 /// The interactive display loop, extracted from `run` (testable): consumes
-/// agent events, paints them, and on an unsuppressed terminal — `Done` or
-/// `Error`, the same "idle" set that treats a Provider failure without a
-/// `Done` defensively — releases the input loop's Pending wait with the idle
-/// notification.
+/// agent events, paints them, and on an unsuppressed terminal releases the
+/// input loop's Pending wait with the idle notification.
+///
+/// The terminal is `Done` and nothing else: the agent emits it exactly once
+/// per turn, after an `Error` too, so a turn releases the prompt exactly once.
+/// Counting `Error` as well released it twice for a failed turn, and the second
+/// notification ended the wait for the next one.
 ///
 /// The notification is BEST-EFFORT (`try_send`, never an awaited send):
 /// peer-prompt turns run while the user sits at an idle prompt (nobody is
@@ -922,6 +989,8 @@ async fn run_display_task(args: DisplayTaskArgs) {
         display_indicator,
         display_suppress,
         display_turn_flag,
+        turns,
+        cancel,
         turn_in_flight_tx,
         notice_tx,
         show_thinking,
@@ -945,6 +1014,12 @@ async fn run_display_task(args: DisplayTaskArgs) {
     // Where the cursor stands after the last displayed event; the indicator
     // may only paint from column 0 of a fresh row.
     let mut at_line_start = true;
+    // Whether the next turn answers another agent's prompt.
+    let mut peer_turn = false;
+    // The user's own turns so far, and the number of the current turn: 0
+    // between turns and for another agent's. See `CancelToken`.
+    let mut own_started = 0usize;
+    let mut current_own = 0usize;
     let mut ticker = tokio::time::interval(TICK_INTERVAL);
     // A tick missed while the task was busy must not produce a burst of
     // catch-up repaints.
@@ -973,7 +1048,11 @@ async fn run_display_task(args: DisplayTaskArgs) {
                 continue;
             }
         };
-        let is_idle = matches!(ev, AgentEvent::Done | AgentEvent::Error { .. });
+        if matches!(ev, AgentEvent::PeerTurn) {
+            peer_turn = true;
+            continue;
+        }
+        let is_idle = matches!(ev, AgentEvent::Done);
         // The turn-in-flight flag the input loop's cancel sites read:
         // a normal turn occupies the agent exactly between its TurnStart
         // and its terminal event; on a suppressed (cancelled) tail the
@@ -986,21 +1065,36 @@ async fn run_display_task(args: DisplayTaskArgs) {
         // bookkeeping and the reconcile tick would both see a turn that was
         // still streaming (the remaining deltas painted at the prompt's own
         // rows mid-turn).
-        if matches!(ev, AgentEvent::TurnStart) {
+        if turn_start {
+            current_own = if std::mem::take(&mut peer_turn) {
+                0
+            } else {
+                own_started += 1;
+                own_started
+            };
+        }
+        // One of the user's own turns that was cancelled, possibly before it
+        // began: nothing of it is shown, not even that it started.
+        let hidden = cancel.own_cancelled(current_own);
+        if turn_start && !hidden {
             display_turn_flag.store(true, Ordering::SeqCst);
+            turns.turn_started(current_own);
+            // The loop's synchronous arm.
+            let _ = turn_in_flight_tx.send(true);
         } else if is_idle {
             display_turn_flag.store(false, Ordering::SeqCst);
         }
-        // The loop's synchronous arm: the watch's send is a no-op when the
-        // stored value already matches, so a turn that opens behind an unread
-        // notification does not double-arm the zone.
-        let _ = turn_in_flight_tx.send(turn_start);
         // While a cancelled turn is still draining, its remaining events are
         // dropped and its terminal event yields no idle notification (it
         // must not release a *later* turn from Pending).
-        let (drop_event, notify_idle, outstanding) =
-            suppression_decision(is_idle, display_suppress.load(Ordering::SeqCst));
-        display_suppress.store(outstanding, Ordering::SeqCst);
+        let (drop_event, notify_idle) = if current_own > 0 {
+            (hidden, is_idle && !hidden)
+        } else {
+            let (drop_event, notify_idle, outstanding) =
+                suppression_decision(is_idle, display_suppress.load(Ordering::SeqCst));
+            display_suppress.store(outstanding, Ordering::SeqCst);
+            (drop_event, notify_idle)
+        };
         {
             // The guard covers only synchronous terminal writes; it is
             // dropped before the idle notification sends.
@@ -1045,7 +1139,9 @@ async fn run_display_task(args: DisplayTaskArgs) {
                 if !handed {
                     display_event(ev, show_thinking, &mut display_state);
                 }
-                if is_idle {
+                // A failed turn's clock stops at the error; the `Done` behind
+                // it then finds no run left to close.
+                if is_idle || mark == Mark::Err {
                     ind.finish(mark);
                 } else {
                     ind.paint(at_line_start);
@@ -1057,12 +1153,22 @@ async fn run_display_task(args: DisplayTaskArgs) {
                 if is_idle {
                     // The cancelled turn ended: start the next one from a clean slate.
                     display_state.reset();
+                    crate::scroll::close_line();
                     at_line_start = true;
                 }
             }
         }
+        // Only now is the turn over for the input loop: a line it submits next
+        // must not print among the turn's last ones.
+        if is_idle {
+            turns.turn_ended(std::mem::take(&mut current_own));
+        }
         if notify_idle {
             let _ = agent_idle_tx.try_send(());
+        }
+        if is_idle {
+            // Wakes the loop for the turns that send no notification too.
+            let _ = turn_in_flight_tx.send(false);
         }
     }
 }
@@ -1462,6 +1568,28 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
     // as it arrives. A new ask joins the set: it never displaces one still
     // pending, whose answer would otherwise be dropped with its receiver.
     let mut pending_asks = crate::tools::send_to::PendingAsks::default();
+    // Commands that wait for another process (`/stop`, `/spawn`, `/send`). Each
+    // runs on its own task and its arm below prints the report.
+    let mut jobs: tokio::task::JoinSet<Report> = tokio::task::JoinSet::new();
+    // The lines submitted during a turn that wait for its end, and the count of
+    // the turns submitted here.
+    let mut queue = LineQueue::default();
+    let mut own_turns = OwnTurns::default();
+    // `/background`, from the start of the sub-agent to the agent's verdict.
+    let mut hand_over = HandOver::new();
+    // Everything the loop tells the agent goes through this relay. The agent
+    // reads its bounded channel between turns only, so a send on it could hold
+    // the loop — and with it every key — for the rest of a turn. One relay
+    // keeps the messages in order; dropping the set ends it with the loop.
+    let (agent_tx, mut relay_rx) = mpsc::unbounded_channel::<AgentInput>();
+    let mut relay = tokio::task::JoinSet::new();
+    relay.spawn(async move {
+        while let Some(input) = relay_rx.recv().await {
+            if input_tx.send(input).await.is_err() {
+                break;
+            }
+        }
+    });
     // The typed prompt's buffer stowed while a tool-approval prompt owns the
     // input line (R7.6): the mid-turn text the user typed is never dropped —
     // it is stowed here and unstowed when the approval is answered.
@@ -1531,6 +1659,51 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
         }
     };
 
+    // The two halves of the loop's state, as the submit steps take them.
+    macro_rules! view {
+        () => {
+            PromptView {
+                overlay: &mut overlay,
+                renderer: &mut renderer,
+                stdout: &mut stdout,
+                state: &state,
+                input: &input_state,
+            }
+        };
+    }
+    macro_rules! work {
+        () => {
+            LoopWork {
+                prompt_state: &mut prompt_state,
+                shell_run: &mut shell_run,
+                pending_asks: &mut pending_asks,
+                jobs: &mut jobs,
+                own_turns: &mut own_turns,
+                hand_over: &mut hand_over,
+                agent_tx: &agent_tx,
+                agent_idle_rx: &mut agent_idle_rx,
+            }
+        };
+    }
+
+    // The agent stopped waiting for the answer to an approval (the call goes to
+    // a sub-agent): the question leaves the screen and the typed line returns.
+    macro_rules! close_unasked_approval {
+        () => {
+            if prompt_state.approval_withdrawn() {
+                prompt_state = PromptState::Pending;
+                zone_span_retire();
+                input_state = stowed_input.take().unwrap_or_default();
+                if !overlay.is_active() {
+                    renderer.clear_block(&mut stdout, false);
+                    renderer.reset();
+                }
+                lock_indicator(&state.indicator).resume();
+                view!().paint().await;
+            }
+        };
+    }
+
     // Draw initial prompt
     render_prompt(
         &mut overlay,
@@ -1543,7 +1716,29 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
     )
     .await;
 
-    loop {
+    'repl: loop {
+        close_unasked_approval!();
+        hand_over.call_off(
+            |turn| state.turns.own_ended(turn) || state.cancel.own_cancelled(turn),
+            &state.hand_over.slot,
+            &mut jobs,
+        );
+        // The queue's turn: whenever the prompt is free — a turn or a `!`
+        // command ended, or a queued line turned out to start no turn — the
+        // next line takes the path a typed one takes. Under the scrolled view
+        // the echo needs a zone to record it for the live screen.
+        while prompt_state.is_ready()
+            && !turn_holds_the_order(&state)
+            && (!overlay.is_active() || zone_armed())
+        {
+            let Some(line) = queue.pop() else {
+                break;
+            };
+            if submit_line(view!(), work!(), &line, false).await == Flow::Exit {
+                break 'repl;
+            }
+        }
+
         // Read current history for navigation (deduplicated for smooth up/down browsing)
         let history_snapshot: Vec<String> = {
             let h = state.history.read().await;
@@ -1581,8 +1776,16 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                 // arm either.
                 let _ = changed;
                 if !turn_in_flight_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
-                    // The terminal's edge: the idle arm owns the hand-off, so a
-                    // zone that stands still disarms on its own path.
+                    // The terminal's edge. The idle arm owns the hand-off of
+                    // the turn the prompt waits for; a turn it does not wait
+                    // for — another agent's, or a cancelled one, which sends no
+                    // idle notification — gives the rows back here.
+                    if zone_armed()
+                        && !state.turn_in_flight.load(Ordering::SeqCst)
+                        && (prompt_state.is_ready() || prompt_state.is_shell())
+                    {
+                        view!().after_turn(prompt_state.is_ready()).await;
+                    }
                 } else if state.turn_in_flight.load(Ordering::SeqCst)
                     && !prompt_state.is_pending()
                     && !zone_armed()
@@ -1613,16 +1816,18 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
             res = agent_idle_rx.recv() => {
                 match res {
                     Some(()) => {
-                        if prompt_state.is_pending() {
-                            prompt_state = PromptState::Ready;
+                        // The turn can end while its question is still up.
+                        close_unasked_approval!();
+                        if prompt_state.is_pending() && !own_turns.all_ended(&state.turns) {
+                            // Another agent's turn ended; the one submitted
+                            // here is still to come, so the wait goes on.
+                        } else if prompt_state.is_pending() {
+                            prompt_state = resting_state(shell_run.is_some());
                             // The handoff: the zone gives the screen back —
                             // its rows erased, the record's tail replayed
                             // above the fresh prompt — before the shipped
                             // render.
-                            zone_disarm();
-                            // Redraw prompt after AI response on a fresh line
-                            renderer.reset();
-                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                            view!().after_turn(prompt_state.is_ready()).await;
                         } else if prompt_state.is_awaiting_approval()
                             || state.turn_in_flight.load(Ordering::SeqCst)
                         {
@@ -1638,9 +1843,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                             // fired first), whose paint this one would only
                             // duplicate a row above the fresh prompt.
                             if zone_armed() {
-                                zone_disarm();
-                                renderer.reset();
-                                render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                                view!().after_turn(prompt_state.is_ready()).await;
                             }
                         }
                     }
@@ -1655,6 +1858,9 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                 }
             }, if !prompt_state.is_awaiting_approval() && approval_rx.is_some() => {
                 match req {
+                    // The turn that asked has been cancelled meanwhile: there
+                    // is nobody left to answer.
+                    Some(req) if req.response.is_closed() => {}
                     Some(req) => {
                         // An approval needs an answer, so the scrolled view
                         // gives the screen back before the request is printed.
@@ -1690,72 +1896,20 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                     }
                 }
             }
-            // A `!` command is running: print what it produces as it arrives,
-            // so a long command shows progress and every line lands in the
-            // scrollback like any other output.
-            produced = async {
-                match shell_run.as_mut() {
-                    Some(run) => run.next().await,
-                    None => std::future::pending::<Option<crate::shell::ShellLine>>().await,
-                }
-            }, if shell_run.is_some() => {
-                use crate::shell::{ShellLine, ShellStatus};
-                match produced {
-                    // The command's own output is printed unstyled: it is not
-                    // agent-cli's text to colour.
-                    Some(ShellLine::Out(l)) => raw_println(true, &l),
-                    Some(ShellLine::Err(l)) => raw_eprintln(true, &l),
-                    Some(ShellLine::End(status)) => {
-                        let run = shell_run.take().expect("a run was in progress");
-                        match &status {
-                            ShellStatus::Exited(0) => {}
-                            ShellStatus::Exited(code) => raw_eprintln(
-                                true,
-                                &state.theme.err(Role::Failure, &format!("[shell] exit {code}")),
-                            ),
-                            ShellStatus::TimedOut { after_ms } => raw_eprintln(
-                                true,
-                                &state.theme.err(
-                                    Role::Failure,
-                                    &format!("[shell] timed out after {after_ms} ms"),
-                                ),
-                            ),
-                            // The cancel path already printed `[info] cancelled by user`.
-                            ShellStatus::Cancelled => {}
-                            ShellStatus::Failed(e) => raw_eprintln(
-                                true,
-                                &state.theme.err(Role::Failure, &format!("[shell] {e}")),
-                            ),
-                        }
-                        let outcome = run.finish(status);
-                        if state.shell.context {
-                            let _ = input_tx
-                                .send(AgentInput::Context {
-                                    text: crate::shell::context_message(&outcome),
-                                    source: crate::agent::ContextSource::Shell {
-                                        command: outcome.command.clone(),
-                                        status: outcome.status.describe(),
-                                    },
-                                })
-                                .await;
-                        }
-                        // An approval may have arrived while the command ran;
-                        // only the shell state is ours to leave.
-                        if prompt_state.is_shell() {
-                            prompt_state = PromptState::Ready;
-                            renderer.reset();
-                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                        }
-                    }
-                    // The runner ended without a terminal line (its task was
-                    // dropped): give the prompt back rather than hanging.
-                    None => {
-                        shell_run = None;
-                        if prompt_state.is_shell() {
-                            prompt_state = PromptState::Ready;
-                            renderer.reset();
-                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                        }
+            // `/background`: the sub-agent is ready, or the agent has decided.
+            // Nothing is printed here, so the scrolled view does not matter.
+            step = hand_over.next(), if hand_over.in_progress() => {
+                hand_over.advance(step, &state.hand_over.slot, &state.cancel, &mut jobs);
+            }
+            // A command that ran off the loop has something to say. Like the
+            // notices below it waits while the view is scrolled back.
+            report = jobs.join_next(), if !jobs.is_empty() && !overlay.is_active() => {
+                if let Some(Ok(report)) = report.filter(|r| !matches!(r, Ok(r) if r.text.is_empty())) {
+                    let hold = renderer.surrender(&mut stdout);
+                    report.print(true);
+                    if prompt_state.is_ready() || prompt_state.is_awaiting_approval() {
+                        renderer.reset_holding(hold);
+                        render_prompt(&mut overlay, &mut renderer, &mut stdout, if prompt_state.is_awaiting_approval() { Role::Confirm } else { Role::PromptSymbol }, if prompt_state.is_awaiting_approval() { APPROVAL_PROMPT } else { PROMPT }, &state, &input_state).await;
                     }
                 }
             }
@@ -1817,7 +1971,8 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
             }
             // Receive a crossterm event from the pump — the session's single
             // reader thread — in all states (Ready, Pending, AwaitingApproval).
-            // During Pending, ESC and Ctrl-C send AgentInput::Cancel; other keys are ignored.
+            // During Pending the line stays editable, Enter submits it (`route_submission`
+            // decides what that means) and ESC / Ctrl-C cancel.
             ct_event = event_rx.recv() => {
                 // The pump is gone: its channels close when the session ends,
                 // the same condition that closes the loop here.
@@ -2125,132 +2280,19 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                         // agent has nothing to do with this.
                         if prompt_state.is_shell() {
                             if is_cancel_key(&key_event) {
-                                if let Some(run) = shell_run.as_ref() {
-                                    run.cancel();
-                                }
-                                raw_eprintln(
-                                    true,
-                                    &state.theme.err(Role::Info, "[info] cancelled by user"),
-                                );
-                            }
-                            continue;
-                        }
-                        // During Pending the editing buffer keeps working
-                        // (R7.2): characters, pastes, backspaces and the rest
-                        // edit the line and its caret live, and the prompt
-                        // span repaints per edit. Submitting stays barred
-                        // (R7.3): Enter and the rest run nothing — the
-                        // `KeyAction::Submit` arm below refuses to submit
-                        // while the turn is in flight, and the buffer survives
-                        // for submission at the prompt's return (R7.5). ESC
-                        // and Ctrl-C keep their cancel meaning.
-                        if prompt_state.is_pending() {
-                            if is_cancel_key(&key_event) {
-                                // Forced return: raise the cancellation and take the
-                                // prompt back immediately, without waiting for the
-                                // agent to unwind. The token is the whole signal —
-                                // queueing an `AgentInput::Cancel` here would only be
-                                // read once the turn had already ended, and would then
-                                // print over the freshly drawn prompt.
-                                begin_cancel(&state.cancel, &state.suppress, &state.turn_in_flight);
-                                // The forced return: the zone hands the screen
-                                // back first — its rows are erased and the
-                                // record's tail stands as the log — then the
-                                // shipped cancel flow paints the notice and
-                                // the prompt.
-                                zone_disarm();
-                                // Take the bottom rows back from the indicator
-                                // before printing over them.
-                                lock_indicator(&state.indicator).suspend();
-                                raw_eprintln(
-                                    true,
-                                    &state.theme.err(Role::Info, "[info] cancelled by user"),
-                                );
-                                prompt_state = PromptState::Ready;
-                                renderer.reset();
-                                render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                            }
-                            // The editing keys: handled below by the shared
-                            // `handle_key` dispatch. Everything else (the
-                            // mouse already served above) falls through with
-                            // `continue` after the shared dispatch repaints
-                            // the span. Enter never reaches it mid-turn: the
-                            // dispatch's Enter arm consumes the buffer
-                            // (`submit()` takes the line), and a refusal after
-                            // that would drop the text the user must keep
-                            // through the turn (R7.3, R7.5) — the key is
-                            // dropped here instead, the ⏎-glyph fn+Enter
-                            // shape included, so the line and its caret
-                            // stand exactly as they were.
-                            else if pending_edit_dispatch_key(&key_event) {
-                                if let Some(action) =
-                                    handle_key(key_event, &mut input_state, &history_snapshot)
-                                {
-                                    match action {
-                                        // The submit is barred mid-turn before
-                                        // the dispatch: Enter never reaches
-                                        // `handle_key` here, so its consuming
-                                        // `submit()` never runs. The remaining
-                                        // actions repaint the span as the
-                                        // shipped flow does.
-                                        KeyAction::ClearLine | KeyAction::Continue => {
-                                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                                        }
-                                        KeyAction::Eof => {
-                                            // EOF mid-turn keeps its shipped
-                                            // meaning? No: during Pending the
-                                            // session is still working, and
-                                            // the cancel keys above are the
-                                            // way to interrupt. Ignore the EOF
-                                            // key the same way the shipped
-                                            // loop ignored every key.
-                                        }
-                                        // Unreachable while Pending (Ctrl-C and
-                                        // Esc were served above, and this arm
-                                        // excludes Tab and Enter in every
-                                        // shape): the dispatch cannot produce
-                                        // it here.
-                                        KeyAction::Submit(line) => {
-                                            let _ = line;
-                                        }
+                                let stopping = shell_run.as_ref().map(|run| run.is_stopping());
+                                if cancel_target(stopping, false) == CancelTarget::Shell {
+                                    if let Some(run) = shell_run.as_ref() {
+                                        run.cancel();
                                     }
+                                    raw_eprintln(
+                                        true,
+                                        &state.theme.err(Role::Info, "[info] cancelled by user"),
+                                    );
                                 }
                             }
                             continue;
                         }
-                        let is_awaiting_approval = prompt_state.is_awaiting_approval();
-
-                        // Esc at the approval prompt denies the pending tool and
-                        // cancels the turn (Ctrl-C keeps its exit meaning there).
-                        if is_awaiting_approval
-                            && key_event.code == KeyCode::Esc
-                            && key_event.kind != crossterm::event::KeyEventKind::Release
-                        {
-                            let prev = std::mem::replace(&mut prompt_state, PromptState::Ready);
-                            if let PromptState::AwaitingApproval(resp_tx) = prev {
-                                let _ = resp_tx.send(false);
-                            }
-                            begin_cancel(&state.cancel, &state.suppress, &state.turn_in_flight);
-                            // The deny ends the turn's run display: the zone
-                            // hands the screen back before the notice prints.
-                            zone_disarm();
-                            lock_indicator(&state.indicator).suspend();
-                            renderer.clear_block(&mut stdout, false);
-                            raw_eprintln(
-                                true,
-                                &state.theme.err(Role::Info, "[info] cancelled by user"),
-                            );
-                            // The stowed mid-turn buffer comes back with the
-                            // denial (R7.6): the text typed while the turn ran
-                            // was never ours to drop.
-                            input_state = stowed_input
-                                .take()
-                                .unwrap_or_default();
-                            renderer.reset();
-                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                            continue;
-                        }
-
                         // Tab completes the slash command being typed. Handled
                         // here rather than in `handle_key` because it needs the
                         // custom-command list, which lives behind an async lock.
@@ -2274,142 +2316,199 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                             continue;
                         }
 
-                        if let Some(action) = handle_key(key_event, &mut input_state, &history_snapshot) {
-                            match action {
-                                KeyAction::Submit(line) => {
-                                    let trimmed = line.trim().to_string();
-
-                                    if is_awaiting_approval {
-                                        // Approval response: y/N
-                                        let approved = is_approval_affirmative(&trimmed);
-                                        let prev = std::mem::replace(&mut prompt_state, PromptState::Pending);
-                                        if let PromptState::AwaitingApproval(resp_tx) = prev {
-                                            let _ = resp_tx.send(approved);
-                                        }
-                                        // The answer returns the REPL to the
-                                        // running state: the approval span
-                                        // retires and the next beat takes
-                                        // the screen's bottom row back for
-                                        // the clock.
-                                        zone_span_retire();
-                                        // The stowed mid-turn buffer comes back
-                                        // for the prompt's return (R7.6), fresh
-                                        // under the y/N answer the user gave.
-                                        input_state = stowed_input
-                                            .take()
-                                            .unwrap_or_default();
-                                        // Drain stale idle notifications
-                                        while agent_idle_rx.try_recv().is_ok() {}
-                                        // Echo the approval response, then move to next line
-                                        renderer.finish_line(&mut stdout, &state.theme, Role::Confirm, APPROVAL_PROMPT, &line);
-                                        // The turn continues: hand the bottom
-                                        // rows back to the indicator.
-                                        lock_indicator(&state.indicator).resume();
-                                        continue;
-                                    }
-
-                                    // Echo the submitted line, then move to next line
-                                    // The echo's hold: what the surrender freed
-                                    // above the prompt row net of the echo. A
-                                    // repaint with no turn starting hands it to
-                                    // `reset_holding` so the prompt keeps its row.
-                                    let echo_hold = renderer.finish_line(&mut stdout, &state.theme, prompt_line_role(&line, state.shell.enabled), PROMPT, &line);
-
-                                    // Only a line typed here can be a shell
-                                    // command: a peer's prompt never reaches
-                                    // this classification.
-                                    let classified = crate::shell::classify_line(&trimmed, state.shell.enabled);
-                                    if let crate::shell::Line::Shell(cmd) = classified {
-                                        push_history(&state, &trimmed).await;
-                                        raw_println(true, &state.theme.out(Role::ToolName, &format!("$ {cmd}")));
-                                        shell_run = Some(crate::shell::ShellRun::spawn(cmd, &state.shell));
-                                        prompt_state = PromptState::Shell;
-                                        continue;
-                                    }
-                                    if matches!(classified, crate::shell::Line::ShellUsage) {
-                                        raw_eprintln(true, &state.theme.err(Role::Info, "usage: !<command>  (runs it in the shell)"));
-                                        renderer.reset_holding(echo_hold);
-                                        render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                                        continue;
-                                    }
-
-                                    if let Some(rest) = trimmed.strip_prefix('/') {
-                                        match handle_repl_command(rest, &input_tx, &state, true).await {
-                                            CommandResult::Quit => {
-                                                exit_loop = true;
-                                                break;
-                                            }
-                                            CommandResult::SubmittedPrompt => {
-                                                while agent_idle_rx.try_recv().is_ok() {}
-                                                prompt_state = PromptState::Pending;
-                                                // A command's turn runs too: the zone
-                                                // takes the live screen the same way
-                                                // a typed prompt's does.
-                                                zone_arm(&state);
-                                                render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                                            }
-                                            CommandResult::Continue => {
-                                                // Redraw prompt after command
-                                                renderer.reset_holding(echo_hold);
-                                                render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                                            }
-                                            // The ask runs on its own task; the
-                                            // dedicated select arm below prints the
-                                            // outcome when it arrives. No turn
-                                            // starts and the prompt stays Ready, so
-                                            // the prompt (and the peers' band that
-                                            // `finish_line` surrendered with it)
-                                            // repaints now, below the echo and the
-                                            // `[send] asked …` line, exactly like
-                                            // `Continue` — left to the idle beat,
-                                            // the band and the prompt were gone for
-                                            // up to a beat (~1.05 s).
-                                            CommandResult::SpawnedAsk(run) => {
-                                                pending_asks.push(run);
-                                                renderer.reset_holding(echo_hold);
-                                                render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    if trimmed.is_empty() {
-                                        // Blank line: just redraw prompt
-                                        renderer.reset_holding(echo_hold);
-                                        render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
-                                        continue;
-                                    }
-
-                                    // Save to history (persistent + in-memory, skip consecutive duplicates)
+                        // Enter on a line of the user's own (the approval's
+                        // answer is read further down). The line is routed
+                        // before it is taken off the editor, so one that is
+                        // refused stays typed.
+                        if !prompt_state.is_awaiting_approval()
+                            && is_prompt_enter_event(&key_event)
+                        {
+                            // A bare Enter touches nothing, in every state.
+                            if input_state.line.is_empty() {
+                                continue;
+                            }
+                            let customs: Vec<String> = state
+                                .commands
+                                .read()
+                                .await
+                                .iter()
+                                .map(|c| c.name.clone())
+                                .collect();
+                            let class = classify_submission(
+                                &input_state.line,
+                                state.shell.enabled,
+                                &customs,
+                            );
+                            let busy = prompt_state.is_pending()
+                                || turn_holds_the_order(&state)
+                                || !queue.is_empty();
+                            match route_submission(class, busy, shell_run.is_some()) {
+                                Route::Ignore => {}
+                                Route::RefuseShell => {
+                                    view!()
+                                        .notice(
+                                            Role::Info,
+                                            "[shell] a command is still running (Esc stops it)",
+                                        )
+                                        .await;
+                                }
+                                Route::Queue => {
+                                    let line = input_state.submit().trim().to_string();
+                                    push_history(&state, &line).await;
+                                    let queued =
+                                        queued_notice(&line, PromptRenderer::terminal_width());
+                                    queue.push(line);
+                                    view!().notice(Role::Info, &queued).await;
+                                }
+                                Route::Cancel => {
+                                    let line = input_state.submit();
+                                    push_history(&state, line.trim()).await;
+                                    renderer.finish_line(
+                                        &mut stdout,
+                                        &state.theme,
+                                        Role::PromptSymbol,
+                                        PROMPT,
+                                        &line,
+                                    );
+                                    request_cancel(
+                                        view!(),
+                                        &mut prompt_state,
+                                        &mut queue,
+                                        &own_turns,
+                                        shell_run.as_ref(),
+                                    )
+                                    .await;
+                                }
+                                Route::Run => {
+                                    let line = input_state.submit();
+                                    if submit_line(view!(), work!(), &line, true).await
+                                        == Flow::Exit
                                     {
-                                        let last_line = state.history.read().await.last().cloned();
-                                        append_history(&state.history_path, &trimmed, last_line.as_deref());
-                                    }
-                                    {
-                                        let mut h = state.history.write().await;
-                                        if h.last().map(|last| last == &trimmed).unwrap_or(false) {
-                                            // Skip consecutive duplicate
-                                        } else {
-                                            h.push(trimmed.clone());
-                                            let len = h.len();
-                                            if len > HISTORY_LIMIT {
-                                                h.drain(..len - HISTORY_LIMIT);
-                                            }
-                                        }
-                                    }
-
-                                    if input_tx.send(AgentInput::UserPrompt(trimmed)).await.is_err() {
                                         exit_loop = true;
                                         break;
                                     }
-                                    // Discard stale idle notifications from past peer prompts, then enter Pending
+                                }
+                            }
+                            continue;
+                        }
+
+                        // During Pending the editing buffer keeps working
+                        // (R7.2): characters, pastes, backspaces and the rest
+                        // edit the line and its caret live, and the prompt
+                        // span repaints per edit. Enter and Tab were served
+                        // above; ESC and Ctrl-C cancel.
+                        if prompt_state.is_pending() {
+                            if is_cancel_key(&key_event) {
+                                request_cancel(
+                                    view!(),
+                                    &mut prompt_state,
+                                    &mut queue,
+                                    &own_turns,
+                                    shell_run.as_ref(),
+                                )
+                                .await;
+                            }
+                            // The editing keys: handled by the shared
+                            // `handle_key` dispatch, and the span repaints.
+                            else if pending_edit_dispatch_key(&key_event) {
+                                if let Some(action) =
+                                    handle_key(key_event, &mut input_state, &history_snapshot)
+                                {
+                                    match action {
+                                        KeyAction::ClearLine | KeyAction::Continue => {
+                                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                                        }
+                                        KeyAction::Eof => {
+                                            // EOF mid-turn keeps its shipped
+                                            // meaning? No: during Pending the
+                                            // session is still working, and
+                                            // the cancel keys above are the
+                                            // way to interrupt. Ignore the EOF
+                                            // key the same way the shipped
+                                            // loop ignored every key.
+                                        }
+                                        // Enter was served above, in every
+                                        // shape: the dispatch cannot produce
+                                        // it here.
+                                        KeyAction::Submit(_) => {}
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let is_awaiting_approval = prompt_state.is_awaiting_approval();
+
+                        // Esc at the approval prompt denies the pending tool and
+                        // cancels the turn (Ctrl-C keeps its exit meaning there).
+                        if is_awaiting_approval
+                            && key_event.code == KeyCode::Esc
+                            && key_event.kind != crossterm::event::KeyEventKind::Release
+                        {
+                            let prev = std::mem::replace(&mut prompt_state, PromptState::Ready);
+                            if let PromptState::AwaitingApproval(resp_tx) = prev {
+                                let _ = resp_tx.send(false);
+                            }
+                            // The stowed mid-turn buffer comes back with the
+                            // denial (R7.6): the text typed while the turn ran
+                            // was never ours to drop.
+                            input_state = stowed_input
+                                .take()
+                                .unwrap_or_default();
+                            cancel_turn(
+                                view!(),
+                                &mut prompt_state,
+                                &mut queue,
+                                &own_turns,
+                                shell_run.is_some(),
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if let Some(action) = handle_key(key_event, &mut input_state, &history_snapshot) {
+                            match action {
+                                // Only the approval's answer gets here: Enter
+                                // on any other line was served above.
+                                KeyAction::Submit(line) => {
+                                    // Approval response: y/N
+                                    let approved = is_approval_affirmative(line.trim());
+                                    // Drain stale idle notifications, before the
+                                    // answer lets the turn go on.
                                     while agent_idle_rx.try_recv().is_ok() {}
-                                    prompt_state = PromptState::Pending;
-                                    // The four-region standing shape: the zone
-                                    // takes the live screen and the prompt
-                                    // re-paints as the pinned span above the beat's
-                                    // rows.
-                                    zone_arm(&state);
-                                    render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                                    let prev = std::mem::replace(&mut prompt_state, PromptState::Pending);
+                                    let answered = match prev {
+                                        PromptState::AwaitingApproval(resp_tx) => {
+                                            resp_tx.send(approved).is_ok()
+                                        }
+                                        _ => false,
+                                    };
+                                    // The answer returns the REPL to the
+                                    // running state: the approval span
+                                    // retires and the next beat takes
+                                    // the screen's bottom row back for
+                                    // the clock.
+                                    zone_span_retire();
+                                    // The stowed mid-turn buffer comes back
+                                    // for the prompt's return (R7.6), fresh
+                                    // under the y/N answer the user gave.
+                                    input_state = stowed_input
+                                        .take()
+                                        .unwrap_or_default();
+                                    // Echo the approval response, then move to next line
+                                    renderer.finish_line(&mut stdout, &state.theme, Role::Confirm, APPROVAL_PROMPT, &line);
+                                    if !answered && own_turns.all_ended(&state.turns) {
+                                        // The turn that asked is gone: no end
+                                        // of it will come to wait for.
+                                        prompt_state = resting_state(shell_run.is_some());
+                                    }
+                                    // The turn continues: hand the bottom
+                                    // rows back to the indicator.
+                                    lock_indicator(&state.indicator).resume();
+                                    // Enter works on that buffer again, so it
+                                    // has to be visible.
+                                    if zone_armed() || prompt_state.is_ready() {
+                                        view!().paint().await;
+                                    }
                                 }
                                 KeyAction::ClearLine => {
                                     // Redraw prompt with cleared state
@@ -2468,7 +2567,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                         prompt_state.is_awaiting_approval(),
                     )
                     .await;
-                } else if scroll_dirty && !prompt_state.is_pending() {
+                } else if scroll_dirty && !prompt_state.is_shell() {
                     // Back on the live screen: put the prompt back where it was.
                     render_prompt(
                         &mut overlay,
@@ -2624,9 +2723,86 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                     }
                 }
             }
+            // A `!` command is running: print what it produces as it arrives,
+            // so a long command shows progress and every line lands in the
+            // scrollback like any other output. The last arm on purpose: the
+            // select is biased, and a command that prints without a pause must
+            // not keep the keys above from being read.
+            produced = async {
+                match shell_run.as_mut() {
+                    Some(run) => run.next().await,
+                    None => std::future::pending::<Option<crate::shell::ShellLine>>().await,
+                }
+            }, if shell_run.is_some() => {
+                use crate::shell::{ShellLine, ShellStatus};
+                match produced {
+                    // The command's own output is printed unstyled: it is not
+                    // agent-cli's text to colour.
+                    Some(ShellLine::Out(l)) => raw_println(true, &l),
+                    Some(ShellLine::Err(l)) => raw_eprintln(true, &l),
+                    Some(ShellLine::End(status)) => {
+                        let run = shell_run.take().expect("a run was in progress");
+                        match &status {
+                            ShellStatus::Exited(0) => {}
+                            ShellStatus::Exited(code) => raw_eprintln(
+                                true,
+                                &state.theme.err(Role::Failure, &format!("[shell] exit {code}")),
+                            ),
+                            ShellStatus::TimedOut { after_ms } => raw_eprintln(
+                                true,
+                                &state.theme.err(
+                                    Role::Failure,
+                                    &format!("[shell] timed out after {after_ms} ms"),
+                                ),
+                            ),
+                            // The cancel path already printed `[info] cancelled by user`.
+                            ShellStatus::Cancelled => {}
+                            ShellStatus::Failed(e) => raw_eprintln(
+                                true,
+                                &state.theme.err(Role::Failure, &format!("[shell] {e}")),
+                            ),
+                        }
+                        let outcome = run.finish(status);
+                        if state.shell.context {
+                            let _ = agent_tx.send(AgentInput::Context {
+                                text: crate::shell::context_message(&outcome),
+                                source: crate::agent::ContextSource::Shell {
+                                    command: outcome.command.clone(),
+                                    status: outcome.status.describe(),
+                                },
+                            });
+                        }
+                        // Beside a turn, or while an approval is asked for, the
+                        // state is theirs; only the shell state is ours to leave.
+                        if prompt_state.is_shell() {
+                            prompt_state = PromptState::Ready;
+                            renderer.reset();
+                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                        }
+                    }
+                    // The runner ended without a terminal line (its task was
+                    // dropped): give the prompt back rather than hanging.
+                    None => {
+                        shell_run = None;
+                        if prompt_state.is_shell() {
+                            prompt_state = PromptState::Ready;
+                            renderer.reset();
+                            render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                        }
+                    }
+                }
+            }
         }
     }
 
+    // Leaving gives the turn up, and with it a hand-over that is not complete.
+    if hand_over.in_progress() {
+        cancel_running(&state, &own_turns);
+        if let Some(mut child) = hand_over.close(&state.hand_over.slot).await {
+            // It has no work to lose, so a frozen one is killed rather than left.
+            child.end_within(Duration::from_secs(2)).await;
+        }
+    }
     // When exiting AwaitingApproval via the shutdown route, send false (deny) to the
     // agent's oneshot::Receiver to avoid leaving it dangling.
     if let PromptState::AwaitingApproval(resp_tx) =
@@ -2648,6 +2824,15 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
         })
         .await;
     }
+    // `/stop kid` followed by `/quit`: a command still waiting gets a moment to
+    // reach the other process and report.
+    let mut reports = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(done) = jobs.join_next().await {
+            reports.extend(done.ok());
+        }
+    })
+    .await;
     // Give the live screen back before tearing the prompt down, so the session
     // never ends on the alternate screen. The zone — still armed when the last
     // turn is drained under a shutdown — lets go first, so the leave writes on
@@ -2657,6 +2842,9 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
     // Ensure the prompt block (possibly wrapped) is cleaned up before exit
     lock_indicator(&state.indicator).suspend();
     renderer.clear_block(&mut stdout, false);
+    for report in &reports {
+        report.print(true);
+    }
     let _ = shutdown_tx.send(true);
     // _raw_guard dropped here: terminal mode restored
 }
@@ -3070,6 +3258,8 @@ mod tests {
             display_indicator: Arc::new(std::sync::Mutex::new(StatusIndicator::disabled())),
             display_suppress: Arc::new(AtomicUsize::new(0)),
             display_turn_flag: Arc::new(AtomicBool::new(false)),
+            turns: Arc::new(TurnProgress::default()),
+            cancel: Arc::default(),
             turn_in_flight_tx: watch::channel(false).0,
             notice_tx: None,
             show_thinking: ShowThinkingMode::Hidden,
@@ -3093,6 +3283,198 @@ mod tests {
             delivered += 1;
         }
         assert_eq!(delivered, 8, "eight unwatched terminals fit; the rest drop");
+    }
+
+    /// Everything `run_display_task` needs, wired to channels a test holds.
+    struct DisplayRig {
+        event_tx: mpsc::Sender<AgentEvent>,
+        idle_rx: mpsc::Receiver<()>,
+        turns: Arc<TurnProgress>,
+        suppress: Arc<AtomicUsize>,
+        cancel: Arc<CancelToken>,
+        turn_rx: watch::Receiver<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn display_rig() -> DisplayRig {
+        let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(64);
+        let (agent_idle_tx, idle_rx) = mpsc::channel::<()>(8);
+        let (turn_in_flight_tx, turn_rx) = watch::channel(false);
+        let turns = Arc::new(TurnProgress::default());
+        let suppress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::<CancelToken>::default();
+        let task = tokio::spawn(run_display_task(DisplayTaskArgs {
+            event_rx,
+            agent_idle_tx,
+            display_indicator: Arc::new(std::sync::Mutex::new(StatusIndicator::disabled())),
+            display_suppress: suppress.clone(),
+            display_turn_flag: Arc::new(AtomicBool::new(false)),
+            turns: turns.clone(),
+            cancel: cancel.clone(),
+            turn_in_flight_tx,
+            notice_tx: None,
+            show_thinking: ShowThinkingMode::Hidden,
+            theme: Theme::plain(),
+            progress_enabled: false,
+            show_tool_results: true,
+            has_tty: false,
+        }));
+        DisplayRig {
+            event_tx,
+            idle_rx,
+            turns,
+            suppress,
+            cancel,
+            turn_rx,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_releases_the_prompt_exactly_once() {
+        let mut rig = display_rig();
+        let error = || AgentEvent::Error {
+            message: "refused".into(),
+        };
+        // A stream may report more than one error; the end is still one.
+        for ev in [AgentEvent::TurnStart, error(), error()] {
+            rig.event_tx.send(ev).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rig.idle_rx.try_recv().is_err(), "an error is not the end");
+        assert!(!rig.turns.own_ended(1));
+        rig.event_tx.send(AgentEvent::Done).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rig.idle_rx.recv())
+            .await
+            .expect("the end releases the prompt")
+            .expect("the display task runs");
+        // If the agent goes away, the closed channel is the release.
+        drop(rig.event_tx);
+        let after = tokio::time::timeout(Duration::from_secs(5), rig.idle_rx.recv())
+            .await
+            .expect("no wait outlives the agent");
+        assert_eq!(after, None, "no second notification for the failed turn");
+        rig.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_peers_turn_and_a_cancelled_one_are_counted_for_what_they_are() {
+        let mut rig = display_rig();
+        let mut own = OwnTurns::default();
+        own.submit();
+        // A peer's turn runs before the submitted one.
+        for ev in [
+            AgentEvent::PeerTurn,
+            AgentEvent::TurnStart,
+            AgentEvent::Done,
+        ] {
+            rig.event_tx.send(ev).await.unwrap();
+        }
+        rig.idle_rx.recv().await.unwrap();
+        assert!(!own.all_ended(&rig.turns), "that was the peer's");
+        for ev in [AgentEvent::TurnStart, AgentEvent::Done] {
+            rig.event_tx.send(ev).await.unwrap();
+        }
+        rig.idle_rx.recv().await.unwrap();
+        assert!(own.all_ended(&rig.turns));
+
+        // A turn cancelled while it runs sends no notification, but it is
+        // counted, and the watch still tells the loop that it is over.
+        own.submit();
+        rig.event_tx.send(AgentEvent::TurnStart).await.unwrap();
+        rig.turn_rx.wait_for(|running| *running).await.unwrap();
+        rig.cancel.cancel_own(own.latest());
+        rig.event_tx.send(AgentEvent::Done).await.unwrap();
+        rig.turn_rx.wait_for(|running| !*running).await.unwrap();
+        assert!(rig.idle_rx.try_recv().is_err());
+        assert!(own.all_ended(&rig.turns));
+
+        // Another agent's turn is cancelled by the counter, once.
+        rig.event_tx.send(AgentEvent::PeerTurn).await.unwrap();
+        rig.event_tx.send(AgentEvent::TurnStart).await.unwrap();
+        rig.turn_rx.wait_for(|running| *running).await.unwrap();
+        assert!(rig.turns.peer_open());
+        rig.suppress.store(1, Ordering::SeqCst);
+        rig.event_tx.send(AgentEvent::Done).await.unwrap();
+        rig.turn_rx.wait_for(|running| !*running).await.unwrap();
+        assert!(rig.idle_rx.try_recv().is_err());
+        assert!(!rig.turns.peer_open());
+        assert_eq!(rig.suppress.load(Ordering::SeqCst), 0);
+        drop(rig.event_tx);
+        rig.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_cancelled_before_it_began_is_not_shown_and_the_next_ones_are() {
+        let mut rig = display_rig();
+        // Turns 1 and 2 were submitted and cancelled; 3 came after.
+        rig.cancel.cancel_own(2);
+        for _ in 0..2 {
+            for ev in [
+                AgentEvent::TurnStart,
+                AgentEvent::Info {
+                    message: "cancelled by user".into(),
+                },
+                AgentEvent::Done,
+            ] {
+                rig.event_tx.send(ev).await.unwrap();
+            }
+        }
+        // A peer's turn in between runs normally.
+        for ev in [
+            AgentEvent::PeerTurn,
+            AgentEvent::TurnStart,
+            AgentEvent::Done,
+        ] {
+            rig.event_tx.send(ev).await.unwrap();
+        }
+        rig.idle_rx.recv().await.unwrap();
+        assert!(rig.turns.own_ended(2) && !rig.turns.own_ended(3));
+        rig.event_tx.send(AgentEvent::TurnStart).await.unwrap();
+        rig.turn_rx.wait_for(|running| *running).await.unwrap();
+        assert!(!rig.turns.peer_open());
+        rig.event_tx.send(AgentEvent::Done).await.unwrap();
+        rig.idle_rx.recv().await.unwrap();
+        assert!(rig.turns.own_ended(3));
+        assert!(rig.idle_rx.try_recv().is_err(), "two ends, two notices");
+        drop(rig.event_tx);
+        rig.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn esc_cancels_what_was_submitted_and_only_what_is_on_screen_of_a_peer() {
+        let dir = TempDir::new().unwrap();
+        let state = build_state(dir.path());
+        let mut own = OwnTurns::default();
+        own.submit();
+        // Submitted, not begun: no flag is left behind for a later turn.
+        cancel_running(&state, &own);
+        assert!(state.cancel.own_cancelled(1) && !state.cancel.own_cancelled(2));
+        assert!(!state.cancel.is_cancelled());
+        assert_eq!(state.suppress.load(Ordering::SeqCst), 0);
+        // Another agent's turn is on the screen.
+        state.turns.turn_started(0);
+        state.turn_in_flight.store(true, Ordering::SeqCst);
+        assert!(turn_holds_the_order(&state));
+        cancel_running(&state, &own);
+        assert!(state.cancel.is_cancelled());
+        assert_eq!(state.suppress.load(Ordering::SeqCst), 1);
+        assert!(!turn_holds_the_order(&state));
+        // The user's own, cancelled or not.
+        state.turns.turn_started(1);
+        assert!(!turn_holds_the_order(&state));
+        state.turns.turn_started(2);
+        assert!(turn_holds_the_order(&state));
+    }
+
+    #[tokio::test]
+    async fn an_approval_nobody_waits_for_is_recognised() {
+        let (answer, waits) = oneshot::channel();
+        let asked = PromptState::AwaitingApproval(answer);
+        assert!(!asked.approval_withdrawn());
+        drop(waits);
+        assert!(asked.approval_withdrawn());
+        assert!(!PromptState::Pending.approval_withdrawn());
     }
 
     /// InputState unit tests (history navigation and draft preservation).
@@ -3245,6 +3627,17 @@ mod tests {
         assert_eq!(collapse_thinking_text("\n\n"), "...");
     }
 
+    fn test_hand_over_setup() -> HandOverSetup {
+        HandOverSetup {
+            turn_can_move: true,
+            launch_kind: "ollama".into(),
+            kind: "ollama".into(),
+            model: "mock".into(),
+            config: toml::from_str(crate::config::tests_default_config()).unwrap(),
+            slot: Arc::default(),
+        }
+    }
+
     fn build_state(dir: &Path) -> Arc<ReplState> {
         Arc::new(ReplState {
             id: AgentId::new(),
@@ -3264,6 +3657,8 @@ mod tests {
             cancel: Arc::new(CancelToken::default()),
             suppress: Arc::new(AtomicUsize::new(0)),
             turn_in_flight: Arc::new(AtomicBool::new(false)),
+            turns: Arc::new(TurnProgress::default()),
+            hand_over: test_hand_over_setup(),
             indicator: Arc::new(std::sync::Mutex::new(StatusIndicator::disabled())),
             commands_dir: dir.to_path_buf(),
             commands: RwLock::new(Vec::new()),
@@ -3306,6 +3701,8 @@ mod tests {
             cancel: Arc::new(CancelToken::default()),
             suppress: Arc::new(AtomicUsize::new(0)),
             turn_in_flight: Arc::new(AtomicBool::new(false)),
+            turns: Arc::new(TurnProgress::default()),
+            hand_over: test_hand_over_setup(),
             indicator,
             commands_dir: base.commands_dir.clone(),
             commands: RwLock::new(Vec::new()),
@@ -3997,9 +4394,8 @@ mod tests {
 
     #[test]
     fn pending_edit_dispatch_key_drops_enter_and_tab_and_releases() {
-        // Enter mid-turn must never reach the editor dispatch: its Enter arm
-        // consumes the buffer (`submit()`), and a refusal after that would
-        // drop the text the user keeps through the turn. Tab is served by the
+        // Enter mid-turn is routed before the editor dispatch, whose Enter arm
+        // consumes the buffer: a refused line has to stay. Tab is served by the
         // completion arm above; Release events are ignored everywhere.
         assert!(!pending_edit_dispatch_key(&key(KeyCode::Enter, false)));
         assert!(!pending_edit_dispatch_key(&key(KeyCode::Tab, false)));
@@ -4034,32 +4430,31 @@ mod tests {
     }
 
     #[test]
-    fn pending_enter_press_leaves_the_buffer_and_caret_untouched() {
-        // The defect this seam pins: with text on the line, an Enter press
-        // mid-turn must leave the buffer EXACTLY as it stood — the shipped
-        // dispatch consumed the buffer (`submit()`), so the refusing arm
-        // dropped the line ("入力中の文字が消える").
+    fn a_mid_turn_enter_takes_the_line_unless_it_is_refused() {
+        // Both Enter shapes are routed before the editor dispatch, so a line
+        // that is not accepted stays exactly as it was typed.
+        for enter in [
+            key(KeyCode::Enter, false),
+            key(KeyCode::Char('\u{23CE}'), false),
+        ] {
+            assert!(is_prompt_enter_event(&enter));
+            assert!(!pending_edit_dispatch_key(&enter));
+        }
+        let mid_turn = |line: &str, shell_running: bool| {
+            route_submission(classify_submission(line, true, &[]), true, shell_running)
+        };
+        assert_eq!(mid_turn("hi", false), Route::Queue);
+        assert_eq!(mid_turn("/tools", false), Route::Run);
+        assert_eq!(mid_turn("!ls", false), Route::Run);
+        // Refused or meaningless: the buffer is not taken.
+        assert_eq!(mid_turn("!ls", true), Route::RefuseShell);
+        assert_eq!(mid_turn("   ", false), Route::Ignore);
+        // An accepted line leaves an empty editor behind.
         let mut s = InputState::new();
         s.insert_char('h');
         s.insert_char('i');
-        let gate = pending_edit_dispatch_key(&key(KeyCode::Enter, false));
-        if gate {
-            let _ = handle_key(key(KeyCode::Enter, false), &mut s, &[]);
-        }
-        assert!(!gate, "Enter mid-turn must be dropped before the dispatch");
-        // The ⏎-glyph fn+Enter shape is barred identically: the gate treats
-        // it as Enter mid-turn, so the buffer it protects never sees the
-        // dispatch's Char insert either.
-        let glyph = key(KeyCode::Char('\u{23CE}'), false);
-        let glyph_gate = pending_edit_dispatch_key(&glyph);
-        if glyph_gate {
-            let _ = handle_key(glyph, &mut s, &[]);
-        }
-        assert!(!glyph_gate);
-        assert_eq!(s.line, "hi");
-        assert_eq!(s.cursor, 2);
-        assert_eq!(s.history_index, None);
-        assert_eq!(s.saved_draft, None);
+        assert_eq!(s.submit(), "hi");
+        assert_eq!((s.line.as_str(), s.cursor), ("", 0));
     }
 
     // --- The prompt's Enter classification (plain key / fn+Enter ⏎ glyph) ---
@@ -4069,8 +4464,7 @@ mod tests {
         // `KeyEvent::new` carries kind Press: the keyboard's own Enter shape.
         assert!(is_prompt_enter_event(&key(KeyCode::Enter, false)));
         // A Shift+Enter press is still the Enter key: the gate names the
-        // key, not the modifiers (mid-turn the gate bars it like Enter; at
-        // a ready prompt the dispatch submits, as Shift+Enter always did).
+        // key, not the modifiers: it submits, as Shift+Enter always did.
         assert!(is_prompt_enter_event(&KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::SHIFT
@@ -4151,21 +4545,6 @@ mod tests {
         assert!(handle_key(key(KeyCode::Char('\u{23CE}'), false), &mut empty, &[]).is_none());
         assert_eq!(empty.line, "");
         assert_eq!(empty.history_index, None);
-    }
-
-    #[test]
-    fn mid_turn_gate_refuses_the_fn_enter_glyph_like_enter() {
-        // Mid-turn the glyph shape is barred exactly like Enter: it never
-        // reaches the dispatch, so nothing is inserted and nothing submits
-        // (R7.3: the text the user keeps through the turn stands untouched).
-        let mut s = InputState::new();
-        s.insert_char('h');
-        s.insert_char('i');
-        let glyph = key(KeyCode::Char('\u{23CE}'), false);
-        assert!(is_prompt_enter_event(&glyph));
-        assert!(!pending_edit_dispatch_key(&glyph));
-        assert_eq!(s.line, "hi");
-        assert_eq!(s.cursor, 2);
     }
 
     // --- Forced return to the prompt (Esc during a turn) ---
@@ -4912,17 +5291,17 @@ mod tests {
         // `SpawnedAsk` stored the runner and painted nothing. Bound on the
         // shipped source (a live render sequence is not asserted: the zone
         // flag is process-global and parallel tests arm it).
-        let src = include_str!("mod.rs");
-        let dispatch = src
-            .find("match handle_repl_command(rest, &input_tx, &state, true).await {")
+        let submit = include_str!("submit.rs");
+        let dispatch = submit
+            .find("match run_repl_command(rest, work.agent_tx, state, true, record).await {")
             .expect("the raw loop's slash dispatch");
         let arm_body = |pat: &str| -> &str {
-            let start = dispatch + src[dispatch..].find(pat).expect("the dispatch arm");
+            let start = dispatch + submit[dispatch..].find(pat).expect("the dispatch arm");
             let end = start
-                + src[start..]
-                    .find("\n                                            }")
+                + submit[start..]
+                    .find("\n                }")
                     .expect("the arm's closing brace");
-            &src[start..end]
+            &submit[start..end]
         };
         let ask = arm_body("CommandResult::SpawnedAsk(run) => {");
         assert!(
@@ -4935,18 +5314,23 @@ mod tests {
             "a new ask never displaces one still pending"
         );
         assert!(
-            ask.contains("render_prompt("),
+            ask.contains("view.paint()"),
             "a spawned ask leaves the prompt Ready: the prompt and band repaint at once"
         );
         assert!(
-            !ask.contains("renderer.reset()") && !ask.contains("zone_arm("),
+            !ask.contains("renderer.reset()") && !ask.contains("enter_turn("),
             "no turn starts: no reset (finish_line already re-zeroed the region) and no zone arm"
         );
-        let cont = arm_body("CommandResult::Continue => {");
-        assert!(
-            cont.contains("render_prompt("),
-            "Continue repaints as shipped"
-        );
+        for pat in [
+            "CommandResult::Continue => {",
+            "CommandResult::Background(command) => {",
+        ] {
+            assert!(
+                arm_body(pat).contains("view.paint()"),
+                "{pat}: repaints at once too"
+            );
+        }
+        let src = include_str!("mod.rs");
         // The ask's outcome lands above the repainted band with the notice
         // pattern: clear (surrendering the spare rows — `surrender` runs
         // `clear_block(false)`), print, reset (holding the prompt's row),
@@ -5005,6 +5389,8 @@ mod tests {
             display_indicator: Arc::new(std::sync::Mutex::new(StatusIndicator::disabled())),
             display_suppress: Arc::new(AtomicUsize::new(0)),
             display_turn_flag: Arc::new(AtomicBool::new(false)),
+            turns: Arc::new(TurnProgress::default()),
+            cancel: Arc::default(),
             turn_in_flight_tx: watch::channel(false).0,
             notice_tx: Some(notice_tx),
             show_thinking: ShowThinkingMode::Hidden,
@@ -5626,29 +6012,43 @@ mod tests {
         // The submit echo: its hold reaches every repaint that starts no turn
         // (a slash command's `Continue` and `SpawnedAsk`, a blank line, the
         // `!` usage line), and not the paths whose turn arms the zone.
-        let submit = live
-            .find("let echo_hold = renderer.finish_line(")
+        let submit = include_str!("submit.rs");
+        let at = submit
+            .find("let echo_hold = view.renderer.finish_line(")
             .expect("the submit echo keeps its hold");
-        let dispatch =
-            &live[submit..submit + live[submit..].find("KeyAction::ClearLine =>").unwrap()];
+        let dispatch = &submit[at..at + submit[at..].find("\n}\n").unwrap()];
         for arm in [
             "CommandResult::Continue => {",
             "CommandResult::SpawnedAsk(run) => {",
+            "CommandResult::Background(command) => {",
             "// Blank line: just redraw prompt",
             "usage: !<command>",
+            "// Beside a turn the prompt stays available.",
         ] {
             let at = dispatch.find(arm).expect("the arm");
-            let render = at + dispatch[at..].find("render_prompt(").unwrap();
+            let render = at + dispatch[at..].find("view.paint()").unwrap();
             assert!(
-                dispatch[at..render].contains("renderer.reset_holding(echo_hold);"),
+                dispatch[at..render].contains("view.renderer.reset_holding(echo_hold);"),
                 "{arm}: the echo's hold"
             );
         }
-        for arm in ["CommandResult::SubmittedPrompt => {", "prompt_state = PromptState::Pending;\n                                    // The four-region"] {
+        for arm in [
+            "CommandResult::SubmittedPrompt => {",
+            "AgentInput::UserPrompt(text.to_string())",
+        ] {
             let at = dispatch.find(arm).expect("the turn arm");
-            let render = at + dispatch[at..].find("render_prompt(").unwrap();
-            assert!(!dispatch[at..render].contains("reset_holding"), "a turn drops the hold");
+            let turn = at + dispatch[at..].find("enter_turn(").unwrap();
+            assert!(
+                !dispatch[at..turn].contains("reset_holding"),
+                "a turn drops the hold"
+            );
         }
+        // The mid-turn and at-rest one-line notices share one path.
+        let notice = &submit[submit.find("async fn notice(").unwrap()..];
+        assert!(
+            notice[..450].contains("let hold = self.renderer.surrender(self.stdout);")
+                && notice[..450].contains("self.renderer.reset_holding(hold);")
+        );
         // The renderer half: the armed zone holds nothing, and the seam
         // counts what the raw print helpers put on the live screen.
         let prompt = include_str!("prompt.rs");
@@ -5657,7 +6057,7 @@ mod tests {
         let holding = &prompt[prompt.find("pub(super) fn reset_holding(").unwrap()..];
         assert!(holding[..300]
             .contains("if !zone_armed() {\n            self.hint_rows = anchor_hold("));
-        for helper in ["fn raw_println(", "fn raw_eprintln("] {
+        for helper in ["fn put_out_line(", "fn put_err_line("] {
             let at = live.find(helper).unwrap();
             let body = &live[at..at + live[at..].find("\n}\n").unwrap()];
             assert!(
@@ -6406,9 +6806,8 @@ mod tests {
     #[test]
     fn the_zone_disarm_plan_never_replays_below_the_painted_top() {
         // The handoff arithmetic: the replay budget is the span of rows
-        // between the painted top and the tail floor; a zone that painted
-        // nothing replays nothing (the degenerate arm), and a zone whose
-        // beats painted the whole screen replays every row but the prompt's.
+        // between the given top and the tail floor: none when the top is the
+        // bottom row, every row but the prompt's when it is the first.
         let degenerate = zone_disarm_plan(26, 25);
         assert_eq!(degenerate.tail_floor, 24);
         assert_eq!(degenerate.budget, 0);
@@ -6417,6 +6816,34 @@ mod tests {
         assert_eq!(zone_disarm_plan(26, 14).budget, 11);
         // A height too small to hold the prompt and a row above it replays nothing.
         assert_eq!(zone_disarm_plan(1, 0).budget, 0);
+    }
+
+    #[test]
+    fn a_turn_that_ends_before_a_beat_still_shows_what_it_printed() {
+        let _guard = crate::scroll::test_lock();
+        crate::scroll::uninstall();
+        // Without a record only the zone's own rows are cleared.
+        assert!(!zone_disarm_frame(80, 24, 23).contains(&zone_csi_clear_row(0)));
+
+        crate::scroll::install(200);
+        for line in ["banner", "> quick", "[answer]", "SHORT-ANSWER", "ok 0.0s"] {
+            crate::scroll::record_line(line);
+        }
+        let row = |n: u16, text: &str| format!("{}\x1b[2K{text}", zone_csi_move(0, n));
+        // 23 is where the arm puts the painted top: no beat has moved it. 21 is
+        // a beat that knew of two lines only.
+        for painted_top in [23, 21, 0] {
+            let frame = zone_disarm_frame(80, 24, painted_top);
+            for n in 0..=22 {
+                assert!(frame.contains(&zone_csi_clear_row(n)), "row {n} is stale");
+            }
+            // The whole record, ending above the prompt's row.
+            assert!(frame.contains(&row(18, "banner")), "{frame:?}");
+            assert!(frame.contains(&row(21, "SHORT-ANSWER")), "{frame:?}");
+            assert!(frame.contains(&row(22, "ok 0.0s")), "{frame:?}");
+            assert!(!frame.contains(&zone_csi_clear_row(23)));
+        }
+        crate::scroll::uninstall();
     }
 
     #[test]
@@ -7706,6 +8133,29 @@ mod tests {
             "history should contain /tools, got {:?}",
             hist
         );
+    }
+
+    #[tokio::test]
+    async fn a_queued_line_is_recorded_when_it_is_submitted_and_not_again() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("hello.md"), "Hello $ARGUMENTS").unwrap();
+        let state = build_state_with_commands(tmp.path()).await;
+        let (input_tx, _input_rx) = mpsc::unbounded_channel::<AgentInput>();
+        // Submitted during a turn, in this order.
+        for line in ["/hello world", "/clear", "next"] {
+            push_history(&state, line).await;
+        }
+        // Run later, off the queue.
+        for rest in ["hello world", "clear"] {
+            run_repl_command(rest, &input_tx, &state, true, false).await;
+        }
+        assert_eq!(
+            *state.history.read().await,
+            ["/hello world", "/clear", "next"]
+        );
+        // Typed at rest, the command records itself.
+        run_repl_command("clear", &input_tx, &state, true, true).await;
+        assert_eq!(state.history.read().await.len(), 4);
     }
 
     #[tokio::test]

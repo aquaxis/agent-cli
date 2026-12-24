@@ -146,6 +146,15 @@ pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Currently used model name.
     fn model(&self) -> &str;
+    /// Whether a turn in progress can move to another agent, and a request can
+    /// be dropped halfway: true when each request carries the whole
+    /// conversation and the tools run here. A backend that runs its own agent
+    /// loop or keeps the conversation in a session of its own holds work this
+    /// process cannot see, which is why the answer is no unless a backend says
+    /// otherwise.
+    fn turn_can_move(&self) -> bool {
+        false
+    }
     /// Return a streaming `ProviderEvent` from the given conversation history and tool definitions.
     async fn complete_stream(
         &self,
@@ -677,6 +686,10 @@ pub mod testing {
 
         fn model(&self) -> &str {
             &self.model
+        }
+
+        fn turn_can_move(&self) -> bool {
+            true
         }
 
         async fn complete_stream(

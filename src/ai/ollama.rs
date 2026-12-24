@@ -166,6 +166,10 @@ impl Provider for OllamaProvider {
         &self.model
     }
 
+    fn turn_can_move(&self) -> bool {
+        true
+    }
+
     async fn complete_stream(
         &self,
         messages: &[Message],

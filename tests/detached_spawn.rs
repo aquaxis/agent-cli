@@ -682,3 +682,75 @@ fn an_exit_when_idle_peer_leaves_by_itself_after_its_work() {
         "the log must record the quiet exit: {entries}"
     );
 }
+
+/// A sub-agent started for a hand-over (`/background`) has nobody to stop it
+/// when its parent disappears before giving it the work: it ends by itself.
+/// Once it has work it goes on without the parent.
+#[test]
+fn a_sub_agent_waiting_for_a_hand_over_ends_with_its_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg_path, registry_dir) = write_config(tmp.path());
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["spawn", "--name", "ho-parent"])
+        .output()
+        .expect("run spawn");
+    assert!(out.status.success(), "spawn failed");
+    let parent = find_entry(&registry_dir, "ho-parent").expect("registered");
+    let pid_of = |entry: &serde_json::Value| entry.get("pid").and_then(|p| p.as_u64()).unwrap();
+    let parent_id = parent.get("id").and_then(|i| i.as_str()).unwrap();
+
+    let start = |name: &str| {
+        let child = Command::new(bin())
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(["--await-hand-over", "serve", "--name", name])
+            .env("AGENT_CLI_ANCESTORS", parent_id)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run serve");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while find_entry(&registry_dir, name).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        (child, find_entry(&registry_dir, name).expect("registered"))
+    };
+    let (mut waiting, _) = start("ho-waiting");
+    let (mut working, entry) = start("ho-working");
+
+    let socket = entry.get("socket").and_then(|s| s.as_str()).unwrap();
+    let payload = format!(
+        r#"{{"kind":"prompt","from":"{parent_id}","from_name":"ho-parent","text":"go on","reply_to":null}}"#
+    );
+    let out = Command::new("bash")
+        .arg("-lc")
+        .arg(format!(
+            "printf '%s\\n' '{payload}' | timeout 10 nc -U -q1 {socket}"
+        ))
+        .output()
+        .expect("send over the socket");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""kind":"ack""#));
+
+    std::thread::sleep(Duration::from_millis(1200));
+    let waited = waiting.try_wait().unwrap().is_none();
+    unsafe {
+        libc::kill(pid_of(&parent) as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while waiting.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let ended = waiting.try_wait().unwrap().is_some();
+    let kept_on = working.try_wait().unwrap().is_none();
+    for child in [&mut waiting, &mut working] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    wait_until_gone(pid_of(&parent));
+    assert!(waited, "it waits as long as its parent runs");
+    assert!(ended, "it ends when its parent is gone");
+    assert!(kept_on, "work, once given, is finished without the parent");
+}
