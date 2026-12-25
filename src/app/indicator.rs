@@ -287,7 +287,7 @@ pub(super) struct Run {
 /// executed — the echoed question at first, then each `[tool-call]` line, which
 /// the display shortens to a single row while the indicator is on. The row is
 /// cut to one terminal row so it can never wrap, which keeps the erase
-/// (`MoveToColumn(0)` + `Clear(FromCursorDown)`) exact.
+/// ([`erase_below`]) exact.
 ///
 /// The block is painted only from column 0 of a fresh row: after streamed text
 /// has left the cursor mid-row there is no way to erase the block without
@@ -572,15 +572,22 @@ impl StatusIndicator {
 
     /// The status row for the scroll overlay, which pins it at the bottom of
     /// the screen while a turn runs. The block itself is suspended for as long
-    /// as the overlay owns the screen, so `tick` does nothing and the spinner
-    /// is advanced here instead.
-    pub(super) fn overlay_status_row(&mut self) -> Option<String> {
+    /// as the overlay owns the screen, so `tick` does nothing and
+    /// [`Self::overlay_advance`] moves the spinner instead.
+    pub(super) fn overlay_status_row(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        let run = self.run.as_mut()?;
-        run.frame = run.frame.wrapping_add(1);
         self.status_row()
+    }
+
+    /// One step of the spinners the scrolled screen carries: the running
+    /// turn's, or without one the peers' band's own clock.
+    pub(super) fn overlay_advance(&mut self) {
+        self.peer_clock_advance();
+        if self.enabled {
+            self.zone_advance_frame();
+        }
     }
 
     /// The armed zone's clock face: the styled rows the beat paints as the
@@ -721,16 +728,12 @@ impl StatusIndicator {
         if !self.painted {
             return;
         }
-        use crossterm::cursor::{MoveToColumn, MoveUp};
+        use crossterm::cursor::MoveUp;
         // The cursor sits on the last row of the block; go back to its first.
         if self.painted_rows > 1 {
             let _ = crossterm::queue!(self.out, MoveUp(self.painted_rows - 1));
         }
-        let _ = crossterm::queue!(
-            self.out,
-            MoveToColumn(0),
-            terminal::Clear(ClearType::FromCursorDown)
-        );
+        erase_below(&mut self.out);
         let _ = self.out.flush();
         self.painted = false;
         self.painted_rows = 0;

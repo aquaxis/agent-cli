@@ -18,6 +18,7 @@ pub(super) struct PromptRunParams<'a> {
 /// long parameter lists became small structs). `theme` colours the drawn
 /// block; `input` is the editing buffer the line is drawn from; the rest
 /// name the optional rows painted above it.
+#[derive(Clone, Copy)]
 pub(super) struct RenderParams<'a> {
     pub(super) theme: &'a Theme,
     pub(super) role: Role,
@@ -89,41 +90,111 @@ fn is_deceptive(c: char) -> bool {
             | '\u{E0000}'..='\u{E0FFF}')
 }
 
-/// Compute the rendered layout of a prompt + edit buffer for a terminal of the
-/// given width. Returns `(end_row, cursor_row, cursor_col)`, all measured in
-/// terminal cells relative to the top-left of the rendered block:
+/// Compute the rendered layout of `text` — the prompt and the edit buffer — for
+/// a terminal of the given width. Returns `(end_row, cursor_row, cursor_col)`,
+/// all measured in terminal cells relative to the top-left of the rendered block:
 ///
 /// - `end_row`: the physical row the cursor sits on after the whole content is
 ///   printed (accounting for the "phantom" last-column wrap, where a line that
 ///   exactly fills the width leaves the cursor on the same row rather than the
 ///   next one).
-/// - `cursor_row` / `cursor_col`: where the logical cursor should be placed.
+/// - `cursor_row` / `cursor_col`: where the logical cursor should be placed,
+///   which is where the next character goes. Behind a line that exactly fills
+///   its last row that is a row below `end_row`, and the painter has to make it.
 ///
-/// `prompt_cols` is the display width of the prompt prefix, `cursor_cols` the
-/// display width of the text before the cursor, and `total_cols` the display
-/// width of the prompt + entire line. `width` is the terminal width in columns
-/// (clamped to at least 1 by the caller).
-pub(super) fn layout_cursor(
-    prompt_cols: usize,
-    cursor_cols: usize,
-    total_cols: usize,
-    width: usize,
-) -> (usize, usize, usize) {
-    let w = width.max(1);
-    let cursor_abs = prompt_cols + cursor_cols;
-    // Physical row of the cursor after printing all content. When the content
-    // fills the final row exactly, the terminal keeps the cursor on that row
-    // (pending-wrap) instead of advancing, so subtract one in that case.
-    let end_row = if total_cols == 0 {
-        0
-    } else if total_cols.is_multiple_of(w) {
-        total_cols / w - 1
+/// `caret` is the display width of the text before the cursor, the prompt
+/// included. `width` is the terminal width in columns (clamped to at least 1).
+pub(super) fn layout_cursor(text: &str, caret: usize, width: usize) -> (usize, usize, usize) {
+    let starts = fold_starts(text, width);
+    let end_row = starts.len() - 1;
+    let total = crate::editor::str_display_width(text);
+    if caret >= total && total - starts[end_row] >= width.max(1) {
+        return (end_row, end_row + 1, 0);
+    }
+    let cursor_row = fold_row(&starts, caret);
+    (end_row, cursor_row, caret - starts[cursor_row])
+}
+
+/// Where the rows of `text` begin on a terminal `width` columns wide, in
+/// columns from its start. A wide character that does not fit at the end of a
+/// row goes to the next one whole, which plain division does not see.
+pub(super) fn fold_starts(text: &str, width: usize) -> Vec<usize> {
+    fold_cells(text, width, |w| [(w, w), (0, 0)])
+}
+
+/// [`fold_starts`] as tmux 3.6 folds a line when its width changes: there the
+/// second cell of a wide character counts as one more column, and may even
+/// begin a row.
+pub(super) fn fold_starts_tmux_3_6(text: &str, width: usize) -> Vec<usize> {
+    fold_cells(text, width, |w| match w {
+        2 => [(1, 2), (1, 1)],
+        w => [(w, w), (0, 0)],
+    })
+}
+
+/// The fold itself. `cells` gives, for a character of so many columns, its
+/// parts as (columns, room taken on the row).
+fn fold_cells(text: &str, width: usize, cells: fn(usize) -> [(usize, usize); 2]) -> Vec<usize> {
+    let (mut start, mut at, mut used) = (0, 0, 0);
+    let mut starts = vec![0];
+    for c in text.chars() {
+        for (columns, room) in cells(unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)) {
+            if used + room > width.max(1) && at > start {
+                (start, used) = (at, 0);
+                starts.push(start);
+            }
+            at += columns;
+            used += room;
+        }
+    }
+    starts
+}
+
+/// The row, of those that begin at `starts`, on which the column `at` stands.
+fn fold_row(starts: &[usize], at: usize) -> usize {
+    starts.iter().rposition(|&s| s <= at).unwrap_or(0)
+}
+
+/// What a terminal does to the lines on its screen when its width changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reflow {
+    /// Cuts them: every line keeps its rows.
+    Cut,
+    /// Folds them anew.
+    Fold,
+    /// Folds them, but counts wide characters wrongly ([`fold_starts_tmux_3_6`]).
+    FoldTmux36,
+}
+
+/// Which of them this terminal does, by its environment variables.
+///
+/// xterm and the Linux console cut. tmux and GNU screen fold, whatever they run
+/// in, and pass the variables of the terminal around them on, so theirs are
+/// asked first. Any other terminal is taken to fold, as most do: one that cuts
+/// and is not named here cannot be told apart.
+///
+/// The fault of tmux 3.6 came with that version and is gone after 3.6a. A
+/// terminal started from within tmux inherits its variables but not `TERM`; in
+/// doubt the plain fold is the safe answer, because it never counts more rows.
+pub(super) fn terminal_reflow(var: impl Fn(&str) -> Option<String>) -> Reflow {
+    let var = |name| var(name).unwrap_or_default();
+    let (tmux, screen, term) = (var("TMUX"), var("STY"), var("TERM"));
+    if tmux.is_empty() && screen.is_empty() {
+        return if !var("XTERM_VERSION").is_empty() || term == "linux" {
+            Reflow::Cut
+        } else {
+            Reflow::Fold
+        };
+    }
+    if screen.is_empty()
+        && (term.starts_with("tmux") || term.starts_with("screen"))
+        && var("TERM_PROGRAM") == "tmux"
+        && matches!(var("TERM_PROGRAM_VERSION").as_str(), "3.6" | "3.6a")
+    {
+        Reflow::FoldTmux36
     } else {
-        total_cols / w
-    };
-    let cursor_row = cursor_abs / w;
-    let cursor_col = cursor_abs % w;
-    (end_row, cursor_row, cursor_col)
+        Reflow::Fold
+    }
 }
 
 /// Stateful, wrap-aware renderer for the raw-mode prompt line.
@@ -169,6 +240,46 @@ pub(super) struct PromptRenderer {
     /// The registry reading the band is composed from between two readings.
     /// No wipe of the region touches it: it says nothing about the screen.
     pub(super) peer_reading: PeerReading,
+    /// The rest of what the last render painted, for [`Self::refold`]. `None`
+    /// once the block is wiped or its rows have been counted again.
+    pub(super) painted: Option<Painted>,
+    /// What the terminal does to the painted lines when its width changes.
+    pub(super) reflow: Reflow,
+}
+
+/// The lines of a painted block beside its [`PromptRenderer::peer_face`]. A
+/// terminal folds them anew when its width changes, so the rows counted at the
+/// paint hold for `width` only.
+#[derive(Clone)]
+pub(super) struct Painted {
+    pub(super) width: usize,
+    /// The elapsed row, the scroll marker and the candidate hint.
+    pub(super) above: Vec<String>,
+    /// The prompt and the edited line, as printed.
+    pub(super) text: String,
+    /// The caret's place in `text`, in columns from its start.
+    pub(super) caret: usize,
+    /// Columns of the one line of spaces that fills the spare rows; 0 when
+    /// each of them is an empty line of its own.
+    pub(super) blank: usize,
+    /// The last change of the width made the terminal narrower.
+    pub(super) narrowed: bool,
+}
+
+/// Erase from the cursor's row down and leave the cursor at its column 0.
+///
+/// The erase starts one column to the right: tmux takes one that starts in the
+/// screen's top left corner for a cleared screen and moves all of it into the
+/// scrollback, where every repaint would leave another copy of the block.
+pub(super) fn erase_below(out: &mut impl Write) {
+    use crossterm::cursor::MoveToColumn;
+    let _ = crossterm::queue!(
+        out,
+        terminal::Clear(ClearType::CurrentLine),
+        MoveToColumn(1),
+        terminal::Clear(ClearType::FromCursorDown),
+        MoveToColumn(0)
+    );
 }
 
 impl PromptRenderer {
@@ -180,6 +291,8 @@ impl PromptRenderer {
             spare_rows: 0,
             peer_face: Vec::new(),
             peer_reading: PeerReading::default(),
+            painted: None,
+            reflow: terminal_reflow(|name| std::env::var(name).ok()),
         }
     }
 
@@ -192,6 +305,59 @@ impl PromptRenderer {
         self.hint_rows = 0;
         self.spare_rows = 0;
         self.peer_face.clear();
+        self.painted = None;
+    }
+
+    /// [`Self::refold`] at the terminal's present size, asked for only when
+    /// there is something to count.
+    fn refold_now(&mut self) {
+        if self.painted.is_some() {
+            self.refold(Self::terminal_width(), terminal_height());
+        }
+    }
+
+    /// Count the rows of the last block as a terminal of this size shows them
+    /// now. A terminal that has become narrower has folded the painted lines
+    /// onto more rows, and one that has become wider has joined the wrapped
+    /// input again; an erase by the old counts would leave the block's top
+    /// standing, or cut into the log. At the width of the paint, and on a
+    /// terminal that does not fold, every count stays as it is.
+    ///
+    /// Rows that no longer fit on the screen are in the scrollback, out of
+    /// reach, so they are neither climbed nor kept as the anchor's.
+    ///
+    /// Returns the rows the text takes beyond those a repaint of it needs.
+    pub(super) fn refold(&mut self, width: usize, height: usize) -> u16 {
+        let Some(painted) = self.painted.take() else {
+            return 0;
+        };
+        if painted.width == width {
+            return 0;
+        }
+        let starts = match self.reflow {
+            Reflow::Cut => return 0,
+            Reflow::Fold => fold_starts,
+            Reflow::FoldTmux36 => fold_starts_tmux_3_6,
+        };
+        let rows =
+            |lines: &[String]| -> usize { lines.iter().map(|l| starts(l, width).len()).sum() };
+        let mut room = height.saturating_sub(1);
+        let mut fit = |rows: usize| {
+            let rows = rows.min(room);
+            room -= rows;
+            rows as u16
+        };
+        let caret = fit(fold_row(&starts(&painted.text, width), painted.caret));
+        self.hint_rows = fit(rows(&painted.above));
+        self.peer_rows = fit(rows(&self.peer_face));
+        let spare = match painted.blank {
+            0 => self.spare_rows.into(),
+            columns => starts(&" ".repeat(columns), width).len(),
+        };
+        self.spare_rows = fit(spare);
+        self.cursor_row = self.hint_rows + caret;
+        let text = |starts: fn(&str, usize) -> Vec<usize>| starts(&painted.text, width).len();
+        fit(text(starts).saturating_sub(text(fold_starts)))
     }
 
     /// Surrender the tracked region for an out-of-band print at rest (a
@@ -203,6 +369,7 @@ impl PromptRenderer {
     /// print did not refill into an anchor for the next render. Armed, the
     /// zone owns the screen: nothing was freed.
     pub(super) fn surrender(&mut self, stdout: &mut std::io::Stdout) -> Hold {
+        self.refold_now();
         let freed = if zone_armed() {
             0
         } else {
@@ -247,7 +414,7 @@ impl PromptRenderer {
     /// that surrender the region — a notice print, a submit echo, the
     /// shutdown — absorb them, so the next print lands directly below the log.
     pub(super) fn clear_block(&mut self, stdout: &mut impl Write, keep_spare: bool) {
-        use crossterm::cursor::{MoveToColumn, MoveUp};
+        use crossterm::cursor::MoveUp;
         // The armed zone: the beat owns the rows above the span and the
         // shared cursor is parked on the pinned prompt's caret — the
         // relative repair (MoveUp + clear downward) would cut into the wrong
@@ -259,17 +426,18 @@ impl PromptRenderer {
             self.hint_rows = 0;
             self.spare_rows = 0;
             self.peer_face.clear();
+            self.painted = None;
             return;
         }
+        self.refold_now();
         // The whole tracked region — plus the owned blank rows above it when
         // the caller surrenders them — climbed from the cursor. The erase
-        // (`Clear(FromCursorDown)` from the region top) covers the rest.
+        // (`erase_below` from the region top) covers the rest.
         let rows = clear_climb(keep_spare, self.peer_rows, self.cursor_row, self.spare_rows);
         if rows > 0 {
             let _ = stdout.execute(MoveUp(rows));
         }
-        let _ = stdout.execute(MoveToColumn(0));
-        let _ = stdout.execute(terminal::Clear(ClearType::FromCursorDown));
+        erase_below(stdout);
         self.cursor_row = 0;
         self.peer_rows = 0;
         self.hint_rows = 0;
@@ -350,13 +518,60 @@ impl PromptRenderer {
     ///
     /// The repaint reaches the terminal as one frame: the erase never shows.
     pub(super) fn render(&mut self, stdout: &mut std::io::Stdout, p: RenderParams) {
-        let mut frame = Vec::new();
-        self.compose(&mut frame, p);
+        let frame = self.compose_for(p, || (Self::terminal_width(), terminal_height()));
         put_frame(stdout, &frame);
+    }
+
+    /// The frame for the terminal's `size`, which is asked for once more when
+    /// the frame is ready. A window that widened in between has joined rows
+    /// that the frame would still climb, into the log; it is composed again.
+    /// A few times at most: a window can change without end.
+    pub(super) fn compose_for(
+        &mut self,
+        p: RenderParams,
+        mut size: impl FnMut() -> (usize, usize),
+    ) -> Vec<u8> {
+        let rows = (
+            self.cursor_row,
+            self.peer_rows,
+            self.hint_rows,
+            self.spare_rows,
+        );
+        let (face, painted) = (self.peer_face.clone(), self.painted.clone());
+        let mut now = size();
+        let mut tries = 3;
+        loop {
+            let mut frame = Vec::new();
+            self.compose_at(&mut frame, p, now.0, now.1);
+            tries -= 1;
+            let then = std::mem::replace(&mut now, size());
+            if now == then || tries == 0 {
+                return frame;
+            }
+            (
+                self.cursor_row,
+                self.peer_rows,
+                self.hint_rows,
+                self.spare_rows,
+            ) = rows;
+            self.peer_face.clone_from(&face);
+            self.painted.clone_from(&painted);
+        }
     }
 
     /// [`Self::render`] into `frame`, for the caller to send.
     pub(super) fn compose(&mut self, frame: &mut Vec<u8>, p: RenderParams) {
+        self.compose_at(frame, p, Self::terminal_width(), terminal_height());
+    }
+
+    /// [`Self::compose`] for a terminal of this size.
+    pub(super) fn compose_at(
+        &mut self,
+        frame: &mut Vec<u8>,
+        p: RenderParams,
+        width: usize,
+        height: usize,
+    ) {
         use crossterm::cursor::{MoveDown, MoveToColumn, MoveUp};
         use crossterm::style::Print;
 
@@ -370,7 +585,6 @@ impl PromptRenderer {
             run_row,
             marker,
         } = p;
-        let width = Self::terminal_width();
 
         // Measure the coming block before touching the screen: the render is
         // bottom-anchored against shrinkage, so the rows the block will place
@@ -384,8 +598,18 @@ impl PromptRenderer {
         // 1. Clear the previous block (handles multi-row renders + suggestion).
         // The erase covers the tracked region only — the spare rows above it
         // survive this step, because a growing block reuses them instead of
-        // painting over the log.
-        let old_above = self.peer_rows + self.hint_rows;
+        // painting over the log. All of it is counted at the present width.
+        let (joined, narrowed) = match &self.painted {
+            Some(last) if self.reflow == Reflow::FoldTmux36 => (
+                last.blank,
+                width < last.width || width == last.width && last.narrowed,
+            ),
+            _ => (0, false),
+        };
+        // Rows the terminal's fold gave the text and the repaint does not need
+        // count as rows above it, so that the prompt does not climb by them.
+        let surplus = self.refold(width, height);
+        let old_above = self.peer_rows + self.hint_rows + surplus;
         self.clear_block(frame, true);
         // Anchor against the block's shrinkage: the rows above the span
         // (peers, elapsed row, marker, hint) decide where the span's bottom
@@ -406,6 +630,30 @@ impl PromptRenderer {
         }
         self.spare_rows = spare_after_anchor(old_above, new_above, self.spare_rows);
         self.hint_rows = above_rows + sug_rows;
+        // Every row a narrower window adds to the screen pushes one into the
+        // scrollback, and only lines that join again bring it back when the
+        // window widens. On a terminal whose fold leaves spare rows behind
+        // they are therefore one line of spaces there, or each narrowing would
+        // leave more of them. Such a line is wiped whole before any of its rows
+        // serves again, because they would stay joined; one that still fits
+        // is left alone.
+        let blank = if narrowed {
+            width * usize::from(self.spare_rows)
+        } else {
+            0
+        };
+        if blank != joined {
+            if self.spare_rows > 0 {
+                let _ = frame.execute(MoveUp(self.spare_rows));
+            }
+            erase_below(frame);
+            if blank > 0 {
+                let _ = frame.execute(Print(" ".repeat(blank)));
+                let _ = frame.execute(Print("\r\n"));
+            } else if self.spare_rows > 0 {
+                let _ = frame.execute(MoveDown(self.spare_rows));
+            }
+        }
 
         // 2. Print the subagent status rows above the block's rows, oldest
         //    first (the painter works downward), so the newest stands on the
@@ -429,10 +677,12 @@ impl PromptRenderer {
         //     while a selection is made. It is never recorded here: only
         //     `finish_line` writes the transcript.
         let mut above_rows = 0u16;
+        let mut above = Vec::new();
         if let Some(run_row) = run_row {
             let _ = frame.execute(Print(theme.err(Role::Progress, run_row)));
             let _ = frame.execute(Print("\r\n"));
             above_rows += 1;
+            above.push(run_row.to_string());
         }
 
         // 2.6 The scroll marker: the row immediately above the block's
@@ -441,12 +691,11 @@ impl PromptRenderer {
         //     It is part of the tracked region now, so the fold at the end
         //     counts it and the next render's erase climbs past it.
         if let Some(marker) = marker {
-            let _ = frame.execute(Print(theme.out(
-                Role::Scrolled,
-                &crate::editor::truncate_display(marker, width.saturating_sub(1)),
-            )));
+            let marker = crate::editor::truncate_display(marker, width.saturating_sub(1));
+            let _ = frame.execute(Print(theme.out(Role::Scrolled, &marker)));
             let _ = frame.execute(Print("\r\n"));
             above_rows += 1;
+            above.push(marker);
         }
 
         // 3. Print the candidate hint first, on its own row above the prompt block.
@@ -459,6 +708,7 @@ impl PromptRenderer {
             // CR+LF is required in raw mode; this lands at column 0 of the
             // prompt row, one row below the hint.
             let _ = frame.execute(Print("\r\n"));
+            above.push(sug);
         }
 
         // 4. Print prompt + line; the terminal auto-wraps long content.
@@ -468,11 +718,9 @@ impl PromptRenderer {
         // 5. Compute the target cursor position within the prompt rows. The
         //    measurements are taken from the *plain* text: a style adds no
         //    printable column, but its escape sequence would be counted.
-        let prompt_cols = crate::editor::str_display_width(prompt);
-        let total_cols = prompt_cols + state.display_width();
-        let cursor_cols = state.display_cursor();
-        let (end_row, cursor_row, cursor_col) =
-            layout_cursor(prompt_cols, cursor_cols, total_cols, width);
+        let mut text = format!("{prompt}{}", state.line);
+        let caret = crate::editor::str_display_width(prompt) + state.display_cursor();
+        let (end_row, cursor_row, cursor_col) = layout_cursor(&text, caret, width);
 
         // 6. Move from the post-print position (end_row) to the cursor row.
         //    Both are relative to the prompt row, so the hint above does not
@@ -481,18 +729,29 @@ impl PromptRenderer {
             let _ = frame.execute(MoveUp((end_row - cursor_row) as u16));
         } else if cursor_row > end_row {
             // Cursor belongs on a fresh wrapped row past the printed content
-            // (cursor at the end of a line that exactly fills the width).
-            let _ = frame.execute(MoveDown((cursor_row - end_row) as u16));
+            // (cursor at the end of a line that exactly fills the width). A
+            // space makes that row: a move down would stop at the bottom of
+            // the screen, and the next erase would climb into the log.
+            let _ = frame.execute(Print(" "));
+            text.push(' ');
         }
         let _ = frame.execute(MoveToColumn(cursor_col as u16));
 
-        // 6. Remember where the cursor ended up for the next render, counting
+        // 7. Remember where the cursor ended up for the next render, counting
         //    the hint row so `clear_block` moves all the way back to the top
         //    of the tracked region (the peer rows included), plus the rows
         //    printed above the block — the running turn's elapsed row and the
         //    scroll marker — so the next erase climbs past them and neither
         //    leaves a stale row behind.
         self.cursor_row = above_rows + sug_rows + cursor_row as u16;
+        self.painted = Some(Painted {
+            width,
+            above,
+            text,
+            caret,
+            blank,
+            narrowed,
+        });
     }
 }
 
@@ -645,8 +904,7 @@ pub(super) fn printed_rows(msg: &str, width: usize) -> Option<u16> {
         if seg.chars().any(|c| c.is_control()) {
             return None;
         }
-        let cols = crate::editor::str_display_width(seg);
-        rows += cols.div_ceil(width).max(1) as u32;
+        rows += fold_starts(seg, width).len() as u32;
     }
     u16::try_from(rows).ok()
 }

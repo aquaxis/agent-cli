@@ -208,12 +208,6 @@ impl InputState {
         str_display_width(&self.line[..self.cursor])
     }
 
-    /// Compute the total display width (number of terminal columns) of the
-    /// entire line content.
-    pub fn display_width(&self) -> usize {
-        str_display_width(&self.line)
-    }
-
     /// Navigate up (older) in the history. Saves the current line as a draft
     /// if this is the first ↑ press. Replaces the line with the history entry.
     pub fn navigate_up(&mut self, history: &[String]) {
@@ -661,14 +655,14 @@ mod tests {
     fn display_width_ascii() {
         let mut s = InputState::new();
         s.line = "abc".to_string();
-        assert_eq!(s.display_width(), 3);
+        assert_eq!(str_display_width(&s.line), 3);
     }
 
     #[test]
     fn display_width_cjk() {
         let mut s = InputState::new();
         s.line = "あい".to_string();
-        assert_eq!(s.display_width(), 4); // 2 chars × 2 columns each
+        assert_eq!(str_display_width(&s.line), 4); // 2 chars × 2 columns each
     }
 
     #[test]
@@ -685,6 +679,6 @@ mod tests {
         let mut s = InputState::new();
         s.line = "ab漢字cd".to_string();
         // a,b = 2 ; 漢,字 = 4 ; c,d = 2 => 8
-        assert_eq!(s.display_width(), 8);
+        assert_eq!(str_display_width(&s.line), 8);
     }
 }

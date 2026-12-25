@@ -2,6 +2,16 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.73.0]
+
+### Fixed
+
+- **No sub-agent status row is left behind when the window is made narrower.** Lines that no longer fitted were folded by the terminal, and the redraw erased too few rows. The spinner now pauses for 0.3 s after a change of the window size, and a few blank rows can appear above the status rows. Known limit: when the window changes at the very moment the screen is redrawn, for example while you type, a stale row can still remain or one to three of the newest log lines can be erased. This is much rarer than before.
+- **The input line no longer erases a line of the log.** This happened at the bottom of the screen when the typed text exactly filled the last column. The caret now also moves on to the next row at once.
+- **Long Japanese input in a narrow window no longer leaves old rows on the screen.** A wide character that does not fit at the end of a row moves to the next one, which the row count did not take into account.
+- **A block of rows that fills the whole window no longer copies itself into the scrollback of tmux.** Each redraw used to add another copy.
+- **The spinner keeps its pace on the scrolled screen.** The wheel, keys and the mouse made it skip frames and turn faster.
+
 ## [0.72.0]
 
 ### Changed

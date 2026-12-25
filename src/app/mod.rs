@@ -963,6 +963,12 @@ fn esc_return_redraw(prompt_state: &PromptState) -> Option<(Role, &'static str)>
 /// frames: at most 200 ms.
 const ZONE_RECONCILE_MS: u64 = 150;
 
+/// How long the idle band beat pauses once the window has changed its size.
+/// tmux folds its lines at once but passes a second change on only 250 ms
+/// after the first, so until then a repaint may count rows the screen no
+/// longer has and erase log lines above them.
+const RESIZE_SETTLES: Duration = Duration::from_millis(300);
+
 /// Whether the idle peers' band repaints this beat: the freshly composed face
 /// differs from the last painted one.
 ///
@@ -1168,9 +1174,14 @@ async fn run_display_task(args: DisplayTaskArgs) {
                 // indicator's own face, the peers' band rides with it, and the
                 // tick's screen writes stay suppressed.
                 if zone_armed() {
+                    // Under the scrolled view the spinner is that screen's to
+                    // move, on its own beat.
+                    let shown = zone_on_screen();
                     let block = {
                         let mut ind = lock_indicator(&display_indicator);
-                        ind.zone_advance_frame();
+                        if shown {
+                            ind.zone_advance_frame();
+                        }
                         ind.zone_block_rows()
                     };
                     zone_beat(&block);
@@ -1748,6 +1759,8 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
     // tick is the beat of the subagent rows.
     let mut zone_timer =
         tokio::time::interval(tokio::time::Duration::from_millis(ZONE_RECONCILE_MS));
+    // The last change of the window's size, for the idle band beat.
+    let mut resized: Option<std::time::Instant> = None;
     zone_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     zone_timer.tick().await; // consume the immediate first tick
 
@@ -2180,6 +2193,9 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                     batch.push(Ok(queued));
                 }
                 for ct_event in batch.into_iter() {
+                    if let Ok(CtEvent::Resize(..)) = &ct_event {
+                        resized = Some(std::time::Instant::now());
+                    }
                     if let Ok(CtEvent::Mouse(mouse_event)) = &ct_event {
                         // The wheel scrolls the session log behind the prompt,
                         // which stays where it is. The keyboard is untouched:
@@ -2207,11 +2223,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                                 &state.id,
                                 state.team.as_deref(),
                                 width,
-                                {
-                                    let mut ind = lock_indicator(&state.indicator);
-                                    ind.peer_clock_advance();
-                                    ind.peer_spinner_glyph()
-                                },
+                                lock_indicator(&state.indicator).peer_spinner_glyph(),
                             )
                             .len();
                             // The view's offset counts rows from the live
@@ -2322,11 +2334,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                                     &state.id,
                                     state.team.as_deref(),
                                     width,
-                                    {
-                                        let mut ind = lock_indicator(&state.indicator);
-                                        ind.peer_clock_advance();
-                                        ind.peer_spinner_glyph()
-                                    },
+                                    lock_indicator(&state.indicator).peer_spinner_glyph(),
                                 )
                                 .len(),
                                 view_moved,
@@ -2786,6 +2794,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                     && (scroll_dirty
                         || overlay.needs_refresh(prompt_state.is_pending(), renderer.peer_rows > 0))
                 {
+                    overlay.step_spinners(&mut lock_indicator(&state.indicator), false);
                     draw_scrolled(
                         &mut overlay,
                         &mut renderer,
@@ -2851,6 +2860,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
             _ = zone_timer.tick() => {
                 if overlay.is_active() {
                     if overlay.needs_refresh(prompt_state.is_pending(), renderer.peer_rows > 0) {
+                        overlay.step_spinners(&mut lock_indicator(&state.indicator), true);
                         draw_scrolled(
                             &mut overlay,
                             &mut renderer,
@@ -2890,6 +2900,8 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                     zone_disarm();
                     renderer.reset();
                     render_prompt(&mut overlay, &mut renderer, &mut stdout, Role::PromptSymbol, PROMPT, &state, &input_state).await;
+                } else if resized.is_some_and(|at| at.elapsed() < RESIZE_SETTLES) {
+                    // Nothing is painted before the window has settled.
                 } else if prompt_state.is_ready() || !undisturbed {
                     // At rest (the guards above own every other state: the
                     // overlay refreshes its screen on its own beat, a turn's
@@ -2929,6 +2941,9 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                         // `render` re-records the face into `peer_face`, so
                         // the next beat compares against the truth on
                         // screen.
+                        // The step is noted for the scrolled screen, so that
+                        // opening it does not add one.
+                        overlay.last_beat = std::time::Instant::now();
                         // With sub-agents the rows also move over a question.
                         let (role, prompt) = if prompt_state.is_awaiting_approval() {
                             (Role::Confirm, APPROVAL_PROMPT)
@@ -3421,7 +3436,8 @@ async fn render_prompt_with_run(
 /// Redraw the scrolled screen from whatever the REPL is currently doing: the
 /// prompt (or the approval prompt) when it waits for input, the running turn's
 /// spinner row when it does not. `fresh_peers`: read the registry for the
-/// subagent rows, as every redraw does but the beat at rest.
+/// subagent rows, as every redraw does but the beat at rest. The spinners are
+/// drawn as they stand: the caller moves them ([`ScrollOverlay::step_spinners`]).
 async fn draw_scrolled(
     overlay: &mut ScrollOverlay,
     renderer: &mut PromptRenderer,
@@ -3431,18 +3447,11 @@ async fn draw_scrolled(
     fresh_peers: bool,
     awaiting_approval: bool,
 ) {
-    // The block is suspended while the overlay owns the screen, so the spinner
-    // is advanced here and its face is handed to the prompt pin as the row
-    // above the span. `overlay_status_row` answers `None` when nothing is
-    // tracked, so the not-running prompt below is the same arm as before.
-    let run_row = {
-        let mut ind = lock_indicator(&state.indicator);
-        // The idle band's clock rides the same redraw the pinned run row uses,
-        // so a peer spawned under the scrolled view animates too.
-        ind.peer_clock_advance();
-        ind.overlay_status_row()
-    };
-    overlay.last_beat = std::time::Instant::now();
+    // The block is suspended while the overlay owns the screen, so its face is
+    // handed to the prompt pin as the row above the span. `overlay_status_row`
+    // answers `None` when nothing is tracked, so the not-running prompt below
+    // is the same arm as before.
+    let run_row = lock_indicator(&state.indicator).overlay_status_row();
     let peer_lines = compose_peer_lines(&mut renderer.peer_reading, state, fresh_peers);
     let (role, prompt) = if awaiting_approval {
         (Role::Confirm, APPROVAL_PROMPT)
@@ -4403,7 +4412,7 @@ mod tests {
     fn layout_cursor_ascii_no_wrap() {
         // prompt "> " (2) + "abc" (3); cursor after "abc" (3). width 80.
         // total=5, cursor_abs=5 -> row 0, col 5.
-        let (end_row, row, col) = layout_cursor(2, 3, 5, 80);
+        let (end_row, row, col) = layout_cursor("> abc", 5, 80);
         assert_eq!((end_row, row, col), (0, 0, 5));
     }
 
@@ -4411,7 +4420,7 @@ mod tests {
     fn layout_cursor_cjk_no_wrap() {
         // prompt "> " (2) + "あいう" (6); cursor after first char (display 2).
         // total=8, cursor_abs=2+2=4 -> row 0, col 4. Confirms width-based math.
-        let (end_row, row, col) = layout_cursor(2, 2, 8, 80);
+        let (end_row, row, col) = layout_cursor("> あいう", 4, 80);
         assert_eq!((end_row, row, col), (0, 0, 4));
     }
 
@@ -4419,7 +4428,7 @@ mod tests {
     fn layout_cursor_just_before_boundary() {
         // width 10, total content 9 columns, cursor at end (9).
         // total%w != 0 -> end_row = 0; cursor row 0 col 9.
-        let (end_row, row, col) = layout_cursor(2, 7, 9, 10);
+        let (end_row, row, col) = layout_cursor("> 1234567", 9, 10);
         assert_eq!((end_row, row, col), (0, 0, 9));
     }
 
@@ -4428,7 +4437,7 @@ mod tests {
         // width 10, total content exactly 10 columns, cursor at end (10).
         // Phantom last column: end_row = 0 (cursor stays on row 0).
         // cursor_abs=10 -> cursor_row = 1, col 0 (fresh wrapped row).
-        let (end_row, row, col) = layout_cursor(2, 8, 10, 10);
+        let (end_row, row, col) = layout_cursor("> 12345678", 10, 10);
         assert_eq!((end_row, row, col), (0, 1, 0));
     }
 
@@ -4436,27 +4445,27 @@ mod tests {
     fn layout_cursor_wraps_past_boundary() {
         // width 10, total 23 columns, cursor at end (23).
         // end_row = 23/10 = 2; cursor row 2, col 3.
-        let (end_row, row, col) = layout_cursor(2, 21, 23, 10);
+        let (end_row, row, col) = layout_cursor(&format!("> {}", "x".repeat(21)), 23, 10);
         assert_eq!((end_row, row, col), (2, 2, 3));
     }
 
     #[test]
     fn layout_cursor_midline_on_wrapped_row() {
         // width 10, total 23, cursor at absolute column 12 -> row 1, col 2.
-        let (end_row, row, col) = layout_cursor(2, 10, 23, 10);
+        let (end_row, row, col) = layout_cursor(&format!("> {}", "x".repeat(21)), 12, 10);
         assert_eq!((end_row, row, col), (2, 1, 2));
     }
 
     #[test]
     fn layout_cursor_zero_width_terminal_is_safe() {
         // width 0 is clamped to 1; must not divide by zero.
-        let (_end_row, _row, _col) = layout_cursor(2, 0, 2, 0);
+        let (_end_row, _row, _col) = layout_cursor("> ", 2, 0);
     }
 
     #[test]
     fn layout_cursor_empty_line() {
         // Empty prompt + empty line.
-        let (end_row, row, col) = layout_cursor(0, 0, 0, 80);
+        let (end_row, row, col) = layout_cursor("", 0, 80);
         assert_eq!((end_row, row, col), (0, 0, 0));
     }
 
@@ -4937,14 +4946,17 @@ mod tests {
     #[test]
     fn prompt_block_rows_counts_the_rows_the_prompt_occupies() {
         // "> " plus a short line: one row.
-        assert_eq!(prompt_block_rows(2, 0, 2, 0, 80), 1);
-        assert_eq!(prompt_block_rows(2, 5, 7, 0, 80), 1);
+        assert_eq!(prompt_block_rows("> ", 2, 0, 80), 1);
+        assert_eq!(prompt_block_rows("> 12345", 7, 0, 80), 1);
         // The suggestion row above the prompt is part of the block.
-        assert_eq!(prompt_block_rows(2, 5, 7, 1, 80), 2);
+        assert_eq!(prompt_block_rows("> 12345", 7, 1, 80), 2);
         // A line that wraps takes the rows it wraps onto.
-        assert_eq!(prompt_block_rows(2, 20, 25, 0, 10), 3);
+        assert_eq!(
+            prompt_block_rows(&format!("> {}", "x".repeat(23)), 22, 0, 10),
+            3
+        );
         // A line that exactly fills a row leaves the cursor on a fresh one.
-        assert_eq!(prompt_block_rows(2, 8, 10, 0, 10), 2);
+        assert_eq!(prompt_block_rows("> 12345678", 10, 0, 10), 2);
     }
 
     #[test]
@@ -5592,6 +5604,22 @@ mod tests {
     }
 
     #[test]
+    fn the_idle_band_beat_waits_for_the_window_to_settle() {
+        // Longer than tmux holds a size back.
+        assert!(RESIZE_SETTLES > Duration::from_millis(250));
+        let src = include_str!("mod.rs");
+        let tick = src.find("_ = zone_timer.tick() => {").unwrap();
+        let rest = tick
+            + src[tick..]
+                .find("} else if prompt_state.is_ready() || !undisturbed {")
+                .unwrap();
+        let guard = "} else if resized.is_some_and(|at| at.elapsed() < RESIZE_SETTLES) {";
+        assert!(src[tick..rest].contains(guard));
+        let noted = src.find("if let Ok(CtEvent::Resize(..)) = &ct_event {");
+        assert!(noted.is_some_and(|at| at < tick));
+    }
+
+    #[test]
     fn the_idle_band_beat_repaints_the_band_in_place() {
         // The idle beat must keep the renderer's tracked region: a reset
         // before the repaint zeroes `peer_rows`/`cursor_row`, the erase then
@@ -5837,6 +5865,73 @@ mod tests {
                 assert!(gap <= 200, "{gap} ms, stepped {since_tick} ms after a tick");
             }
         }
+    }
+
+    #[test]
+    fn an_input_does_not_speed_the_scrolled_spinner_up() {
+        // The loop in milliseconds: a tick on every `ZONE_RECONCILE_MS`, and an
+        // input that redraws the screen on every `every`. Whatever the inputs
+        // do, the steps keep the tick's pace, and none waits past 200 ms.
+        for every in [5, 16, 40, 60, 99, 149, 151, 200, 333] {
+            for first in [1, 20, 75, 149] {
+                let (mut last, mut steps) = (0, 0);
+                for now in 1..=15_000 {
+                    let input = now >= first && (now - first) % every == 0;
+                    let tick = now % ZONE_RECONCILE_MS == 0;
+                    // The loop serves an input before the tick.
+                    for on_tick in [input.then_some(false), tick.then_some(true)] {
+                        let since = Duration::from_millis(now - last);
+                        if on_tick.is_some_and(|on_tick| spinner_due(since, on_tick)) {
+                            (last, steps) = (now, steps + 1);
+                        }
+                    }
+                    assert!(now - last <= 200, "{every}/{first}: stands still at {now}");
+                }
+                assert_eq!(steps, 15_000 / ZONE_RECONCILE_MS, "{every}/{first}");
+            }
+        }
+        // Inputs that never let the loop reach its tick still move it.
+        assert!(spinner_due(Duration::from_millis(200), false));
+    }
+
+    #[test]
+    fn a_redraw_moves_the_scrolled_spinners_one_frame_when_due() {
+        for running in [false, true] {
+            let mut ind = test_indicator(&CaptureSink::default());
+            ind.run = running.then(|| Run {
+                started: std::time::Instant::now(),
+                frame: 0,
+            });
+            let mut overlay = ScrollOverlay::new();
+            overlay.pretend_drawn(Duration::ZERO, Duration::from_millis(ZONE_RECONCILE_MS));
+            overlay.step_spinners(&mut ind, true);
+            assert_eq!(ind.peer_spinner_glyph(), spinner_frame(1));
+            assert!(overlay.last_beat.elapsed() < Duration::from_millis(ZONE_RECONCILE_MS));
+            // A burst of wheel notches right after it. Held young, so a slow
+            // test machine cannot age it.
+            let held = std::time::Instant::now() + Duration::from_secs(60);
+            overlay.last_beat = held;
+            for _ in 0..20 {
+                overlay.step_spinners(&mut ind, false);
+                assert_eq!(ind.overlay_status_row().is_some(), running);
+            }
+            assert_eq!(ind.peer_spinner_glyph(), spinner_frame(1), "{running}");
+            assert_eq!(overlay.last_beat, held, "no step, no beat");
+        }
+        // The loop's inputs count the rows without moving the clock, and the
+        // drawing itself moves none either.
+        let src = include_str!("mod.rs");
+        let live = &src[..src.find("#[cfg(test)]").unwrap()];
+        let inputs = live.find("for ct_event in batch.into_iter() {").unwrap();
+        let ticks = live.find("_ = zone_timer.tick() => {").unwrap();
+        let draw = live.find("async fn draw_scrolled(").unwrap();
+        for part in [&live[inputs..ticks], &live[draw..]] {
+            assert!(!part.contains("_advance"), "an input moves the clock");
+        }
+        // Under a turn the zone's beat leaves the hidden spinner alone.
+        let beat = live.find("let shown = zone_on_screen();").unwrap();
+        assert!(live[beat..beat + 300]
+            .contains("if shown {\n                            ind.zone_advance_frame();"));
     }
 
     // --- the armed composition's own geometry (the live screen's zone) ---
@@ -6134,6 +6229,654 @@ mod tests {
         assert_eq!(renderer.cursor_row, 0);
         renderer.reset();
         assert_eq!(renderer.peer_rows, 0);
+    }
+
+    /// The renderer as a paint at `width` leaves it, with the caret after
+    /// `before` in the edited `line`.
+    fn painted_at(
+        width: usize,
+        peers: &[&str],
+        above: &[&str],
+        line: &str,
+        before: &str,
+    ) -> PromptRenderer {
+        let mut text = format!("{PROMPT}{line}");
+        let caret = crate::editor::str_display_width(&format!("{PROMPT}{before}"));
+        let layout = layout_cursor(&text, caret, width);
+        if layout.1 > layout.0 {
+            text.push(' ');
+        }
+        let mut r = PromptRenderer::new();
+        r.peer_face = peers.iter().map(|p| p.to_string()).collect();
+        r.peer_rows = peers.len() as u16;
+        r.hint_rows = above.len() as u16;
+        r.cursor_row = r.hint_rows + layout.1 as u16;
+        r.painted = Some(Painted {
+            width,
+            above: above.iter().map(|a| a.to_string()).collect(),
+            text,
+            caret,
+            blank: 0,
+            narrowed: false,
+        });
+        r.reflow = Reflow::Fold;
+        r
+    }
+
+    /// `(peer rows, hint rows, cursor row, spare rows)`.
+    fn counts(r: &PromptRenderer) -> (u16, u16, u16, u16) {
+        (r.peer_rows, r.hint_rows, r.cursor_row, r.spare_rows)
+    }
+
+    #[test]
+    fn a_resize_counts_the_rows_the_painted_lines_take_now() {
+        let peer = "⠋ peer sub-7f3a-1 · 11.1s · working"; // 35 columns
+        let two = [peer, peer];
+        // The reported defect: each status row takes two rows at 30 columns.
+        let mut r = painted_at(120, &two, &[], "typed", "typed");
+        r.spare_rows = 1;
+        r.refold(30, 20);
+        assert_eq!(counts(&r), (4, 0, 0, 1));
+        // Both erases reach the block's top, and the hold and the anchor work
+        // with the same rows: four stood above the prompt.
+        assert_eq!(
+            clear_climb(true, r.peer_rows, r.cursor_row, r.spare_rows),
+            4
+        );
+        assert_eq!(
+            clear_climb(false, r.peer_rows, r.cursor_row, r.spare_rows),
+            5
+        );
+        assert_eq!(surrender_freed(r.peer_rows, r.hint_rows, r.spare_rows), 5);
+        assert_eq!(
+            hint_anchor(r.peer_rows + r.hint_rows, 2, r.spare_rows),
+            (2, 0)
+        );
+        // Counted once: the erase that follows does not count again.
+        r.refold(10, 20);
+        assert_eq!(counts(&r), (4, 0, 0, 1));
+
+        // The width of the paint, whatever it was in between: as painted.
+        let mut r = painted_at(120, &two, &["Message below"], "typed", "typed");
+        r.refold(120, 2);
+        assert_eq!(counts(&r), (2, 1, 1, 0));
+
+        // The rows above the prompt fold too.
+        let mut r = painted_at(120, &two, &["Message below"], "typed", "typed");
+        r.refold(10, 40);
+        assert_eq!(counts(&r), (8, 2, 2, 0));
+    }
+
+    #[test]
+    fn a_wider_window_joins_the_wrapped_input_and_the_log_stays() {
+        // 2 + 70 columns: three rows at 30, one at 120. Climbing the two rows
+        // of the paint would erase two rows of the log.
+        let line = "x".repeat(70);
+        let mut r = painted_at(30, &["peer a"], &[], &line, &line);
+        assert_eq!(counts(&r), (1, 0, 2, 0));
+        r.refold(120, 40);
+        assert_eq!(counts(&r), (1, 0, 0, 0));
+        // The caret in the middle: column 42 is on the third row at 20.
+        let mut r = painted_at(30, &["peer a"], &[], &line, &line[..40]);
+        assert_eq!(counts(&r), (1, 0, 1, 0));
+        r.refold(20, 40);
+        assert_eq!(counts(&r), (1, 0, 2, 0));
+        // Right below a full last row, on the row made for it: at 29 columns
+        // that row still holds the line's last character, at 40 there is none.
+        let full = "x".repeat(28);
+        let mut r = painted_at(30, &[], &[], &full, &full);
+        assert_eq!(counts(&r), (0, 0, 1, 0));
+        r.refold(29, 40);
+        assert_eq!(counts(&r), (0, 0, 1, 0));
+        let mut r = painted_at(30, &[], &[], &full, &full);
+        r.refold(40, 40);
+        assert_eq!(counts(&r), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_wide_character_that_does_not_fit_folds_whole() {
+        // Eleven columns hold five of them, and the odd column stays empty.
+        let wide = "界".repeat(11);
+        assert_eq!(fold_starts(&wide, 11), [0, 10, 20]);
+        assert_eq!(fold_starts(&wide, 22), [0]);
+        assert_eq!(fold_starts("", 10), [0]);
+        assert_eq!(fold_starts(&"x".repeat(20), 10), [0, 10]);
+        let mut r = painted_at(80, &[&wide], &[], &wide, &wide);
+        r.refold(11, 40);
+        // `> ` and four of them on the first row, five on the next, two left.
+        assert_eq!(counts(&r), (3, 0, 2, 0));
+    }
+
+    #[test]
+    fn a_terminal_that_cuts_its_lines_keeps_the_counts_of_the_paint() {
+        let reflow = |vars: &[(&str, &str)]| {
+            terminal_reflow(|name| {
+                let var = vars.iter().find(|(n, _)| *n == name);
+                var.map(|(_, value)| value.to_string())
+            })
+        };
+        let xterm = ("XTERM_VERSION", "XTerm(390)");
+        assert_eq!(reflow(&[]), Reflow::Fold, "nothing known: as most do");
+        assert_eq!(reflow(&[("TERM", "xterm-256color")]), Reflow::Fold);
+        assert_eq!(reflow(&[xterm, ("TERM", "xterm")]), Reflow::Cut);
+        assert_eq!(reflow(&[("TERM", "linux")]), Reflow::Cut);
+        // Inside xterm it is tmux and screen that keep the lines.
+        let screen = [xterm, ("STY", "1.pts-0.host"), ("TERM", "screen")];
+        assert_eq!(reflow(&screen), Reflow::Fold);
+        let tmux = |version, term| {
+            let program = [("TERM_PROGRAM", "tmux"), ("TERM_PROGRAM_VERSION", version)];
+            reflow(
+                &[
+                    &[xterm, ("TMUX", "/tmp/t,1,0"), ("TERM", term)],
+                    &program[..],
+                ]
+                .concat(),
+            )
+        };
+        for version in ["3.5a", "3.7", "next-3.7", ""] {
+            assert_eq!(tmux(version, "tmux-256color"), Reflow::Fold, "{version}");
+        }
+        for version in ["3.6", "3.6a"] {
+            assert_eq!(tmux(version, "tmux-256color"), Reflow::FoldTmux36);
+            assert_eq!(tmux(version, "screen"), Reflow::FoldTmux36);
+            assert_eq!(tmux(version, "alacritty"), Reflow::Fold, "started in it");
+        }
+
+        // xterm narrowed: the two rows are cut, and a climb over four would
+        // erase two rows of the log.
+        let peer = "x".repeat(35);
+        let mut r = painted_at(120, &[&peer, &peer], &[], "typed", "typed");
+        r.reflow = Reflow::Cut;
+        r.refold(30, 20);
+        assert_eq!(counts(&r), (2, 0, 0, 0));
+    }
+
+    #[test]
+    fn tmux_3_6_folds_wide_characters_too_early() {
+        // As seen in tmux 3.6: 144 columns that take five rows at 30 take eight
+        // there, ten characters to a row, and back at 120 columns two.
+        let line = format!("入力の先頭{}", "漢字かな混じりの長い行".repeat(6));
+        for (width, reflow, caret) in [
+            (30, Reflow::Fold, 4),
+            (30, Reflow::FoldTmux36, 7),
+            (24, Reflow::FoldTmux36, 8),
+        ] {
+            let mut r = painted_at(120, &["peer a", "peer 界"], &[], &line, &line);
+            r.reflow = reflow;
+            r.refold(width, 40);
+            assert_eq!(counts(&r), (2, 0, caret, 0), "{width} {reflow:?}");
+        }
+        // The second cell of a character can go to the next row by itself, and
+        // without wide characters nothing differs.
+        let mut r = painted_at(80, &["界界界界", "xxxxxxxx"], &[], "", "");
+        r.reflow = Reflow::FoldTmux36;
+        r.refold(5, 40);
+        assert_eq!(counts(&r), (3 + 2, 0, 0, 0));
+    }
+
+    /// A terminal of `cols` by `rows` with a scrollback, as far as the prompt's
+    /// repaints need one: text wraps at the last column with the wrap pending,
+    /// a wide character that does not fit goes to the next row whole, and a
+    /// move down stops at the bottom. Two ways of tmux are in it: an erase down
+    /// from the top left corner moves the screen into the scrollback, and a
+    /// change of the width folds every line anew and keeps the bottom row.
+    #[derive(Clone)]
+    struct Screen {
+        cols: usize,
+        rows: usize,
+        lines: Vec<Vec<char>>,
+        /// The first row on the screen; those above are the scrollback.
+        top: usize,
+        at: (usize, usize),
+        pending: bool,
+        /// Whether the text of a row goes on in the next one.
+        wrapped: Vec<bool>,
+    }
+
+    /// A cell nothing was printed into.
+    const EMPTY: char = '\u{1}';
+
+    impl Screen {
+        fn new(cols: usize, rows: usize) -> Self {
+            let lines = vec![vec![EMPTY; cols]; rows];
+            Self {
+                cols,
+                rows,
+                lines,
+                top: 0,
+                at: (0, 0),
+                pending: false,
+                wrapped: vec![false; rows],
+            }
+        }
+
+        fn add_row(&mut self) {
+            self.lines.push(vec![EMPTY; self.cols]);
+            self.wrapped.push(false);
+            self.top = self.lines.len().saturating_sub(self.rows);
+        }
+
+        fn down(&mut self) {
+            if self.at.0 + 1 == self.top + self.rows {
+                self.add_row();
+            }
+            self.at.0 += 1;
+        }
+
+        fn wipe(&mut self, row: usize) {
+            self.lines[row].fill(EMPTY);
+            self.wrapped[row] = false;
+        }
+
+        /// The new width; `starts` tells where the rows of a line begin then.
+        fn resize(&mut self, cols: usize, starts: fn(&str, usize) -> Vec<usize>) {
+            let old = std::mem::take(&mut self.lines);
+            let wrapped = std::mem::take(&mut self.wrapped);
+            let (caret, mut line, mut caret_at) = (self.at, Vec::new(), None);
+            for (i, row) in old.iter().enumerate() {
+                if i == caret.0 {
+                    caret_at = Some(line.len() + caret.1);
+                }
+                line.extend(row.iter().copied().filter(|&c| c != EMPTY));
+                if wrapped[i] {
+                    continue;
+                }
+                let cells = std::mem::take(&mut line);
+                let text: String = cells.iter().filter(|&&c| c != '\0').collect();
+                let rows = starts(&text, cols);
+                if let Some(at) = caret_at.take() {
+                    let row = rows.iter().rposition(|&s| s <= at).unwrap();
+                    self.at = (self.lines.len() + row, (at - rows[row]).min(cols - 1));
+                }
+                for (n, &start) in rows.iter().enumerate() {
+                    let end = rows.get(n + 1).copied();
+                    let mut row = cells[start..end.unwrap_or(cells.len())].to_vec();
+                    row.resize(cols, EMPTY);
+                    self.lines.push(row);
+                    self.wrapped.push(end.is_some());
+                }
+            }
+            self.cols = cols;
+            self.top = self.lines.len().saturating_sub(self.rows);
+            while self.lines.len() < self.rows {
+                self.add_row();
+            }
+            if self.at.0 < self.top {
+                self.at = (self.top, 0);
+            }
+            self.pending = false;
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let mut chars = text.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => (self.at.1, self.pending) = (0, false),
+                    '\n' => self.down(),
+                    '\x1b' => {
+                        assert_eq!(chars.next(), Some('['));
+                        let mut arg = String::new();
+                        let end = loop {
+                            match chars.next().unwrap() {
+                                c if c.is_ascii_alphabetic() => break c,
+                                c => arg.push(c),
+                            }
+                        };
+                        let n = arg.parse().unwrap_or(1);
+                        match end {
+                            'A' => self.at.0 = self.at.0.saturating_sub(n).max(self.top),
+                            'B' => self.at.0 = (self.at.0 + n).min(self.top + self.rows - 1),
+                            'G' => self.at.1 = n - 1,
+                            'K' if arg == "2" => self.wipe(self.at.0),
+                            'J' if self.at == (self.top, 0) => {
+                                (0..self.rows).for_each(|_| self.add_row());
+                                self.at.0 = self.top;
+                            }
+                            'J' => {
+                                self.lines[self.at.0][self.at.1..].fill(EMPTY);
+                                (self.at.0 + 1..self.lines.len()).for_each(|row| self.wipe(row));
+                            }
+                            other => panic!("CSI {arg}{other}"),
+                        }
+                        self.pending = false;
+                    }
+                    c => {
+                        let w = unicode_width::UnicodeWidthChar::width(c).unwrap();
+                        if self.pending || self.at.1 + w > self.cols {
+                            self.wrapped[self.at.0] = true;
+                            self.down();
+                            (self.at.1, self.pending) = (0, false);
+                        }
+                        self.lines[self.at.0][self.at.1] = c;
+                        self.lines[self.at.0][self.at.1 + 1..self.at.1 + w].fill('\0');
+                        self.at.1 += w;
+                        if self.at.1 == self.cols {
+                            (self.at.1, self.pending) = (self.cols - 1, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn starting(&self, with: &str) -> usize {
+            let with: Vec<char> = with.chars().collect();
+            self.lines.iter().filter(|l| l.starts_with(&with)).count()
+        }
+    }
+
+    #[test]
+    fn no_edit_of_the_line_touches_the_log_or_leaves_a_row_behind() {
+        // The one test that arms the zone holds this lock.
+        let _guard = crate::scroll::test_lock();
+        let peer = [
+            "peer alpha · 1.0s".to_string(),
+            "peer beta · 2.0s".to_string(),
+        ];
+        for (peers, log) in [(&peer[..], 30), (&peer[..], 3), (&[][..], 30), (&[][..], 3)] {
+            for (unit, cols) in ["x", "漢", "x漢字", "漢xかな"]
+                .into_iter()
+                .flat_map(|unit| [(unit, 24), (unit, 25)])
+            {
+                let mut screen = Screen::new(cols, 24);
+                for i in 0..log {
+                    screen.feed(format!("log {i}\r\n").as_bytes());
+                }
+                let mut renderer = PromptRenderer::new();
+                let mut input = InputState::new();
+                let mut show = |input: &InputState| {
+                    let mut frame = Vec::new();
+                    renderer.compose_at(
+                        &mut frame,
+                        RenderParams {
+                            theme: &Theme::plain(),
+                            role: Role::PromptSymbol,
+                            prompt: PROMPT,
+                            input,
+                            suggestion: None,
+                            peer_lines: peers,
+                            run_row: None,
+                            marker: None,
+                        },
+                        cols,
+                        24,
+                    );
+                    screen.feed(&frame);
+                    let tag = format!("{unit} {} {}", input.display_cursor(), input.line.len());
+                    assert_eq!(screen.starting("log "), log, "{tag}: the log");
+                    assert_eq!(
+                        screen.starting("peer "),
+                        peers.len(),
+                        "{tag}: the status rows"
+                    );
+                    assert_eq!(screen.starting("> "), 1, "{tag}: the prompt");
+                    // The caret is where the character behind it stands, or at
+                    // the end where the next one would go.
+                    let (before, after) = input.line.split_at(input.cursor);
+                    let next = after.chars().next().unwrap_or('x');
+                    let mut plain = Screen::new(cols, 24);
+                    plain.feed(format!("{PROMPT}{before}{next}").as_bytes());
+                    let w = unicode_width::UnicodeWidthChar::width(next).unwrap();
+                    let col = plain.at.1 + usize::from(plain.pending) - w;
+                    let prompt = screen.lines.iter().position(|l| l.starts_with(&['>', ' ']));
+                    assert_eq!(
+                        screen.at,
+                        (prompt.unwrap() + plain.at.0, col),
+                        "{tag}: the caret"
+                    );
+                };
+                // Typed, over two folds; back through it, with an insertion on
+                // the way; then deleted, and pasted in again.
+                let mut units = unit.chars().cycle();
+                while input.display_cursor() < 2 * cols + 5 {
+                    input.insert_char(units.next().unwrap());
+                    show(&input);
+                }
+                for step in 0..cols + 9 {
+                    input.move_left();
+                    if step % 7 == 0 {
+                        input.insert_char(units.next().unwrap());
+                    }
+                    show(&input);
+                }
+                input.move_end();
+                while input.backspace() {
+                    show(&input);
+                }
+                for paste in [cols - 2, cols - 3, 2 * cols - 2, 3 * cols] {
+                    input.clear_line();
+                    show(&input);
+                    unit.chars()
+                        .cycle()
+                        .take(paste)
+                        .for_each(|c| input.insert_char(c));
+                    show(&input);
+                }
+            }
+        }
+    }
+
+    /// One repaint of a block of `peers` and `line`, as `screen` shows it.
+    fn repaint(screen: &mut Screen, renderer: &mut PromptRenderer, peers: &[String], line: &str) {
+        let mut input = InputState::new();
+        input.line = line.to_string();
+        input.move_end();
+        let mut frame = Vec::new();
+        renderer.compose_at(
+            &mut frame,
+            RenderParams {
+                theme: &Theme::plain(),
+                role: Role::PromptSymbol,
+                prompt: PROMPT,
+                input: &input,
+                suggestion: None,
+                peer_lines: peers,
+                run_row: None,
+                marker: None,
+            },
+            screen.cols,
+            screen.rows,
+        );
+        screen.feed(&frame);
+    }
+
+    #[test]
+    fn a_block_on_the_first_row_never_grows_the_scrollback() {
+        let _guard = crate::scroll::test_lock();
+        let peers = ["peer alpha".to_string(), "peer beta".to_string()];
+        // The block fills the screen exactly, or stands at the top of it.
+        for rows in [4, 9] {
+            let mut screen = Screen::new(20, rows);
+            let mut renderer = PromptRenderer::new();
+            // The surrender below asks for the size of the test's own terminal.
+            renderer.reflow = Reflow::Cut;
+            for _ in 0..5 {
+                repaint(&mut screen, &mut renderer, &peers, &"漢".repeat(12));
+            }
+            assert_eq!(screen.lines.len(), rows);
+            assert_eq!(screen.starting("peer "), 2);
+            let mut out = Vec::new();
+            renderer.clear_block(&mut out, false);
+            screen.feed(&out);
+            assert_eq!((screen.lines.len(), screen.at), (rows, (0, 0)));
+            assert_eq!(screen.starting("peer ") + screen.starting("> "), 0);
+        }
+        // The running turn's block erases itself in the same way.
+        let sink = CaptureSink::default();
+        let mut ind = test_indicator(&sink);
+        ind.start();
+        ind.paint(true);
+        let _ = sink.taken();
+        ind.clear();
+        let mut screen = Screen::new(20, 4);
+        screen.feed("⠋ 1.0s".as_bytes());
+        screen.feed(sink.taken().as_bytes());
+        assert_eq!((screen.lines.len(), screen.at), (4, (0, 0)));
+        assert_eq!(screen.starting("⠋"), 0);
+    }
+
+    #[test]
+    fn a_window_that_changes_between_two_widths_leaves_the_prompt_in_its_place() {
+        let _guard = crate::scroll::test_lock();
+        type Starts = fn(&str, usize) -> Vec<usize>;
+        let tmux: (Reflow, Starts) = (Reflow::FoldTmux36, fold_starts_tmux_3_6);
+        let plain: (Reflow, Starts) = (Reflow::Fold, fold_starts);
+        let peers = [
+            "peer alpha · 11.0s · working".to_string(),
+            "peer beta · 12.0s · working".to_string(),
+        ];
+        for (wide, narrow) in [(120, 46), (120, 30), (90, 40), (120, 100), (61, 34)] {
+            for line in ["漢字かな混じりの長い行".repeat(6), "abcdefghi ".repeat(13)] {
+                for (reflow, starts) in [tmux, plain] {
+                    let tag = format!("{wide} {narrow} {reflow:?} {}", &line[..3]);
+                    let mut screen = Screen::new(wide, 40);
+                    for i in 0..26 {
+                        screen.feed(format!("log {i:02}\r\n").as_bytes());
+                    }
+                    let mut renderer = PromptRenderer::new();
+                    renderer.reflow = reflow;
+                    repaint(&mut screen, &mut renderer, &peers, &line);
+                    let caret = screen.at.0 - screen.top;
+                    let mut lines = Vec::new();
+                    for _ in 0..30 {
+                        for cols in [narrow, wide] {
+                            screen.resize(cols, starts);
+                            for _ in 0..3 {
+                                repaint(&mut screen, &mut renderer, &peers, &line);
+                            }
+                            assert_eq!(screen.starting("log "), 26, "{tag}: the log");
+                            assert_eq!(screen.starting("peer "), 2, "{tag}: the status rows");
+                            assert_eq!(screen.starting("> "), 1, "{tag}: the prompt");
+                            assert_eq!(screen.at.0 - screen.top, caret, "{tag}: the caret");
+                        }
+                        lines.push(screen.lines.len());
+                    }
+                    // The blank rows it took to get there do not add up.
+                    assert_eq!(lines[15], lines[29], "{tag}: {lines:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_overtaken_by_a_resize_is_composed_again() {
+        let _guard = crate::scroll::test_lock();
+        let peers = ["peer alpha".to_string(), "peer beta".to_string()];
+        let line = "漢字".repeat(30);
+        let mut input = InputState::new();
+        input.line = line.clone();
+        input.move_end();
+        let mut screen = Screen::new(30, 24);
+        for i in 0..12 {
+            screen.feed(format!("log {i:02}\r\n").as_bytes());
+        }
+        let mut renderer = PromptRenderer::new();
+        renderer.reflow = Reflow::Fold;
+        repaint(&mut screen, &mut renderer, &peers, &line);
+        // The window widens between the first look at its size and the write.
+        screen.resize(120, fold_starts);
+        let mut sizes = [(30, 24)].into_iter();
+        let frame = renderer.compose_for(
+            RenderParams {
+                theme: &Theme::plain(),
+                role: Role::PromptSymbol,
+                prompt: PROMPT,
+                input: &input,
+                suggestion: None,
+                peer_lines: &peers,
+                run_row: None,
+                marker: None,
+            },
+            || sizes.next().unwrap_or((120, 24)),
+        );
+        screen.feed(&frame);
+        assert_eq!(screen.starting("log "), 12, "the log");
+        assert_eq!(screen.starting("peer "), 2, "the status rows");
+        assert_eq!(screen.starting("> "), 1, "the prompt");
+    }
+
+    #[test]
+    fn every_count_of_the_prompts_rows_folds_a_wide_character_whole() {
+        // Eleven of them at 11 columns: five, five and one, with the odd column
+        // empty. Division finds two full rows.
+        let line = "界".repeat(11);
+        assert_eq!(layout_cursor(&line, 22, 11), (2, 2, 2));
+        assert_eq!(
+            layout_cursor(&line, 10, 11),
+            (2, 1, 0),
+            "with the character"
+        );
+        assert_eq!(printed_rows(&line, 11), Some(3));
+        assert_eq!(prompt_block_rows(&line, 22, 0, 11), 3);
+        assert_eq!(span_text_rows(&line, 11, 3).len(), 3);
+        // The armed span wipes the fresh row below an exactly full one.
+        assert_eq!(span_text_rows("abcdef", 3, 3), ["abc", "def", ""]);
+        // The scrolled screen's drawing and its mouse rows share the count.
+        let mut input = InputState::new();
+        input.line = "界".repeat(15);
+        input.move_end();
+        let rows = bottom_block_rows(&PromptState::Ready, &input, 11, 0, false);
+        assert_eq!(rows, 4, "the prompt and four, five, five, one");
+    }
+
+    #[test]
+    fn a_block_taller_than_the_screen_owns_only_what_is_on_it() {
+        // Twelve rows of status on a screen of five: the top ones are in the
+        // scrollback. The anchor must not move down for them, nor own blank
+        // rows that are not there, which a later surrender would climb.
+        let peer = "x".repeat(29);
+        let mut r = painted_at(80, &[peer.as_str(); 4], &[], "", "");
+        r.spare_rows = 3;
+        r.refold(10, 5);
+        assert_eq!(counts(&r), (4, 0, 0, 0));
+        assert_eq!(hint_anchor(r.peer_rows, 4, r.spare_rows), (0, 0));
+        // An input taller than the screen leaves no room for the rest.
+        let line = "x".repeat(100);
+        let mut r = painted_at(80, &[&peer], &["hint"], &line, &line);
+        r.refold(10, 5);
+        assert_eq!(counts(&r), (0, 0, 4, 0));
+    }
+
+    #[test]
+    fn every_erase_counts_the_rows_at_the_present_width() {
+        let src = include_str!("prompt.rs");
+        for (start, call, erase) in [
+            ("fn surrender(", "self.refold_now();", "surrender_freed("),
+            ("fn clear_block(", "self.refold_now();", "clear_climb("),
+            (
+                "fn compose(",
+                "self.refold(width, height);",
+                "let old_above =",
+            ),
+        ] {
+            let body = &src[src.find(start).unwrap()..];
+            assert!(
+                body.find(call).unwrap() < body.find(erase).unwrap(),
+                "{start}"
+            );
+        }
+        // The paint keeps its lines for that, and every wipe drops them.
+        let mut r = PromptRenderer::new();
+        let input = InputState::new();
+        r.compose(
+            &mut Vec::new(),
+            RenderParams {
+                theme: &Theme::plain(),
+                role: Role::PromptSymbol,
+                prompt: PROMPT,
+                input: &input,
+                suggestion: None,
+                peer_lines: &["peer alpha · 1.0s".to_string()],
+                run_row: Some("⠋ 1.0s"),
+                marker: Some(SCROLLED_MARK),
+            },
+        );
+        let painted = r.painted.as_ref().expect("the painted lines");
+        assert_eq!(painted.width, PromptRenderer::terminal_width());
+        assert_eq!(painted.above, ["⠋ 1.0s", SCROLLED_MARK]);
+        assert_eq!((painted.text.as_str(), painted.caret), (PROMPT, 2));
+        r.clear_block(&mut Vec::new(), true);
+        assert!(r.painted.is_none());
     }
 
     #[test]
@@ -7821,6 +8564,7 @@ mod tests {
     /// believes it owns the rows.
     #[test]
     fn arming_the_zone_takes_the_rows_from_the_prompt_block() {
+        let _guard = crate::scroll::test_lock();
         let sink = CaptureSink::default();
         let ind = Arc::new(std::sync::Mutex::new(test_indicator(&sink)));
         let state = test_state_with_indicator(ind.clone());

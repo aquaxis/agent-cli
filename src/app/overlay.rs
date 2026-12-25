@@ -17,8 +17,9 @@ pub(super) struct ScrollOverlay {
     /// When the screen was last drawn, so a running turn's pinned spinner can
     /// be refreshed without repainting on every 50ms poll.
     last_draw: std::time::Instant,
-    /// When a redraw last moved the spinners on. Counted apart from
-    /// `last_draw`: a key also redraws the screen, but moves no spinner.
+    /// When the spinners last moved on, here or above the prompt at rest.
+    /// Counted apart from `last_draw`: a key, the wheel and the mouse also
+    /// redraw the screen, but move no spinner before its time.
     pub(super) last_beat: std::time::Instant,
 }
 
@@ -32,11 +33,24 @@ pub(super) const SCROLL_REFRESH: Duration = Duration::from_millis(100);
 /// rather than never.
 pub(super) const SCROLL_IDLE_REFRESH: Duration = Duration::from_secs(1);
 
-/// The least time between two steps of the spinners while subagent rows are
-/// shown. The input loop asks on its `ZONE_RECONCILE_MS` tick, and a tick that
-/// comes too early for this interval leaves the step to the next one: the
-/// longest time between two steps is the tick plus this.
+/// The least time between two steps of the spinners, for a step on the input
+/// loop's `ZONE_RECONCILE_MS` tick. A tick that comes too early for this
+/// interval leaves the step to the next one: the longest time between two steps
+/// is the tick plus this. (A redraw for an input waits longer, see
+/// [`spinner_due`].)
 pub(super) const SCROLL_PEER_REFRESH: Duration = Duration::from_millis(50);
+
+/// Whether a redraw of the scrolled screen moves the spinners on, `since` their
+/// last step. The loop's tick sets the pace. A redraw for an input only makes
+/// up for a tick that is overdue, because the loop serves inputs first.
+pub(super) fn spinner_due(since: Duration, on_tick: bool) -> bool {
+    let least = if on_tick {
+        SCROLL_PEER_REFRESH
+    } else {
+        Duration::from_millis(ZONE_RECONCILE_MS)
+    };
+    since >= least
+}
 
 /// How long the idle beat composes the subagent rows from the same reading of
 /// the registry. Each reading opens every file there, and may meet one that is
@@ -134,17 +148,26 @@ impl ScrollOverlay {
         self.view.scroll(if up { step } else { -step }, max)
     }
 
-    /// Whether the screen is due for a redraw. `peers_shown`: it carries
-    /// subagent rows, whose spinners have to move whether a turn runs or not.
+    /// Whether the screen is due for a redraw: because it carries a spinner (a
+    /// running turn's, or with `peers_shown` those of the subagent rows) that
+    /// may move on, or because nothing has drawn it for a while.
     pub(super) fn needs_refresh(&self, turn_running: bool, peers_shown: bool) -> bool {
-        let (last, interval) = if peers_shown {
-            (self.last_beat, SCROLL_PEER_REFRESH)
-        } else if turn_running {
-            (self.last_draw, SCROLL_REFRESH)
+        let spinner =
+            (turn_running || peers_shown) && self.last_beat.elapsed() >= SCROLL_PEER_REFRESH;
+        let repair = if turn_running {
+            SCROLL_REFRESH
         } else {
-            (self.last_draw, SCROLL_IDLE_REFRESH)
+            SCROLL_IDLE_REFRESH
         };
-        self.active && last.elapsed() >= interval
+        self.active && (spinner || self.last_draw.elapsed() >= repair)
+    }
+
+    /// Move the spinners on for a redraw, when a step is due.
+    pub(super) fn step_spinners(&mut self, indicator: &mut StatusIndicator, on_tick: bool) {
+        if spinner_due(self.last_beat.elapsed(), on_tick) {
+            indicator.overlay_advance();
+            self.last_beat = std::time::Instant::now();
+        }
     }
 
     pub(super) fn enter(&mut self, stdout: &mut std::io::Stdout) {
@@ -299,11 +322,9 @@ pub(super) fn scrolled_bottom_rows(
     running: bool,
     view_moved: bool,
 ) -> u16 {
-    let prompt_cols = crate::editor::str_display_width(prompt);
     let prompt_rows = prompt_block_rows(
-        prompt_cols,
-        input_state.display_cursor(),
-        prompt_cols + input_state.display_width(),
+        &format!("{prompt}{}", input_state.line),
+        crate::editor::str_display_width(prompt) + input_state.display_cursor(),
         sug_rows,
         width,
     );

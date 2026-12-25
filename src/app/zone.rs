@@ -147,6 +147,11 @@ pub(super) fn zone_armed() -> bool {
     lock_zone().is_some()
 }
 
+/// Whether the zone is armed and paints: not while the scrolled view hides it.
+pub(super) fn zone_on_screen() -> bool {
+    lock_zone().as_ref().is_some_and(|z| z.on_screen)
+}
+
 /// Arm the zone for a Pending turn: the zone takes the live screen's write
 /// ownership with the span anchored on the screen's last row (the bare
 /// parked prompt — the caller's span render re-anchors with the editor's
@@ -526,6 +531,15 @@ pub(super) fn zone_show() {
     }
 }
 
+/// The `count` rows the prompt and the edited line take in the armed span. An
+/// exactly full last row has the caret on a fresh one the wrapper does not
+/// emit; it is painted empty, over what stood there before the line grew.
+pub(super) fn span_text_rows(styled: &str, width: usize, count: usize) -> Vec<String> {
+    let mut rows = crate::scroll::wrap_styled(styled, width);
+    rows.resize(count.max(rows.len()), String::new());
+    rows
+}
+
 pub(super) fn zone_paint_span(
     theme: &Theme,
     prompt_role: Role,
@@ -543,10 +557,9 @@ pub(super) fn zone_paint_span(
     // The span's rows: the hint row when there is one, then the prompt's wrap
     // extent — the same arithmetic the renderer's budget uses.
     let sug_rows = suggestion_rows(suggestion, width) as usize;
-    let prompt_cols = crate::editor::str_display_width(prompt);
-    let total_cols = prompt_cols + input_state.display_width();
+    let caret = crate::editor::str_display_width(prompt) + input_state.display_cursor();
     let (end_row, cursor_row, cursor_col) =
-        layout_cursor(prompt_cols, input_state.display_cursor(), total_cols, width);
+        layout_cursor(&format!("{prompt}{}", input_state.line), caret, width);
     let bottom_rows = end_row.max(cursor_row) + 1;
     // The span is the screen's bottom rows; a wrap extent taller than the
     // screen clamps (the anchor clamps with it).
@@ -573,19 +586,15 @@ pub(super) fn zone_paint_span(
         let sug = truncate_suggestion(suggestion.unwrap_or(""), width - 1);
         rows.push(theme.out(Role::Hint, &sug).into_owned());
     }
-    let plain = format!(
+    let styled = format!(
         "{}{}",
         theme.out(prompt_role, prompt),
         theme.out(Role::InputText, &input_state.line)
     );
     // The rows paint at absolute rows, the block's last row pinning to the
     // screen's bottom row; a shorter wrapped content leaves the rows above it
-    // to the beat's sweep. An exactly-full last row leaves the cursor on a
-    // pending fresh row the wrapper does not emit — the erase already cleared
-    // it, so nothing is painted there.
-    for line in crate::scroll::wrap_styled(&plain, width) {
-        rows.push(line);
-    }
+    // to the beat's sweep.
+    rows.extend(span_text_rows(&styled, width, bottom_rows));
     // The rows paint at absolute rows: the anchor grew above, so the span's
     // last row is the screen's bottom row and the wrapped content fills the
     // span downward from its top.
@@ -610,13 +619,7 @@ pub(super) fn zone_paint_span(
 /// Rows the prompt block occupies on screen: the optional suggestion row above
 /// it, plus the rows the prompt and the edited line wrap onto. Pure, so the
 /// scrolled screen's row budget can be unit-tested without a terminal.
-pub(super) fn prompt_block_rows(
-    prompt_cols: usize,
-    cursor_cols: usize,
-    total_cols: usize,
-    sug_rows: u16,
-    width: usize,
-) -> u16 {
-    let (end_row, cursor_row, _) = layout_cursor(prompt_cols, cursor_cols, total_cols, width);
+pub(super) fn prompt_block_rows(text: &str, caret: usize, sug_rows: u16, width: usize) -> u16 {
+    let (end_row, cursor_row, _) = layout_cursor(text, caret, width);
     sug_rows + end_row.max(cursor_row) as u16 + 1
 }
