@@ -101,6 +101,12 @@ pub(super) fn spinner_frame(n: usize) -> char {
     SPINNER_FRAMES[n % SPINNER_FRAMES.len()]
 }
 
+/// The next step of the peers' band's clock. It counts modulo the number of
+/// frames: the integer's own wrap is no multiple of it and would skip frames.
+fn next_peer_tick(tick: u8) -> u8 {
+    (tick + 1) % SPINNER_FRAMES.len() as u8
+}
+
 /// Elapsed time of a turn: one decimal below a minute (`0.4s`, `12.4s`),
 /// minutes and whole seconds above it (`1m00s`, `2m03s`). Truncated rather
 /// than rounded, so the display never briefly shows `60.0s`.
@@ -532,7 +538,7 @@ impl StatusIndicator {
         // The idle peers' band advances its own clock here: `tick` runs only
         // where the run's own row is already painted, so the band (painted by
         // the beat or the prompt) would otherwise stand still at rest.
-        self.peer_tick = self.peer_tick.wrapping_add(1);
+        self.peer_tick = next_peer_tick(self.peer_tick);
         self.repaint();
     }
 
@@ -619,7 +625,7 @@ impl StatusIndicator {
     /// beat, so a spawned peer's band animates on an otherwise idle prompt.
     pub(super) fn peer_clock_advance(&mut self) {
         if self.run.is_none() {
-            self.peer_tick = self.peer_tick.wrapping_add(1);
+            self.peer_tick = next_peer_tick(self.peer_tick);
         }
     }
 

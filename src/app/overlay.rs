@@ -17,16 +17,55 @@ pub(super) struct ScrollOverlay {
     /// When the screen was last drawn, so a running turn's pinned spinner can
     /// be refreshed without repainting on every 50ms poll.
     last_draw: std::time::Instant,
+    /// When a redraw last moved the spinners on. Counted apart from
+    /// `last_draw`: a key also redraws the screen, but moves no spinner.
+    pub(super) last_beat: std::time::Instant,
 }
 
 /// How often a scrolled screen is redrawn while a turn runs: often enough for
 /// the pinned spinner to live, rare enough not to flicker.
 pub(super) const SCROLL_REFRESH: Duration = Duration::from_millis(100);
 
-/// How often it is redrawn when no turn is running. Nothing should be writing
-/// underneath it then — but a peer's prompt can start a turn the REPL did not,
-/// so the screen is repaired on a slow beat rather than never.
+/// How often it is redrawn when no turn is running and no subagent row is
+/// shown. Nothing should be writing underneath it then — but a peer's prompt can
+/// start a turn the REPL did not, so the screen is repaired on a slow beat
+/// rather than never.
 pub(super) const SCROLL_IDLE_REFRESH: Duration = Duration::from_secs(1);
+
+/// The least time between two steps of the spinners while subagent rows are
+/// shown. The input loop asks on its `ZONE_RECONCILE_MS` tick, and a tick that
+/// comes too early for this interval leaves the step to the next one: the
+/// longest time between two steps is the tick plus this.
+pub(super) const SCROLL_PEER_REFRESH: Duration = Duration::from_millis(50);
+
+/// How long the idle beat composes the subagent rows from the same reading of
+/// the registry. Each reading opens every file there, and may meet one that is
+/// being rewritten and miss its entry.
+pub(super) const PEER_READING_AGE: Duration = Duration::from_secs(1);
+
+/// The last reading of this session's children from the registry.
+#[derive(Default)]
+pub(super) struct PeerReading {
+    children: Vec<RegistryEntry>,
+    pub(super) taken: Option<std::time::Instant>,
+}
+
+impl PeerReading {
+    /// Read the registry now.
+    pub(super) fn read(&mut self, dir: &Path, id: &crate::id::AgentId) -> &[RegistryEntry] {
+        self.children = crate::ipc::registry::children_of(dir, id).unwrap_or_default();
+        self.taken = Some(std::time::Instant::now());
+        &self.children
+    }
+
+    /// The last reading, taken again once it is [`PEER_READING_AGE`] old.
+    pub(super) fn recent(&mut self, dir: &Path, id: &crate::id::AgentId) -> &[RegistryEntry] {
+        match self.taken {
+            Some(at) if at.elapsed() < PEER_READING_AGE => &self.children,
+            _ => self.read(dir, id),
+        }
+    }
+}
 
 impl ScrollOverlay {
     pub(super) fn new() -> Self {
@@ -35,7 +74,17 @@ impl ScrollOverlay {
             active: false,
             selection: None,
             last_draw: std::time::Instant::now(),
+            last_beat: std::time::Instant::now(),
         }
+    }
+
+    /// An active overlay whose last draw and last spinner step are this old.
+    #[cfg(test)]
+    pub(super) fn pretend_drawn(&mut self, draw: Duration, beat: Duration) {
+        let now = std::time::Instant::now();
+        self.active = true;
+        self.last_draw = now - draw;
+        self.last_beat = now - beat;
     }
 
     /// Whether the overlay owns the screen.
@@ -85,13 +134,17 @@ impl ScrollOverlay {
         self.view.scroll(if up { step } else { -step }, max)
     }
 
-    pub(super) fn needs_refresh(&self, turn_running: bool) -> bool {
-        let interval = if turn_running {
-            SCROLL_REFRESH
+    /// Whether the screen is due for a redraw. `peers_shown`: it carries
+    /// subagent rows, whose spinners have to move whether a turn runs or not.
+    pub(super) fn needs_refresh(&self, turn_running: bool, peers_shown: bool) -> bool {
+        let (last, interval) = if peers_shown {
+            (self.last_beat, SCROLL_PEER_REFRESH)
+        } else if turn_running {
+            (self.last_draw, SCROLL_REFRESH)
         } else {
-            SCROLL_IDLE_REFRESH
+            (self.last_draw, SCROLL_IDLE_REFRESH)
         };
-        self.active && self.last_draw.elapsed() >= interval
+        self.active && last.elapsed() >= interval
     }
 
     pub(super) fn enter(&mut self, stdout: &mut std::io::Stdout) {
@@ -346,19 +399,13 @@ fn glyph_prefix(glyph: Option<char>) -> String {
     glyph.map_or(String::new(), |g| format!("{g} "))
 }
 
-/// The live direct children of this session: the display name/id and the
-/// operating time (`now − started_at`), read from the shared registry.
-/// Liveness is the registry's own reap-on-read — a reaped entry is a finished
-/// subagent, and the removal is decided here, per read.
+/// The live direct children of this session, as a reading of the shared
+/// registry gave them: the display name/id and the operating time
+/// (`now − started_at`, so it advances between two readings). Liveness is the
+/// registry's own reap-on-read — a reaped entry is a finished subagent, and
+/// the removal is decided per read.
 pub(super) fn live_children_states(
-    registry_dir: &Path,
-    self_id: &crate::id::AgentId,
-) -> Vec<(String, std::time::Duration, Option<String>)> {
-    children_states(crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default())
-}
-
-fn children_states(
-    mut children: Vec<RegistryEntry>,
+    mut children: Vec<&RegistryEntry>,
 ) -> Vec<(String, std::time::Duration, Option<String>)> {
     // The band's rows stack from the row just above the block (or the clock)
     // that holds the bottom; the sort keeps the oldest child's row on top —
@@ -371,7 +418,7 @@ fn children_states(
                 .signed_duration_since(e.started_at)
                 .to_std()
                 .unwrap_or_default();
-            (peer_display_name(&e), age, e.turn)
+            (peer_display_name(e), age, e.turn.clone())
         })
         .collect()
 }
@@ -384,9 +431,6 @@ pub(super) fn peer_display_name(e: &crate::ipc::registry::RegistryEntry) -> Stri
 /// the registry read and the composition in one call. `glyph` is the Terminal
 /// Spinner the running rows carry (R3.1); `SPINNER_FRAMES[0]` keeps the pure
 /// rows the pins assert byte-for-byte equal to the shipped ones.
-///
-/// With a `team` its sub-agents come first, as it describes them: the time
-/// counts from the prompt, and an idle one has no row.
 pub(super) fn live_peer_lines(
     registry_dir: &Path,
     self_id: &crate::id::AgentId,
@@ -394,13 +438,26 @@ pub(super) fn live_peer_lines(
     width: usize,
     glyph: char,
 ) -> Vec<String> {
+    let children = crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default();
+    peer_lines_of(&children, team, width, glyph)
+}
+
+/// The composition half of [`live_peer_lines`], over a reading of the registry.
+///
+/// With a `team` its sub-agents come first, as it describes them: the time
+/// counts from the prompt, and an idle one has no row.
+pub(super) fn peer_lines_of(
+    children: &[RegistryEntry],
+    team: Option<&TeamView>,
+    width: usize,
+    glyph: char,
+) -> Vec<String> {
     let Some(team) = team else {
-        let children = live_children_states(registry_dir, self_id);
+        let children = live_children_states(children.iter().collect());
         return peer_status_rows(&children, width, Some(glyph));
     };
-    let children = crate::ipc::registry::children_of(registry_dir, self_id).unwrap_or_default();
     let (members, others): (Vec<_>, Vec<_>) = children
-        .into_iter()
+        .iter()
         .partition(|e| team.is_member(e.name.as_deref()));
     let turn_of = |name: &str| {
         let member = members.iter().find(|e| e.name.as_deref() == Some(name))?;
@@ -408,7 +465,7 @@ pub(super) fn live_peer_lines(
     };
     let mut rows = team.rows(turn_of, width, glyph);
     rows.extend(peer_status_rows(
-        &children_states(others),
+        &live_children_states(others),
         width,
         Some(glyph),
     ));
@@ -465,8 +522,8 @@ pub(super) fn body_slice_at(width: usize, body: usize, offset: usize) -> Vec<cra
 
 /// Draw the scrolled screen: the transcript slice for the current offset, one
 /// row per terminal row, with the bottom block pinned beneath it. Every row is
-/// cleared as it is written, so a redraw never flickers and output a running
-/// turn wrote underneath is repaired.
+/// cleared as it is written and the whole screen is sent as one frame, so a
+/// redraw never flickers and output a running turn wrote underneath is repaired.
 pub(super) fn draw_scroll_overlay(
     overlay: &mut ScrollOverlay,
     stdout: &mut std::io::Stdout,
@@ -501,9 +558,10 @@ pub(super) fn draw_scroll_overlay(
     let selection = overlay
         .selection
         .filter(|sel| sel.offset == overlay.view.offset());
+    let mut frame = Vec::new();
     for r in 0..body {
         let _ = crossterm::queue!(
-            stdout,
+            frame,
             MoveTo(0, r as u16),
             terminal::Clear(ClearType::UntilNewLine)
         );
@@ -515,17 +573,16 @@ pub(super) fn draw_scroll_overlay(
                 Some(span) => std::borrow::Cow::Owned(crate::select::highlight(&row.text, span)),
                 None => std::borrow::Cow::Borrowed(row.text.as_str()),
             };
-            let _ = crossterm::queue!(stdout, Print(painted));
+            let _ = crossterm::queue!(frame, Print(painted));
         }
     }
     // The block below starts clean: its height changes when a turn starts or
     // ends under the scrolled view, and its rows are printed, not erased.
     let _ = crossterm::queue!(
-        stdout,
+        frame,
         MoveTo(0, body as u16),
         terminal::Clear(ClearType::FromCursorDown)
     );
-    let _ = stdout.flush();
 
     // The prompt goes through its own renderer, so the cursor arithmetic —
     // wrapping, multibyte widths, the suggestion row — has one implementation.
@@ -536,8 +593,8 @@ pub(super) fn draw_scroll_overlay(
     // marker are printed above it by the same path. Nothing here is recorded:
     // only `finish_line` writes the transcript, so the elapsed row stays
     // display-only.
-    renderer.render(
-        stdout,
+    renderer.compose(
+        &mut frame,
         RenderParams {
             theme,
             role: bottom.role,
@@ -549,6 +606,7 @@ pub(super) fn draw_scroll_overlay(
             marker: bottom.marker_row(),
         },
     );
+    put_frame(stdout, &frame);
     overlay.last_draw = std::time::Instant::now();
 }
 

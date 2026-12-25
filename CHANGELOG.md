@@ -2,6 +2,12 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.72.0]
+
+### Changed
+
+- **The spinner on the sub-agents' status rows moves smoothly.** It now moves every 150 ms (at most about 200 ms) instead of about once a second: at the prompt, while you type, over an approval question and on the scrolled screen. Each redraw reaches the terminal in one piece, so the faster pace does not flicker.
+
 ## [0.71.0]
 
 ### Added

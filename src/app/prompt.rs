@@ -1,13 +1,15 @@
 use super::*;
 
 /// The parameters of [`render_prompt_with_run`]: the prompt identity
-/// (`theme`, `role`, `prompt`, `input`) plus the optional running turn's
-/// elapsed row (`run_row`), which only the scrolled mid-turn face carries.
+/// (`theme`, `role`, `prompt`, `input`), the subagent rows as the caller
+/// composed them (`peer_lines`), plus the optional running turn's elapsed row
+/// (`run_row`), which only the scrolled mid-turn face carries.
 pub(super) struct PromptRunParams<'a> {
     pub(super) theme: &'a Theme,
     pub(super) role: Role,
     pub(super) prompt: &'a str,
     pub(super) input: &'a InputState,
+    pub(super) peer_lines: Vec<String>,
     pub(super) run_row: Option<String>,
 }
 
@@ -164,6 +166,9 @@ pub(super) struct PromptRenderer {
     /// next beat's comparison starts from what is really drawn now. Cache-only:
     /// never written to the record.
     pub(super) peer_face: Vec<String>,
+    /// The registry reading the band is composed from between two readings.
+    /// No wipe of the region touches it: it says nothing about the screen.
+    pub(super) peer_reading: PeerReading,
 }
 
 impl PromptRenderer {
@@ -174,6 +179,7 @@ impl PromptRenderer {
             hint_rows: 0,
             spare_rows: 0,
             peer_face: Vec::new(),
+            peer_reading: PeerReading::default(),
         }
     }
 
@@ -240,7 +246,7 @@ impl PromptRenderer {
     /// survives the erase and the prompt line holds its row), while callers
     /// that surrender the region — a notice print, a submit echo, the
     /// shutdown — absorb them, so the next print lands directly below the log.
-    pub(super) fn clear_block(&mut self, stdout: &mut std::io::Stdout, keep_spare: bool) {
+    pub(super) fn clear_block(&mut self, stdout: &mut impl Write, keep_spare: bool) {
         use crossterm::cursor::{MoveToColumn, MoveUp};
         // The armed zone: the beat owns the rows above the span and the
         // shared cursor is parked on the pinned prompt's caret — the
@@ -341,7 +347,16 @@ impl PromptRenderer {
     /// immediately above the block's first row. Both are part of the tracked
     /// region, so the fold below counts them and the next render's erase reaches
     /// past them.
+    ///
+    /// The repaint reaches the terminal as one frame: the erase never shows.
     pub(super) fn render(&mut self, stdout: &mut std::io::Stdout, p: RenderParams) {
+        let mut frame = Vec::new();
+        self.compose(&mut frame, p);
+        put_frame(stdout, &frame);
+    }
+
+    /// [`Self::render`] into `frame`, for the caller to send.
+    pub(super) fn compose(&mut self, frame: &mut Vec<u8>, p: RenderParams) {
         use crossterm::cursor::{MoveDown, MoveToColumn, MoveUp};
         use crossterm::style::Print;
 
@@ -371,7 +386,7 @@ impl PromptRenderer {
         // survive this step, because a growing block reuses them instead of
         // painting over the log.
         let old_above = self.peer_rows + self.hint_rows;
-        self.clear_block(stdout, true);
+        self.clear_block(frame, true);
         // Anchor against the block's shrinkage: the rows above the span
         // (peers, elapsed row, marker, hint) decide where the span's bottom
         // row lands. Fewer rows than the last render painted means the block
@@ -384,10 +399,10 @@ impl PromptRenderer {
         // terminal.
         let (move_down, move_up) = hint_anchor(old_above, new_above, self.spare_rows);
         if move_down > 0 {
-            let _ = stdout.execute(MoveDown(move_down));
+            let _ = frame.execute(MoveDown(move_down));
         }
         if move_up > 0 {
-            let _ = stdout.execute(MoveUp(move_up));
+            let _ = frame.execute(MoveUp(move_up));
         }
         self.spare_rows = spare_after_anchor(old_above, new_above, self.spare_rows);
         self.hint_rows = above_rows + sug_rows;
@@ -398,10 +413,10 @@ impl PromptRenderer {
         //    block owns the screen's bottom rows, so these stack from the row
         //    above it.
         for line in peer_lines {
-            let _ = stdout.execute(Print(theme.err(Role::Peer, line)));
+            let _ = frame.execute(Print(theme.err(Role::Peer, line)));
             // CR+LF is required in raw mode; this lands at column 0 of the
             // next row, where the following peer line or the block begins.
-            let _ = stdout.execute(Print("\r\n"));
+            let _ = frame.execute(Print("\r\n"));
         }
         self.peer_rows = peer_lines.len() as u16;
         // The beat's cache: what this paint actually shows, the input loop's
@@ -415,8 +430,8 @@ impl PromptRenderer {
         //     `finish_line` writes the transcript.
         let mut above_rows = 0u16;
         if let Some(run_row) = run_row {
-            let _ = stdout.execute(Print(theme.err(Role::Progress, run_row)));
-            let _ = stdout.execute(Print("\r\n"));
+            let _ = frame.execute(Print(theme.err(Role::Progress, run_row)));
+            let _ = frame.execute(Print("\r\n"));
             above_rows += 1;
         }
 
@@ -426,11 +441,11 @@ impl PromptRenderer {
         //     It is part of the tracked region now, so the fold at the end
         //     counts it and the next render's erase climbs past it.
         if let Some(marker) = marker {
-            let _ = stdout.execute(Print(theme.out(
+            let _ = frame.execute(Print(theme.out(
                 Role::Scrolled,
                 &crate::editor::truncate_display(marker, width.saturating_sub(1)),
             )));
-            let _ = stdout.execute(Print("\r\n"));
+            let _ = frame.execute(Print("\r\n"));
             above_rows += 1;
         }
 
@@ -440,15 +455,15 @@ impl PromptRenderer {
         let sug_rows = suggestion_rows(suggestion, width);
         if sug_rows > 0 {
             let sug = truncate_suggestion(suggestion.unwrap_or(""), width - 1);
-            let _ = stdout.execute(Print(theme.out(Role::Hint, &sug)));
+            let _ = frame.execute(Print(theme.out(Role::Hint, &sug)));
             // CR+LF is required in raw mode; this lands at column 0 of the
             // prompt row, one row below the hint.
-            let _ = stdout.execute(Print("\r\n"));
+            let _ = frame.execute(Print("\r\n"));
         }
 
         // 4. Print prompt + line; the terminal auto-wraps long content.
-        let _ = stdout.execute(Print(theme.out(prompt_role, prompt)));
-        let _ = stdout.execute(Print(theme.out(Role::InputText, &state.line)));
+        let _ = frame.execute(Print(theme.out(prompt_role, prompt)));
+        let _ = frame.execute(Print(theme.out(Role::InputText, &state.line)));
 
         // 5. Compute the target cursor position within the prompt rows. The
         //    measurements are taken from the *plain* text: a style adds no
@@ -463,13 +478,13 @@ impl PromptRenderer {
         //    Both are relative to the prompt row, so the hint above does not
         //    change this step — only the block-relative bookkeeping in 7.
         if end_row > cursor_row {
-            let _ = stdout.execute(MoveUp((end_row - cursor_row) as u16));
+            let _ = frame.execute(MoveUp((end_row - cursor_row) as u16));
         } else if cursor_row > end_row {
             // Cursor belongs on a fresh wrapped row past the printed content
             // (cursor at the end of a line that exactly fills the width).
-            let _ = stdout.execute(MoveDown((cursor_row - end_row) as u16));
+            let _ = frame.execute(MoveDown((cursor_row - end_row) as u16));
         }
-        let _ = stdout.execute(MoveToColumn(cursor_col as u16));
+        let _ = frame.execute(MoveToColumn(cursor_col as u16));
 
         // 6. Remember where the cursor ended up for the next render, counting
         //    the hint row so `clear_block` moves all the way back to the top
@@ -478,8 +493,34 @@ impl PromptRenderer {
         //    scroll marker — so the next erase climbs past them and neither
         //    leaves a stale row behind.
         self.cursor_row = above_rows + sug_rows + cursor_row as u16;
-        let _ = stdout.flush();
     }
+}
+
+/// Send one composed repaint to the terminal as a unit, so that no half of it
+/// is ever shown: in a single write, and marked as a synchronized update for
+/// the frames a terminal needs more than one read for. Terminals that do not
+/// know the marks ignore them.
+///
+/// `Stdout` is line-buffered and would send the text up to the last newline
+/// and the rest apart, so its descriptor is written to directly.
+pub(super) fn put_frame(stdout: &mut std::io::Stdout, frame: &[u8]) {
+    use std::os::fd::AsFd;
+    let unit = synchronized(frame);
+    let mut out = stdout.lock();
+    let _ = out.flush();
+    let _ = match out.as_fd().try_clone_to_owned() {
+        Ok(fd) => std::fs::File::from(fd).write_all(&unit),
+        Err(_) => out.write_all(&unit).and_then(|()| out.flush()),
+    };
+}
+
+/// `frame` between the marks of a synchronized update.
+fn synchronized(frame: &[u8]) -> Vec<u8> {
+    let mut unit = Vec::with_capacity(frame.len() + 16);
+    let _ = crossterm::queue!(unit, terminal::BeginSynchronizedUpdate);
+    unit.extend_from_slice(frame);
+    let _ = crossterm::queue!(unit, terminal::EndSynchronizedUpdate);
+    unit
 }
 
 /// Number of rows the candidate hint occupies above the prompt: 1 when there is

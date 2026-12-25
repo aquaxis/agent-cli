@@ -284,6 +284,12 @@ outcome     Answered | Failed { message } | Cancelled
   tool that blocked the cancel may still be changing things.
 - `PROTOCOL` is checked at `Hello`. An older binary rejects `--sub-agent` and
   exits, which the main agent sees as the link closing before `Hello`.
+- While there are status rows, the input loop's 150 ms tick (`ZONE_RECONCILE_MS`)
+  redraws them with the spinner's next frame, at the prompt and on the scrolled
+  screen, but this beat reads the registry only about once a second
+  (`PEER_READING_AGE`) and composes the rows from the last reading in between,
+  and each repaint goes to the terminal as one synchronized-update frame
+  (`put_frame`).
 
 ## 4. Registry Specification
 

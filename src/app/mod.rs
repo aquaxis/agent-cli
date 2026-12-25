@@ -958,10 +958,10 @@ fn esc_return_redraw(prompt_state: &PromptState) -> Option<(Role, &'static str)>
     }
 }
 
-/// The at-rest band beat's cadence, in 150 ms tick steps: ~1.05 s between
-/// compositions, the rest cadence the scrolled screen's repair beat already
-/// keeps (`SCROLL_IDLE_REFRESH`).
-const IDLE_PEER_BAND_BEAT_TICKS: u64 = 7;
+/// The input loop's reconcile tick. The subagent rows are redrawn on each one
+/// while there are any, so it is also the time between two of their spinner's
+/// frames: at most 200 ms.
+const ZONE_RECONCILE_MS: u64 = 150;
 
 /// Whether the idle peers' band repaints this beat: the freshly composed face
 /// differs from the last painted one.
@@ -982,12 +982,38 @@ fn should_repaint_idle_peers(cache: &[String], fresh: &[String]) -> bool {
     cache.iter().zip(fresh.iter()).any(|(old, new)| old != new)
 }
 
-/// The beat counter's advance: how many ticks to carry to the next beat.
-/// Ticks are counted mod [`IDLE_PEER_BAND_BEAT_TICKS`], so every seventh tick
-/// composes. Pure with [`should_repaint_idle_peers`] so the pin can drive the
-/// cadence without a live timer.
-fn next_idle_peer_band_tick(ticks: u64) -> u64 {
-    (ticks + 1) % IDLE_PEER_BAND_BEAT_TICKS
+/// The subagent rows as they stand now, for either screen. The registry is
+/// read for them when `fresh`; the beats in between go without
+/// ([`PeerReading::recent`]), while the elapsed times, the spinner and what the
+/// team says of its sub-agents are always current.
+fn compose_peer_lines(reading: &mut PeerReading, state: &ReplState, fresh: bool) -> Vec<String> {
+    let children = if fresh {
+        reading.read(&state.registry_dir, &state.id)
+    } else {
+        reading.recent(&state.registry_dir, &state.id)
+    };
+    peer_lines_of(
+        children,
+        state.team.as_deref(),
+        PromptRenderer::terminal_width(),
+        lock_indicator(&state.indicator).peer_spinner_glyph(),
+    )
+}
+
+/// One beat of the band above an idle prompt: the spinner's next frame, and the
+/// face to paint when it differs from the `painted` one.
+///
+/// The clock moves before the compose, not after the paint: a key repaints the
+/// prompt with the clock's frame, and a beat that composed that same frame
+/// again would find nothing to paint and stand still.
+fn idle_peer_beat(
+    reading: &mut PeerReading,
+    state: &ReplState,
+    painted: &[String],
+) -> Option<Vec<String>> {
+    lock_indicator(&state.indicator).peer_clock_advance();
+    let fresh = compose_peer_lines(reading, state, false);
+    should_repaint_idle_peers(painted, &fresh).then_some(fresh)
 }
 
 /// Classify whether a key event should trigger a cancel during the Pending state
@@ -1718,18 +1744,13 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
     // to the turn zone the moment it sees the turn in flight, so the elapsed
     // row is composed above the prompt in every state instead of being painted
     // onto the prompt's own bottom row by the cursor-relative block. Low
-    // frequency: the loop only has to notice, never to race.
-    const ZONE_RECONCILE_MS: u64 = 150;
+    // frequency: the loop only has to notice, never to race. At rest the same
+    // tick is the beat of the subagent rows.
     let mut zone_timer =
         tokio::time::interval(tokio::time::Duration::from_millis(ZONE_RECONCILE_MS));
     zone_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     zone_timer.tick().await; // consume the immediate first tick
 
-    // The at-rest band beat's counter: ticks of this timer are counted in
-    // 150 ms steps and every seventh composes the peers' band again (~1.05 s),
-    // so a sub-agent's status row keeps moving above an idle prompt. Kept in
-    // the loop's locals: only this loop beats.
-    let mut idle_peer_band_ticks: u64 = 0;
     // The wheel scrollback: the terminal has to report mouse events for the
     // whole session, not only while a turn runs, so the input loop owns
     // reporting here (the indicator's own switch is disabled in that case) and
@@ -2762,7 +2783,8 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                 // suspended, and anything a running turn wrote underneath is
                 // repaired.
                 if overlay.is_active()
-                    && (scroll_dirty || overlay.needs_refresh(prompt_state.is_pending()))
+                    && (scroll_dirty
+                        || overlay.needs_refresh(prompt_state.is_pending(), renderer.peer_rows > 0))
                 {
                     draw_scrolled(
                         &mut overlay,
@@ -2770,7 +2792,7 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                         &mut stdout,
                         &state,
                         &input_state,
-                        prompt_state.is_pending(),
+                        scroll_dirty || prompt_state.is_pending(),
                         prompt_state.is_awaiting_approval(),
                     )
                     .await;
@@ -2824,11 +2846,11 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
             // screen the same tick serves the scrolled view's beat instead:
             // the tick is the loop's only periodic wake with no events flowing,
             // so without it the pin's elapsed row would freeze (R6.6) —
-            // `needs_refresh` selects the drawer's 100 ms beat for a running
-            // turn and the 1 s repair beat at rest (R6.5).
+            // `needs_refresh` answers yes on every tick while subagent rows are
+            // shown or a turn runs, and on the 1 s repair beat otherwise (R6.5).
             _ = zone_timer.tick() => {
                 if overlay.is_active() {
-                    if overlay.needs_refresh(prompt_state.is_pending()) {
+                    if overlay.needs_refresh(prompt_state.is_pending(), renderer.peer_rows > 0) {
                         draw_scrolled(
                             &mut overlay,
                             &mut renderer,
@@ -2876,64 +2898,58 @@ async fn run_input_loop_raw(state: Arc<ReplState>, channels: InputLoopChannels) 
                     // prompt is the one thing that still changes — a child
                     // reports a new tool, a new child spawns, a child exits and
                     // its reaped row must go, and the elapsed face advances —
-                    // but no shipped painter recomposes it. A slow beat rides
-                    // this tick: every seventh tick (~1.05 s) the band's face is
-                    // composed fresh and, when it differs from the face last
-                    // painted (the renderer's own cache, kept beside its
-                    // bookkeeping — the truth on screen), the shipped paint
-                    // redraws the band and the clock advances one step per
-                    // repaint, so the spinners animate in step. The compose is
-                    // skipped off-beat and the repaint is skipped when nothing
-                    // changed — an empty-to-empty comparison is naturally free,
-                    // so a session with no peers costs nothing here. The paint
-                    // goes through the shipped path (prompt block only, the
-                    // peers riding the tracked region), so the band stays
-                    // display-only and never enters the transcript.
-                    idle_peer_band_ticks = next_idle_peer_band_tick(idle_peer_band_ticks);
-                    if idle_peer_band_ticks == 0 {
-                        // The compose: the face exactly as the shipped prompt
-                        // render composes it (same registry read, same width,
-                        // the band's spinner phase — pre-advance, like every
-                        // shipped paint).
-                        let glyph = lock_indicator(&state.indicator).peer_spinner_glyph();
-                        let fresh = live_peer_lines(
-                            &state.registry_dir,
-                            &state.id,
-                            state.team.as_deref(),
-                            PromptRenderer::terminal_width(),
-                            glyph,
-                        );
-                        if should_repaint_idle_peers(&renderer.peer_face, &fresh) {
-                            // Repaint in place — no renderer reset here. The
-                            // band is part of the renderer's tracked region
-                            // (`peer_rows` above the prompt, `cursor_row`,
-                            // `spare_rows`, the hint), and that bookkeeping is
-                            // what lets `render`'s erase climb to the top of
-                            // the old band and clear it before the fresh face
-                            // paints. The handoff arms reset because output
-                            // has just moved the cursor to a fresh line; at
-                            // rest nothing has, so a reset would make the erase
-                            // cover the prompt row only and every beat would
-                            // stack a new copy of the band below the old one.
-                            // A shrinking or emptied band is anchored by
-                            // `hint_anchor` (the prompt keeps its row), and
-                            // `render` re-records the face into `peer_face`, so
-                            // the next beat compares against the truth on
-                            // screen.
-                            // With sub-agents the rows also move over a question.
-                            let (role, prompt) = if prompt_state.is_awaiting_approval() {
-                                (Role::Confirm, APPROVAL_PROMPT)
-                            } else {
-                                (Role::PromptSymbol, PROMPT)
-                            };
-                            render_prompt(&mut overlay, &mut renderer, &mut stdout, role, prompt, &state, &input_state).await;
-                            // The clock advances on the repaint only: the glyph
-                            // composed above (and painted) was the pre-advance
-                            // frame, so this step shows on the next beat —
-                            // exactly one advance per repaint, none on a
-                            // skipped beat.
-                            lock_indicator(&state.indicator).peer_clock_advance();
-                        }
+                    // but no shipped painter recomposes it. Every tick composes
+                    // the band's face with the spinner's next frame and, when it
+                    // differs from the face last painted (the renderer's own
+                    // cache, kept beside its bookkeeping — the truth on
+                    // screen), the shipped paint redraws the band. With rows it
+                    // always differs, so the spinners move on every tick; an
+                    // empty-to-empty comparison repaints nothing, so a session
+                    // with no peers only pays for the registry reading, about
+                    // once a second. The paint goes through the shipped path
+                    // (prompt block only, the peers riding the tracked region),
+                    // so the band stays display-only and never enters the
+                    // transcript.
+                    if let Some(peer_lines) =
+                        idle_peer_beat(&mut renderer.peer_reading, &state, &renderer.peer_face)
+                    {
+                        // Repaint in place — no renderer reset here. The
+                        // band is part of the renderer's tracked region
+                        // (`peer_rows` above the prompt, `cursor_row`,
+                        // `spare_rows`, the hint), and that bookkeeping is
+                        // what lets `render`'s erase climb to the top of
+                        // the old band and clear it before the fresh face
+                        // paints. The handoff arms reset because output
+                        // has just moved the cursor to a fresh line; at
+                        // rest nothing has, so a reset would make the erase
+                        // cover the prompt row only and every beat would
+                        // stack a new copy of the band below the old one.
+                        // A shrinking or emptied band is anchored by
+                        // `hint_anchor` (the prompt keeps its row), and
+                        // `render` re-records the face into `peer_face`, so
+                        // the next beat compares against the truth on
+                        // screen.
+                        // With sub-agents the rows also move over a question.
+                        let (role, prompt) = if prompt_state.is_awaiting_approval() {
+                            (Role::Confirm, APPROVAL_PROMPT)
+                        } else {
+                            (Role::PromptSymbol, PROMPT)
+                        };
+                        render_prompt_with_run(
+                            &mut overlay,
+                            &mut renderer,
+                            &mut stdout,
+                            &state,
+                            PromptRunParams {
+                                theme: &state.theme,
+                                role,
+                                prompt,
+                                input: &input_state,
+                                peer_lines,
+                                run_row: None,
+                            },
+                        )
+                        .await;
                     }
                 }
             }
@@ -3286,6 +3302,7 @@ async fn render_prompt(
     state: &Arc<ReplState>,
     input_state: &InputState,
 ) {
+    let peer_lines = compose_peer_lines(&mut renderer.peer_reading, state, true);
     render_prompt_with_run(
         overlay,
         renderer,
@@ -3296,6 +3313,7 @@ async fn render_prompt(
             role,
             prompt,
             input: input_state,
+            peer_lines,
             run_row: None,
         },
     )
@@ -3319,6 +3337,7 @@ async fn render_prompt_with_run(
         role,
         prompt,
         input: input_state,
+        peer_lines: peers,
         run_row,
     } = p;
     // The slash-command hint belongs to the input prompt; the approval prompt
@@ -3335,16 +3354,9 @@ async fn render_prompt_with_run(
     } else {
         role
     };
-    // The subagent rows are composed once per read and shown on both screens:
-    // pinned beside the block on the scrolled screen, rendered in the prompt
-    // block's tracked region on the live screen.
-    let peers = live_peer_lines(
-        &state.registry_dir,
-        &state.id,
-        state.team.as_deref(),
-        PromptRenderer::terminal_width(),
-        lock_indicator(&state.indicator).peer_spinner_glyph(),
-    );
+    // The subagent rows are shown on both screens: pinned beside the block on
+    // the scrolled screen, rendered in the prompt block's tracked region on the
+    // live screen.
     if overlay.is_active() {
         draw_scroll_overlay(
             overlay,
@@ -3356,7 +3368,7 @@ async fn render_prompt_with_run(
                 prompt,
                 input: input_state,
                 suggestion: sug.as_deref(),
-                peer_lines: peers.clone(),
+                peer_lines: peers,
                 run_row,
                 text: overlay.view_active().then(|| SCROLLED_MARK.to_string()),
             },
@@ -3408,14 +3420,15 @@ async fn render_prompt_with_run(
 
 /// Redraw the scrolled screen from whatever the REPL is currently doing: the
 /// prompt (or the approval prompt) when it waits for input, the running turn's
-/// spinner row when it does not.
+/// spinner row when it does not. `fresh_peers`: read the registry for the
+/// subagent rows, as every redraw does but the beat at rest.
 async fn draw_scrolled(
     overlay: &mut ScrollOverlay,
     renderer: &mut PromptRenderer,
     stdout: &mut std::io::Stdout,
     state: &Arc<ReplState>,
     input_state: &InputState,
-    _pending: bool,
+    fresh_peers: bool,
     awaiting_approval: bool,
 ) {
     // The block is suspended while the overlay owns the screen, so the spinner
@@ -3429,6 +3442,8 @@ async fn draw_scrolled(
         ind.peer_clock_advance();
         ind.overlay_status_row()
     };
+    overlay.last_beat = std::time::Instant::now();
+    let peer_lines = compose_peer_lines(&mut renderer.peer_reading, state, fresh_peers);
     let (role, prompt) = if awaiting_approval {
         (Role::Confirm, APPROVAL_PROMPT)
     } else {
@@ -3444,6 +3459,7 @@ async fn draw_scrolled(
             role,
             prompt,
             input: input_state,
+            peer_lines,
             run_row,
         },
     )
@@ -5134,7 +5150,8 @@ mod tests {
             )
             .unwrap();
         }
-        let states = live_children_states(tmp.path(), &parent);
+        let children = crate::ipc::registry::children_of(tmp.path(), &parent).unwrap();
+        let states = live_children_states(children.iter().collect());
         assert_eq!(states.len(), 2, "both live children read: {states:?}");
         assert_eq!(states[0].0, "zed", "the oldest child first: {states:?}");
         assert_eq!(states[1].0, "apple", "the newest last: {states:?}");
@@ -5389,15 +5406,12 @@ mod tests {
             SPINNER_FRAMES[0],
             "the clock wraps at the cycle's end"
         );
-        // The `u8` field wraps far past the cycle the same way (`usize::from`
-        // keeps the cast exact).
-        idle.peer_tick = u8::MAX;
-        idle.peer_clock_advance();
-        assert_eq!(
-            idle.peer_spinner_glyph(),
-            SPINNER_FRAMES[0],
-            "the clock's own wrap agrees"
-        );
+        // Far past the integer's own range every step is the next frame: 256 is
+        // no multiple of the cycle, so a wrap there would skip frames.
+        for step in 1..=3 * 256 {
+            idle.peer_clock_advance();
+            assert_eq!(idle.peer_spinner_glyph(), spinner_frame(step), "{step}");
+        }
     }
 
     // --- the idle peers' band beat (D2): the decision and the cadence ---
@@ -5452,40 +5466,62 @@ mod tests {
         );
     }
 
+    /// Enter a live child of `state` in its registry; returns the entry's file.
+    fn register_child(state: &ReplState, name: &str) -> PathBuf {
+        let dir = &state.registry_dir;
+        let mut entry = crate::hand_over::testing::entry(std::process::id(), &dir.join(name));
+        std::fs::write(&entry.socket, "").unwrap();
+        entry.name = Some(name.into());
+        entry.ancestors = vec![state.id.clone()];
+        let file = dir.join(format!("{}.json", entry.id));
+        std::fs::write(&file, serde_json::to_string(&entry).unwrap()).unwrap();
+        file
+    }
+
     #[test]
-    fn the_glyph_advanced_once_per_repaint_not_for_beats_in_between() {
-        // Pin (d): the count returned is `next` — the glyph composes from the
-        // beat's counter — so the beat can drive the tick counter; the shipped
-        // `StatusIndicator::peer_clock_advance` (pinned in
-        // `the_band_leads_with_the_spinner_in_phase_with_the_session`) is
-        // invoked on a change alone.
-        // The counter walks 1..N−1 between beats and lands on 0 — the compose
-        // tick — exactly once per beat: seven steps from 0 return to 0.
-        assert_eq!(
-            next_idle_peer_band_tick(0),
-            1,
-            "the beat counts up between compositions"
-        );
-        assert_ne!(
-            next_idle_peer_band_tick(0),
-            0,
-            "the first tick after a composition is off-beat"
-        );
-        // Off-beat ticks do not compose. The composition is the `== 0` gate.
-        assert_eq!(next_idle_peer_band_tick(IDLE_PEER_BAND_BEAT_TICKS - 1), 0);
-        // One full cadence: exactly one of the seven ticks composes.
-        let (mut ticks, mut compose_ticks) = (0u64, 0u64);
-        for _ in 0..IDLE_PEER_BAND_BEAT_TICKS {
-            ticks = next_idle_peer_band_tick(ticks);
-            if ticks == 0 {
-                compose_ticks += 1;
-            }
+    fn the_glyph_advances_once_on_every_tick_while_there_are_rows() {
+        // Pin (d): every tick of the loop's timer paints the next frame, so the
+        // tick is the time between two frames.
+        assert!(Duration::from_millis(ZONE_RECONCILE_MS) <= Duration::from_millis(200));
+        let dir = TempDir::new().unwrap();
+        let state = build_state(dir.path());
+        register_child(&state, "kid");
+        let mut reading = PeerReading::default();
+        let mut painted = Vec::new();
+        for step in 1..=25 {
+            painted = idle_peer_beat(&mut reading, &state, &painted).expect("a repaint per tick");
+            assert_eq!(painted.len(), 1);
+            assert!(painted[0].starts_with(spinner_frame(step)), "{painted:?}");
+            // A key between two ticks repaints the same frame, and must not
+            // cost the next tick its step.
+            painted = compose_peer_lines(&mut reading, &state, true);
+            assert!(painted[0].starts_with(spinner_frame(step)), "{painted:?}");
         }
-        assert_eq!(ticks, 0, "the cadence returns to the compose tick");
-        assert_eq!(
-            compose_ticks, 1,
-            "exactly one of the seven ticks composes the band"
-        );
+    }
+
+    #[test]
+    fn the_beat_reads_the_registry_about_once_a_second() {
+        assert!(PEER_READING_AGE <= Duration::from_millis(1_050));
+        let dir = TempDir::new().unwrap();
+        let state = build_state(dir.path());
+        let file = register_child(&state, "kid");
+        let mut reading = PeerReading::default();
+        let painted = idle_peer_beat(&mut reading, &state, &[]).expect("the child's row");
+        std::fs::remove_file(file).unwrap();
+        // Held young, so a slow test machine cannot age it.
+        reading.taken = Some(std::time::Instant::now() + Duration::from_secs(60));
+        let between = idle_peer_beat(&mut reading, &state, &painted).expect("the next frame");
+        assert_eq!(between.len(), 1, "composed from the last reading");
+        reading.taken = Some(std::time::Instant::now() - PEER_READING_AGE);
+        let gone = idle_peer_beat(&mut reading, &state, &between).expect("a lost row is a change");
+        assert!(gone.is_empty(), "read again: {gone:?}");
+        // Without rows nothing is painted, however often it beats.
+        for _ in 0..20 {
+            assert_eq!(idle_peer_beat(&mut reading, &state, &gone), None);
+        }
+        // Any other repaint reads at once.
+        register_child(&state, "new");
+        assert_eq!(compose_peer_lines(&mut reading, &state, true).len(), 1);
     }
 
     #[test]
@@ -5523,12 +5559,7 @@ mod tests {
         // branch must sit behind `overlay.is_active()`, `turn_in_flight` and
         // `zone_armed() && prompt_state.is_ready()` — the loop's source order
         // is the shipped painters' priority.
-        let src = match std::fs::read_to_string(
-            file!().trim_end_matches("mod.rs").to_owned() + "app/mod.rs",
-        ) {
-            Ok(s) => s,
-            Err(_) => return, // unreadable source: the pin cannot bind, no failure
-        };
+        let src = include_str!("mod.rs");
         let overlay_arm = src
             .find("_ = zone_timer.tick() => {")
             .expect("the reconcile tick arm is where the rest beat rides");
@@ -5542,16 +5573,21 @@ mod tests {
             .find("} else if prompt_state.is_ready() || !undisturbed {")
             .expect("the at-rest branch rides last");
         assert!(
-            rest_brace > turn_arm && rest_brace > handoff_arm,
+            rest_brace > turn_arm + handoff_arm,
             "the at-rest band beat sits behind the shipped arms"
         );
-        // The branch body's own gates keep it that way: the compose happens
-        // only on the beat (the helper above) and the paint only on a change.
-        let branch = &src[overlay_arm + rest_brace..];
+        // The branch beats on every tick: past its comment, the beat is the
+        // first thing in it, and the paint hangs on its answer alone.
+        let code: String = src[overlay_arm + rest_brace..]
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .take(3)
+            .collect();
         assert!(
-            branch.contains("next_idle_peer_band_tick(idle_peer_band_ticks)")
-                && branch.contains("should_repaint_idle_peers(&renderer.peer_face, &fresh)"),
-            "the beat's guards are the shipped helpers, in the branch"
+            code.starts_with("if let Some(peer_lines) =idle_peer_beat("),
+            "no gate stands between the tick and the beat: {code}"
         );
     }
 
@@ -5561,8 +5597,8 @@ mod tests {
         // before the repaint zeroes `peer_rows`/`cursor_row`, the erase then
         // climbs nothing, and every beat appends a fresh copy of the band
         // below the old one (the band streams into the scrollback). Bound on
-        // the shipped source: the at-rest branch, up to its clock advance,
-        // holds the repaint and no reset. (The renderer half — a shrinking or
+        // the shipped source: the at-rest branch holds the repaint and no
+        // reset. (The renderer half — a shrinking or
         // emptied band anchored with the prompt on its row — is the pure
         // `hint_anchor`/`spare_after_anchor` pins'; a live `render` sequence
         // is not asserted here because the zone flag `clear_block` reads is
@@ -5577,12 +5613,11 @@ mod tests {
                 .expect("the at-rest branch");
         let end = rest
             + src[rest..]
-                .find("peer_clock_advance();")
-                .expect("the beat's clock advance closes the repaint");
+                .find("// A `!` command is running: print what it produces")
+                .expect("the arm after the tick's");
         let branch = &src[rest..end];
         assert!(
-            branch.contains("should_repaint_idle_peers(&renderer.peer_face, &fresh)")
-                && branch.contains("render_prompt("),
+            branch.contains("idle_peer_beat(") && branch.contains("render_prompt_with_run("),
             "the bound slice is the idle beat's repaint"
         );
         assert!(
@@ -5597,8 +5632,8 @@ mod tests {
         // included) to echo the submitted line. A slash command that starts
         // no turn leaves the loop Ready, so its dispatch arm must repaint the
         // prompt itself: the idle beat only notices the emptied `peer_face`
-        // on its next seventh tick, and until then the band and the prompt
-        // are gone (the live `/send --ask` gap). `Continue` always did;
+        // on its next tick, and without rows never, and until then the band
+        // and the prompt are gone (the live `/send --ask` gap). `Continue` always did;
         // `SpawnedAsk` stored the runner and painted nothing. Bound on the
         // shipped source (a live render sequence is not asserted: the zone
         // flag is process-global and parallel tests arm it).
@@ -5770,22 +5805,38 @@ mod tests {
 
     #[test]
     fn the_scrolled_screen_keeps_its_own_idle_beat() {
-        // Pin (g): the scrolled screen's at-rest beat is its own — the
-        // `overlay.needs_refresh` gate is untouched by this repair, so a
-        // peer spawned under the scrolled view keeps repairing on the same
-        // 1 s beat (the constants' pins).
+        // Pin (g): without subagent rows the scrolled screen keeps its two
+        // beats, 1 s at rest and 100 ms under a turn, counted from the last
+        // draw of any kind.
         assert_eq!(SCROLL_IDLE_REFRESH, Duration::from_secs(1));
         assert_eq!(SCROLL_REFRESH, Duration::from_millis(100));
-        // The at-rest band beat's cadence sits on the loop's own clock: the new
-        // arm rides the shipped `ZONE_RECONCILE_MS` = 150 ms reconcile timer
-        // (checked by the branch pin above), so seven ticks land at ~1.05 s —
-        // the same idle cadence the overlay holds, arriving through an arm the
-        // overlay never fires.
-        assert_eq!(
-            IDLE_PEER_BAND_BEAT_TICKS * 150,
-            Duration::from_millis(1_050).as_millis() as u64,
-            "seven 150 ms ticks: ~1.05 s, the scrolled beat's idle cadence"
-        );
+        let mut overlay = ScrollOverlay::new();
+        overlay.pretend_drawn(Duration::from_millis(500), Duration::from_secs(60));
+        assert!(!overlay.needs_refresh(false, false));
+        assert!(overlay.needs_refresh(true, false));
+        overlay.pretend_drawn(Duration::from_secs(1), Duration::ZERO);
+        assert!(overlay.needs_refresh(false, false));
+    }
+
+    #[test]
+    fn the_scrolled_spinner_moves_at_least_every_200_ms() {
+        // The loop asks on its tick only. Wherever between two ticks the last
+        // step was made (the wheel makes one at any time), the first tick that
+        // finds the screen due comes within 200 ms of it — also when a key has
+        // redrawn the screen just before, which moves no spinner.
+        let mut overlay = ScrollOverlay::new();
+        for turn_running in [false, true] {
+            for since_tick in 0..ZONE_RECONCILE_MS {
+                let gap = (1..)
+                    .map(|n| n * ZONE_RECONCILE_MS - since_tick)
+                    .find(|gap| {
+                        overlay.pretend_drawn(Duration::ZERO, Duration::from_millis(*gap));
+                        overlay.needs_refresh(turn_running, true)
+                    })
+                    .unwrap();
+                assert!(gap <= 200, "{gap} ms, stepped {since_tick} ms after a tick");
+            }
+        }
     }
 
     // --- the armed composition's own geometry (the live screen's zone) ---
@@ -6445,9 +6496,9 @@ mod tests {
             !live.contains("self.spare_rows = 0;"),
             "the live erase must not forget the spare on the render path"
         );
-        let r = src.find("pub(super) fn render(").expect("render");
+        let r = src.find("pub(super) fn compose(").expect("compose");
         let clear = r + src[r..]
-            .find("self.clear_block(stdout, true);")
+            .find("self.clear_block(frame, true);")
             .expect("keep-spare erase");
         let anchor = clear
             + src[clear..]
@@ -6633,6 +6684,40 @@ mod tests {
         assert_eq!(renderer.peer_rows, 1);
         assert_eq!(renderer.spare_rows, 0);
         renderer.reset();
+    }
+
+    #[test]
+    fn a_repaint_is_one_frame_from_the_erase_to_the_caret() {
+        let mut renderer = PromptRenderer::new();
+        let mut frame = Vec::new();
+        let input = InputState::new();
+        renderer.compose(
+            &mut frame,
+            RenderParams {
+                theme: &Theme::plain(),
+                role: Role::PromptSymbol,
+                prompt: PROMPT,
+                input: &input,
+                suggestion: None,
+                peer_lines: &["peer alpha · 1.0s".to_string()],
+                run_row: None,
+                marker: None,
+            },
+        );
+        let frame = String::from_utf8(frame).unwrap();
+        assert!(frame.contains(&format!("peer alpha · 1.0s\r\n{PROMPT}")));
+        // Both screens send what they composed in one piece, and nothing else.
+        let prompt = include_str!("prompt.rs");
+        let render = &prompt[prompt.find("pub(super) fn render(").unwrap()..];
+        let render = &render[..render.find("\n    }").unwrap()];
+        let overlay = include_str!("overlay.rs");
+        let draw = &overlay[overlay.find("pub(super) fn draw_scroll_overlay(").unwrap()..];
+        let draw = &draw[..draw.find("\n}").unwrap()];
+        for body in [render, draw] {
+            assert_eq!(body.matches("put_frame(stdout, &frame);").count(), 1);
+            // The parameter and that call: no other write.
+            assert_eq!(body.matches("stdout").count(), 2, "{body}");
+        }
     }
 
     #[test]

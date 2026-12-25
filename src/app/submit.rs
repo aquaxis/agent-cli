@@ -367,8 +367,8 @@ pub(super) async fn submit_line(
                 // the loop's select arms print their outcomes when they
                 // arrive. No turn starts, so the prompt (and the peers' band
                 // that `finish_line` surrendered with it) repaints now, below
-                // the echo — left to the idle beat, both were gone for up to a
-                // beat (~1.05 s).
+                // the echo — left to the idle beat, both would be gone
+                // until the next tick, and without rows the prompt for good.
                 CommandResult::SpawnedAsk(run) => {
                     work.pending_asks.push(run);
                     view.renderer.reset_holding(echo_hold);
