@@ -27,11 +27,11 @@ thinking    = true
 # bin       = "claude"       # executable name (resolved via PATH) or full path
 # model     = "opus"         # --model; omit to use Claude Code's own default
 # mode      = "delegation"   # "delegation" (Claude Code runs its own tools)
-#                            # | "gateway"  (--tools "", chat only: agent-cli's
-#                            #               tools cannot be offered to it)
+#                            # | "gateway"  (no tools: agent-cli's own cannot
+#                            #               be offered to it either)
 # transport = "stream"       # "stream" (token streaming) | "oneshot"
 # session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
-# tools              = ["Bash", "Read"]  # --tools
+# tools              = ["Bash", "Read"]  # --tools; [] = no tools at all
 # allowed_tools      = ["Bash(git *)"]   # --allowed-tools
 # disallowed_tools   = ["WebFetch"]      # --disallowed-tools
 # permission_mode    = "auto"            # --permission-mode
@@ -41,27 +41,29 @@ thinking    = true
 # extra_args         = []                # passed through verbatim
 
 [provider.codex-cli]
-# Drives the locally installed OpenAI Codex CLI as a backend. Set
-# app_server = true to use a resident `codex app-server --listen stdio://`
-# child and its JSON-RPC protocol instead of per-turn `codex exec` processes.
+# Drives the locally installed OpenAI Codex CLI as a backend: one resident
+# `codex app-server` child that exchanges JSON in both directions.
 # No API key: it uses whatever authentication Codex itself already has (e.g. a
 # ChatGPT login). Delegation only — codex runs its own tools inside its own
 # sandbox; agent-cli's tools cannot be offered to it.
 # bin        = "codex"              # executable name (resolved via PATH) or path
-# model      = "gpt-5.1"            # -m; omit to use Codex's own default
-# transport  = "items"              # "items" (--json item stream) | "oneshot"
-#                                   # ("oneshot" buffers the whole turn and
-#                                   # yields the final reply once, via -o)
-# app_server = false                # true: resident app-server JSON-RPC wire
+# model      = "gpt-5.1"            # omit to use Codex's own default
+# transport  = "app-server"         # "app-server" (JSON-RPC both ways)
+#                                   # | "items" (one `codex exec --json` per
+#                                   # turn: the prompt goes in as text)
+#                                   # | "oneshot" (the same, but only the last
+#                                   # message is delivered, at the end)
+# app_server = true                 # older spelling of transport = "app-server"
 # session    = "persistent"         # "persistent" (resume the codex thread)
-#                                   # | "ephemeral" (--ephemeral, sessionless)
-# sandbox           = "workspace-write"  # -s read-only|workspace-write|danger-full-access
-# add_dir           = []                 # --add-dir, repeated per directory
-# approval_policy   = "never"            # -c approval_policy=...
-# bypass_sandbox_and_approvals = false   # --dangerously-bypass-approvals-and-sandbox
-# skip_git_repo_check = true            # --skip-git-repo-check
+#                                   # | "ephemeral" (sessionless)
+# sandbox           = "workspace-write"  # read-only|workspace-write|danger-full-access
+# add_dir           = []                 # further directories codex may write to
+# approval_policy   = "never"            # requests for approval are refused
+# bypass_sandbox_and_approvals = false   # no sandbox and no approvals (dangerous)
+# skip_git_repo_check = true             # false needs "items" or "oneshot"
 # turn_timeout_secs = 900
-# extra_args        = []                 # passed through verbatim
+# extra_args        = []                 # "app-server" takes -c, --enable, --disable
+#                                        # and --strict-config; others need "items"
 
 [provider.codex]
 model       = "gpt-4.1"
@@ -387,30 +389,36 @@ pub struct ProviderEntry {
     /// `None`/absent => server default (non-deterministic).
     #[serde(default)]
     pub seed: Option<u64>,
-    /// claude-cli only: the Claude Code executable. A value containing a path
-    /// separator is used as-is; otherwise it is resolved through `PATH`.
-    /// `None`/absent => `"claude"`.
+    /// CLI child backends (`claude-cli`, `codex-cli`) only: the executable. A
+    /// value containing a path separator is used as-is; otherwise it is
+    /// resolved through `PATH`. `None`/absent => `"claude"` or `"codex"`.
     #[serde(default)]
     pub bin: Option<String>,
     /// claude-cli only: who owns the agent loop. `"delegation"` (default)
     /// lets Claude Code run its own tools; `"gateway"` passes `--tools ""` and
-    /// uses it as a chat-only backend. Unknown values are rejected.
+    /// `--strict-mcp-config` and uses it as a chat endpoint without tools.
+    /// Unknown values are rejected.
     #[serde(default)]
     pub mode: Option<String>,
-    /// claude-cli only: `"stream"` (default, `--output-format stream-json`
-    /// with token-level deltas) or `"oneshot"` (one child per turn,
-    /// `--output-format json`). Unknown values are rejected.
+    /// CLI child backends only. Unknown values are rejected.
+    /// claude-cli: `"stream"` (default, token-level deltas) or `"oneshot"` (one
+    /// child per turn, the last result as a whole). Both exchange stream-json
+    /// in both directions.
+    /// codex-cli: `"app-server"` (default, one resident child, JSON-RPC in both
+    /// directions), `"items"` (one `codex exec --json` child per turn) or
+    /// `"oneshot"` (the same, but only the last message is delivered, at the end).
     #[serde(default)]
     pub transport: Option<String>,
-    /// claude-cli only, delegation mode only: `"persistent"` (default) reuses
-    /// one Claude Code session across turns and sends only new messages;
-    /// `"ephemeral"` passes `--no-session-persistence` and re-sends the
-    /// transcript each turn. Unknown values are rejected.
+    /// CLI child backends only (claude-cli: delegation mode only):
+    /// `"persistent"` (default) reuses one session of the program across turns
+    /// and sends only new messages; `"ephemeral"` lets it keep no session and
+    /// re-sends the transcript each turn. Unknown values are rejected.
     #[serde(default)]
     pub session: Option<String>,
     /// claude-cli only: built-in Claude Code tools to enable (`--tools`).
-    /// `None`/absent => flag omitted (Claude Code's own default set). Ignored
-    /// in gateway mode, which always sends `--tools ""`.
+    /// `None`/absent => flag omitted (Claude Code's own default set). An empty
+    /// list adds `--strict-mcp-config`, so that no MCP tools remain either.
+    /// Ignored in gateway mode, which always runs without tools.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
     /// claude-cli only: `--allowed-tools`. `None`/absent => flag omitted.
@@ -419,7 +427,7 @@ pub struct ProviderEntry {
     /// claude-cli only: `--disallowed-tools`. `None`/absent => flag omitted.
     #[serde(default)]
     pub disallowed_tools: Option<Vec<String>>,
-    /// claude-cli only: per-turn wall-clock limit in seconds. On expiry the
+    /// CLI child backends only: limit for the whole turn in seconds. On expiry the
     /// child is killed and the turn ends with an error, leaving the provider
     /// usable for the next turn. `None`/absent => 900.
     #[serde(default)]
@@ -437,11 +445,14 @@ pub struct ProviderEntry {
     #[serde(default)]
     pub system_prompt_mode: Option<String>,
     /// CLI child backends (`claude-cli`, `codex-cli`) only: extra CLI
-    /// arguments appended verbatim before the prompt. Escape hatch for flags
-    /// this config does not model.
+    /// arguments appended verbatim. Escape hatch for flags this config does
+    /// not model. The codex app-server takes `-c`/`--config`, `--enable`,
+    /// `--disable` and `--strict-config` only; any other argument selects
+    /// `items` when no transport is written, and is an error when the
+    /// app-server is.
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
-    /// codex-cli only: sandbox policy passed as `-s` on every turn.
+    /// codex-cli only: sandbox policy, sent with every turn.
     /// `"workspace-write"` by default — codex's own default is read-only,
     /// which would block every command delegation must run. The accepted
     /// values are codex's: `read-only` | `workspace-write` |
@@ -450,33 +461,33 @@ pub struct ProviderEntry {
     #[serde(default)]
     pub sandbox: Option<String>,
     /// codex-cli only: additional directories codex may write alongside the
-    /// workspace (repeated `--add-dir` flags).
+    /// workspace (`runtimeWorkspaceRoots` for the app-server, repeated
+    /// `--add-dir` flags for `codex exec`).
     #[serde(default)]
     pub add_dir: Option<Vec<String>>,
-    /// codex-cli only: approval policy passed as `-c approval_policy=...`.
-    /// codex's values (`untrusted`, `on-failure`, `on-request`, `never`) are
-    /// passed through unvalidated.
+    /// codex-cli only: approval policy, passed through unvalidated.
+    /// `None`/absent => `never`. Whatever codex then asks for is refused,
+    /// because nobody can answer it. `on-failure` is sent to the app-server as
+    /// `on-request`, since its protocol does not have it any more.
     #[serde(default)]
     pub approval_policy: Option<String>,
-    /// codex-cli only: pass `--dangerously-bypass-approvals-and-sandbox`,
-    /// skipping every approval and sandboxing (dangerous; intended for
-    /// externally-sandboxed environments). `None`/absent => flag omitted.
+    /// codex-cli only: skip every approval and sandboxing (dangerous; intended
+    /// for externally-sandboxed environments). The app-server gets sandbox
+    /// `danger-full-access` with approval policy `never`, `codex exec` the flag
+    /// `--dangerously-bypass-approvals-and-sandbox`. `None`/absent => `false`.
     #[serde(default)]
     pub bypass_sandbox_and_approvals: Option<bool>,
-    /// codex-cli only: pass `--skip-git-repo-check` so codex runs outside a
-    /// trusted git directory. `true` by default — agent-cli may legitimately
-    /// run codex from a directory that is not a git repository at all, and
-    /// delegation is exactly the shape that must not ask before each tool;
-    /// set `false` to honor codex's own trust gate.
+    /// codex-cli only: let codex run outside a trusted git directory. `true`
+    /// by default — agent-cli may legitimately run codex from a directory that
+    /// is not a git repository at all, and delegation is exactly the shape
+    /// that must not ask before each tool; set `false` to honor codex's own
+    /// trust gate. Only `codex exec` has that gate, so `false` selects `items`
+    /// when no transport is written, and is an error when the app-server is.
     #[serde(default)]
     pub skip_git_repo_check: Option<bool>,
-    /// codex-cli only: JSON access through a resident
-    /// `codex app-server --listen stdio://` child instead of the per-turn
-    /// `codex exec` child. Opt-in; `None`/absent => `false` (the exec wire is
-    /// unchanged). Selecting it alone also switches the transport to
-    /// `app-server`; the exec-only knobs (`transport`, `skip_git_repo_check`,
-    /// `bypass_sandbox_and_approvals`, non-empty `add_dir`/`extra_args`) have
-    /// no counterpart in the JSON protocol and are rejected in this mode.
+    /// codex-cli only: older spelling of the transport. `true` means
+    /// `transport = "app-server"`, the default, and contradicts any other
+    /// transport. `false` without a transport means `"items"`.
     #[serde(default)]
     pub app_server: Option<bool>,
 }

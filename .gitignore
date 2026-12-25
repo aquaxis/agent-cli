@@ -27,7 +27,8 @@ Cargo.lock.bak
 # localfile
 report_*
 
-# codex-cli backend: oneshot transport writes the final reply here
+# codex-cli backend: versions before 0.74.0 wrote the oneshot reply here; the
+# file is no longer written, but an old one may remain
 .agent-cli-codex-cli-last.txt
 AI_LOG/
 AI_PRJ_REQUIREMENTS.md

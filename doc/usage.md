@@ -411,7 +411,7 @@ approve? [y/N]:
 
 The line you are typing stays. `[info] cancelling <sub-agent>` is printed at once, and the prompt is reported as cancelled when the sub-agent has stopped. If that takes longer than 10 seconds, it is reported as cancelled and the sub-agent's process is ended. After a cancel the sub-agent is used again, except with `claude-cli`, `codex-cli` and a local `opencode` server, where a new one takes its place.
 
-A command that `bash` or `monitor` has already started is not stopped by any of this: it can go on after the cancel and still change files.
+A command that `bash` or `monitor` has already started, or that Codex runs with `codex-cli`, is not stopped by any of this: it can go on after the cancel and still change files.
 
 #### Side Effects to Know
 
@@ -566,7 +566,9 @@ inside Claude Code and reported afterwards, so `auto_approve_tools`,
 `--auto-approve-tools`, `/auto`, and persona allow / deny lists do not gate
 them. Restrict that backend with its own `tools` / `allowed_tools` /
 `disallowed_tools` / `permission_mode` keys instead — see
-[`doc/providers/claude-cli.md`](providers/claude-cli.md).
+[`doc/providers/claude-cli.md`](providers/claude-cli.md). `codex-cli` runs its
+tools inside Codex in the same way; restrict it with `sandbox` / `add_dir` /
+`approval_policy` — see [`doc/providers/codex-cli.md`](providers/codex-cli.md).
 
 ### Suppressing `[thinking]` Output
 
@@ -644,7 +646,7 @@ agent-cli run --provider claude-cli
 
 In the default `mode = "delegation"` Claude Code runs its own tools inside its
 own process, so agent-cli's tools and its approval prompt are not part of the
-turn; `mode = "gateway"` is chat-only. See
+turn; with `mode = "gateway"` it runs without tools. See
 [`doc/providers/claude-cli.md`](providers/claude-cli.md).
 
 ### 4. Two-process coordination (claude x ollama)
@@ -841,4 +843,5 @@ To reset the conversation context (System / User / Assistant / ToolResult) sent 
 - In the interactive start, `/clear` waits for the prompts entered before it (`[queued] /clear`), then forgets the conversation and ends the sub-agents: `[info] conversation cleared (N entries removed; persona retained)`. What you enter after it waits too and starts with an empty conversation.
 - With piped input it removes the User / Assistant / ToolResult messages: `[info] conversation history cleared (N message(s) removed; persona retained)`.
 - To change the persona itself, use `/reload-persona` in combination.
+- With `claude-cli` and `codex-cli`, `/clear` also starts a new conversation in the program behind the backend, which otherwise keeps a session of its own.
 - `/clear` does not delete the conversation logs at `<log_dir>/<agent-id>/<timestamp>.jsonl`; you can review them later.

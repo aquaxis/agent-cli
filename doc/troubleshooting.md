@@ -133,7 +133,8 @@ Working as configured — the message names the rule that refused it.
   leaves `!rm` alone; use `[shell] enabled = false` to turn `!` off.
 - **The `claude-cli` backend in delegation mode is out of reach.** Its tools
   run inside Claude Code. Use that backend's own `permission_mode` /
-  `allowed_tools` / `disallowed_tools`.
+  `allowed_tools` / `disallowed_tools`. The same holds for `codex-cli`, whose
+  tools run inside Codex: use its `sandbox` / `add_dir` / `approval_policy`.
 - **A rule is not a sandbox.** Only the leading words of a command are
   inspected, so `bash(rm:*)` does not stop `/bin/rm`, `sh -c rm`,
   `cd x && rm -rf .`, or a script that calls `rm`. If you need a boundary that
@@ -246,7 +247,8 @@ FAIL: provider error (opencode): HTTP 400 Bad Request
 
 Applies to `kind = "claude-cli"`, which drives the local `claude` CLI as a
 child process. Full reference: [`doc/providers/claude-cli.md`](providers/claude-cli.md).
-Behaviour below was observed with Claude Code `2.1.233`.
+Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
+[`doc/providers/codex-cli.md`](providers/codex-cli.md#troubleshooting).
 
 ### `Claude Code executable not found` at startup, or `doctor` reports `bin ...: NOT found`
 
@@ -269,10 +271,12 @@ Behaviour below was observed with Claude Code `2.1.233`.
 
 ### The model describes the tool it would use instead of using it
 
-- `mode = "gateway"` passes `--tools ""`, which makes the backend chat-only.
-  agent-cli's own tools cannot be offered to `claude -p` either, so no tool can
-  run in that mode.
-- Switch to `mode = "delegation"` (the default) to let Claude Code use its tools.
+- `mode = "gateway"` and `tools = []` run Claude Code without tools: neither the
+  built-in ones nor the MCP tools of your Claude account or settings are there.
+  agent-cli's own tools cannot be offered to `claude -p` either.
+- Switch to `mode = "delegation"` (the default) without an empty `tools` list to
+  let Claude Code use its tools. To have the tools of one MCP server only, name
+  it with `--mcp-config` in `extra_args`.
 
 ### Tools run without an approval prompt
 
@@ -284,7 +288,8 @@ Behaviour below was observed with Claude Code `2.1.233`.
 
 ### The session stops early with a budget error
 
-- `max_budget_usd` was reached (`error_max_budget_usd`). Cost accumulates per
+- `max_budget_usd` was reached (`error_max_budget_usd`, or the message Claude Code
+  gives for it). Cost accumulates per
   Claude Code turn, and one user prompt can trigger several of them, so set the
   cap with headroom — a short session runs on the order of a few cents.
 
@@ -295,15 +300,20 @@ Behaviour below was observed with Claude Code `2.1.233`.
   session and sends only new messages.
 - A child killed **between** turns is absorbed silently — the next turn respawns
   it — while a child killed **mid-turn** surfaces an error and the turn ends.
-  Either way the following turn runs on a fresh child.
-- `/clear` and `/reload-persona` change what agent-cli sends; Claude Code's own
-  session is restarted when the system prompt changes.
+  Either way the following turn runs on a fresh child, which gets your earlier
+  prompts once more, but not the replies to them.
+- `/clear` starts a new conversation in Claude Code, too. `/reload-persona` does
+  so when it changes the system prompt.
+- With `transport = "oneshot"`, `No conversation found` means that Claude Code no
+  longer has the session. The next turn starts a new one with the whole
+  conversation.
 
 ### Stray `claude` processes after exiting
 
 - Children are spawned with `kill_on_drop`, so a normal exit — `/quit`,
   `Ctrl+D`, `Ctrl+C`, `SIGTERM` — leaves none behind. A `claude` process that
-  outlives the REPL was not started by `agent-cli`.
+  outlives the REPL was not started by `agent-cli`, unless `agent-cli` itself was
+  killed (`kill -9`), which gives it no chance to end its child.
 
 ## Registry / IPC Issues
 

@@ -483,6 +483,9 @@ impl Agent {
                         .filter(|m| !matches!(m, Message::System { .. }))
                         .count();
                     self.history = Agent::build_initial_history(&self.persona);
+                    // A backend with a session of its own would otherwise go
+                    // on with the conversation that was just cleared.
+                    self.provider.reset_conversation().await;
                     let _ = event_tx
                         .send(AgentEvent::Info {
                             message: format!(
@@ -1875,6 +1878,8 @@ mod tests {
         steps: Arc<std::sync::Mutex<std::collections::VecDeque<Step>>>,
         calls: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
         called: Arc<Notify>,
+        /// The number of calls made before each `reset_conversation`.
+        resets: Arc<std::sync::Mutex<Vec<usize>>>,
     }
 
     impl StepProvider {
@@ -1903,6 +1908,10 @@ mod tests {
         }
         fn turn_can_move(&self) -> bool {
             true
+        }
+        async fn reset_conversation(&self) {
+            let calls = self.calls.lock().unwrap().len();
+            self.resets.lock().unwrap().push(calls);
         }
         async fn complete_stream(
             &self,
@@ -3061,6 +3070,21 @@ mod tests {
 
         drop(in_tx);
         let _ = handle.await;
+    }
+
+    /// `ClearHistory` also reaches the provider, once and before the next
+    /// request; nothing else resets its conversation.
+    #[tokio::test]
+    async fn clear_history_resets_the_provider_conversation() {
+        let mut rig = turn_rig(Vec::new(), true);
+        rig.ask("one").await;
+        rig.turn().await;
+        assert!(rig.provider.resets.lock().unwrap().is_empty());
+        rig.input.send(AgentInput::ClearHistory).await.unwrap();
+        rig.ask("two").await;
+        rig.turn().await;
+        assert_eq!(*rig.provider.resets.lock().unwrap(), [1]);
+        assert_eq!(rig.provider.calls().len(), 2);
     }
 
     /// When approval `true` is returned via approval_tx, the tool is executed and its result is reflected.

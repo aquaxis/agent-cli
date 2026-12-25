@@ -2,6 +2,25 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.74.0]
+
+### Changed
+
+- **`codex-cli` now talks to Codex through its app-server by default.** This is a changed default: agent-cli keeps one `codex app-server` running and exchanges JSON with it in both directions, instead of starting `codex exec` for every turn. The reply now arrives token by token. Codex marks its app-server as experimental. **The way back** is `transport = "items"` in `[provider.codex-cli]`; `app_server = false`, written out, means the same. If the app-server cannot be started, the turn ends with an error that names this setting; the transport never changes by itself.
+  - Your settings are passed on: `model`, `sandbox`, `session`, `add_dir`, `approval_policy`, `bypass_sandbox_and_approvals`, and of `extra_args` the flags `-c`, `--enable`, `--disable` and `--strict-config`. For `skip_git_repo_check = false` and any other `extra_args` the app-server has no counterpart: they select `items`, with a warning at startup, or are an error if the app-server is written out.
+  - The approval policy is `never` unless you set one. Whatever Codex asks for is refused and shown in the output, because nobody can answer it. `on-failure` is sent as `on-request`. If your Codex configuration uses `approvals_reviewer = "auto_review"`, set `approval_policy = "on-request"` to keep the reviewer at work.
+  - A shell command that Codex is running may outlive a cancel or the end of agent-cli.
+- **`claude-cli` exchanges JSON with Claude Code in every mode.** The prompt goes in as JSON on stdin, so with `oneshot`, `ephemeral` and `gateway`, too, it no longer appears in the process list and may be longer than a command line. `oneshot` still delivers the last result as a whole.
+- **`oneshot` of `codex-cli` no longer puts the prompt on the command line or writes `.agent-cli-codex-cli-last.txt`.** It still delivers only the last message, once the run has succeeded. A leftover file can be deleted.
+
+### Fixed
+
+- **`mode = "gateway"` and `tools = []` of `claude-cli` now really run without tools.** Until now the MCP tools of your Claude account and Claude Code settings stayed available in these two cases. If you relied on them with `tools = []`, name the tools you need in `tools`, or the server with `--mcp-config` in `extra_args`. Nothing changes for other settings, for your own use of `claude`, or for agent-cli's own tools and MCP servers.
+- **`/clear` also starts a new conversation in Claude Code and Codex.** Both went on with the conversation that had just been cleared.
+- **A cancelled turn is stopped in Codex when the app-server is used.** Codex went on working and added the next prompt to the running turn.
+- **A failed turn over the app-server no longer ends the next one.** A turn now ends only at its own end, an error that Codex retries does not fail it, and a request from Codex no longer holds it until the time limit.
+- **A failed `claude-cli` turn shows the reason Claude Code gives.** When Claude Code no longer has the session to resume, the next turn starts a new one with the whole conversation.
+
 ## [0.73.0]
 
 ### Fixed

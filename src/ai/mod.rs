@@ -155,6 +155,10 @@ pub trait Provider: Send + Sync {
     fn turn_can_move(&self) -> bool {
         false
     }
+    /// Forget the conversation the backend holds of its own; the next request
+    /// starts a new one. Called when the history is cleared. Nothing to do for
+    /// a backend whose requests carry the whole conversation.
+    async fn reset_conversation(&self) {}
     /// Return a streaming `ProviderEvent` from the given conversation history and tool definitions.
     async fn complete_stream(
         &self,

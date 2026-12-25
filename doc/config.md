@@ -182,26 +182,28 @@ whole section may be omitted. See
 |------|----|------|------|
 | `bin` | string | `"claude"` | Executable. A value containing a path separator is used as-is; otherwise it is resolved on `PATH`. A missing binary is a startup error |
 | `model` | string | (Claude Code's own) | `--model` |
-| `mode` | string | `"delegation"` | `"delegation"` — Claude Code runs its own tools and keeps its session; `"gateway"` — `--tools ""`, chat only |
-| `transport` | string | `"stream"` | `"stream"` — `--output-format stream-json` with token deltas; `"oneshot"` — `--output-format json`, whole reply at end of turn |
+| `mode` | string | `"delegation"` | `"delegation"` — Claude Code runs its own tools and keeps its session; `"gateway"` — a chat endpoint without tools (`--tools "" --strict-mcp-config`) |
+| `transport` | string | `"stream"` | `"stream"` — token deltas; `"oneshot"` — the last result as a whole at the end of the turn. Both exchange JSON with Claude Code (`stream-json` in both directions), with the prompt on stdin |
 | `session` | string | `"persistent"` | Delegation only. `"persistent"` reuses one Claude Code session and sends only new messages; `"ephemeral"` adds `--no-session-persistence` and re-sends the transcript |
-| `tools` | array | unset | `--tools`. Ignored in gateway mode, which always sends `--tools ""` |
+| `tools` | array | unset | `--tools`. `[]` means no tools: `--strict-mcp-config` is added and keeps out the MCP servers of your Claude account and settings. Ignored in gateway mode, which always runs without tools |
 | `allowed_tools` | array | unset | `--allowed-tools` |
 | `disallowed_tools` | array | unset | `--disallowed-tools` |
 | `permission_mode` | string | unset | `--permission-mode`, passed through unvalidated |
 | `turn_timeout_secs` | int | `900` | Per-turn wall clock. On expiry the child is killed and the turn ends with an error; the provider stays usable |
 | `max_budget_usd` | float | unset | `--max-budget-usd`. Recommended for unattended use |
 | `system_prompt_mode` | string | `"append"` | `"append"` → `--append-system-prompt`; `"replace"` → `--system-prompt` |
-| `extra_args` | array | `[]` | Extra CLI flags appended verbatim before the prompt argument |
+| `extra_args` | array | `[]` | Extra CLI flags appended verbatim. An `--mcp-config` written here also counts in gateway mode and with `tools = []` |
 
 Unknown values for `mode`, `transport`, `session`, or `system_prompt_mode` are
 rejected at startup with the accepted set listed.
 
 Two consequences worth knowing before choosing a mode:
 
-- **Gateway mode is chat-only.** `claude -p` accepts no external tool
-  definitions, so agent-cli's own tools cannot be handed to it. The model will
-  describe the tool it would use and stop.
+- **Gateway mode runs without tools.** Claude Code has neither its built-in
+  tools nor the MCP tools of your Claude account or settings there, and
+  `claude -p` accepts no external tool definitions, so agent-cli's own tools
+  cannot be handed to it. The model will describe the tool it would use and
+  stop.
 - **Delegation mode bypasses agent-cli's approval prompt.** Claude Code has
   already run the tool by the time it reports it, so those events are never
   turned into agent-cli tool calls (that would execute everything twice).
@@ -211,9 +213,10 @@ Two consequences worth knowing before choosing a mode:
 ### `[provider.codex-cli]`
 
 Drives the locally installed **Codex CLI** as a backend — the codex sibling of
-`[provider.claude-cli]`. By default it uses per-turn `codex exec` processes;
-`app_server = true` selects a resident `codex app-server --listen stdio://`
-child using JSON-RPC over stdio. It takes no `api_key_env`,
+`[provider.claude-cli]`. By default it keeps one `codex app-server` child running
+and exchanges JSON with it in both directions (JSON-RPC over stdio). Codex marks
+its app-server as experimental; `transport = "items"` is the way back to one
+`codex exec` per turn. It takes no `api_key_env`,
 `base_url`, or `request_timeout_secs`: authentication belongs to Codex itself
 (e.g. a ChatGPT login). Every key below is optional, and the whole section may
 be omitted. See [`doc/providers/codex-cli.md`](providers/codex-cli.md).
@@ -221,22 +224,24 @@ be omitted. See [`doc/providers/codex-cli.md`](providers/codex-cli.md).
 | Key | Type | Default | Description |
 |------|----|------|------|
 | `bin` | string | `"codex"` | Executable. A value containing a path separator is used as-is; otherwise it is resolved on `PATH`. A missing binary is a startup error |
-| `model` | string | (Codex's own) | `-m` |
-| `app_server` | bool | `false` | `true` selects the resident JSON-RPC app-server wire; equivalent to `transport = "app-server"` |
-| `transport` | string | `"items"` | `"items"` — `--json`, events as they arrive (turn-grain: whole texts per completed item); `"oneshot"` — no `--json`, reply read from `--output-last-message` once the turn ends; `"app-server"` — resident JSON-RPC wire |
-| `session` | string | `"persistent"` | `"persistent"` — resumes the Codex thread (`codex exec resume` or JSON `thread/resume`); `"ephemeral"` — `--ephemeral` in exec mode, or a fresh thread each turn in app-server mode |
-| `sandbox` | string | `"workspace-write"` | `-s` in exec mode; app-server `thread/start` parameter. Codex's own default is read-only, which would block every delegated tool, so the backend default is `workspace-write`; `read-only` / `workspace-write` / `danger-full-access` |
-| `add_dir` | array | `[]` | Repeated `--add-dir`: additional directories codex may write |
-| `approval_policy` | string | unset | `-c approval_policy=...` |
-| `bypass_sandbox_and_approvals` | bool | `false` | `--dangerously-bypass-approvals-and-sandbox` (overrides `-s`; unattended use at your own risk) |
-| `skip_git_repo_check` | bool | `true` | `--skip-git-repo-check`. Without it codex refuses to run outside a trusted git directory; set `false` to honor codex's own trust gate |
-| `turn_timeout_secs` | int | `900` | Per-turn deadline. In exec mode the child is killed; in app-server mode it is the resident child's per-turn inactivity deadline |
-| `extra_args` | array | `[]` | Extra CLI flags appended verbatim before the `resume` subcommand / prompt |
+| `model` | string | (Codex's own) | The model |
+| `transport` | string | `"app-server"` | `"app-server"` — one resident child, JSON-RPC in both directions, token deltas; `"items"` — one `codex exec --json` per turn, the prompt goes in as text, every message arrives as a whole; `"oneshot"` — the same, but only the last message is delivered, at the end |
+| `app_server` | bool | unset | Older spelling. `true` means `transport = "app-server"` and is an error next to another transport; `false`, written out without a `transport`, means `"items"` |
+| `session` | string | `"persistent"` | `"persistent"` — resumes the Codex thread, except with `"oneshot"`, which re-sends the conversation every turn; `"ephemeral"` — a fresh thread each turn that Codex does not keep |
+| `sandbox` | string | `"workspace-write"` | Codex's own default is read-only, which would block every delegated tool, so the backend default is `workspace-write`; `read-only` / `workspace-write` / `danger-full-access` |
+| `add_dir` | array | `[]` | Additional directories Codex may write to |
+| `approval_policy` | string | unset (`never`) | When Codex asks for approval. Nobody can answer, so over the app-server every request is refused and shown in the output. `on-failure` is sent to the app-server as `on-request` |
+| `bypass_sandbox_and_approvals` | bool | `false` | No sandbox and no approvals (overrides `sandbox` and `approval_policy`; unattended use at your own risk) |
+| `skip_git_repo_check` | bool | `true` | Lets Codex run outside a trusted git directory; `false` honours Codex's own trust gate. Only `codex exec` has that gate, so `false` needs `"items"` or `"oneshot"` |
+| `turn_timeout_secs` | int | `900` | Limit for the whole turn, whatever the transport; output does not extend it. On expiry the child is ended and the next turn starts a fresh thread |
+| `extra_args` | array | `[]` | Extra CLI flags appended verbatim. The app-server takes `-c`/`--config`, `--enable`, `--disable` and `--strict-config` only; anything else needs `"items"` or `"oneshot"` |
 
 Unknown values for `transport` or `session` are rejected at startup with the
-accepted set listed. App-server mode rejects exec-only options (`add_dir`,
-`skip_git_repo_check`, `bypass_sandbox_and_approvals`, and `extra_args`) because
-the JSON protocol has no corresponding parameters.
+accepted set listed. A setting the app-server has no counterpart for
+(`skip_git_repo_check = false`, other `extra_args`) selects `items` when neither
+`transport` nor `app_server` is written, with a warning at startup that names it.
+With the app-server written out it is an error. How each setting reaches Codex is
+listed in [`doc/providers/codex-cli.md`](providers/codex-cli.md#how-the-settings-reach-codex).
 
 Two consequences worth knowing before choosing this backend:
 
@@ -245,9 +250,8 @@ Two consequences worth knowing before choosing this backend:
   (no gateway mode — the `--tools ""` counterpart claude-cli has does not
   exist). Tool activity arrives already executed inside codex's sandbox and is
   reported, not re-run.
-- **The stream is turn-grain.** Codex emits whole texts per completed item on
-  the `--json` surface — no token-level deltas — so the display shows one
-  block per item rather than streaming characters.
+- **A running shell command can stay behind.** A command that Codex is running
+  may outlive a cancel or the end of agent-cli, because it is a process of Codex.
 
 `opencode` runs in two modes selected by **API-key presence**: no resolved key → **local** mode against a running `opencode serve` (native session API); key resolved → **cloud** mode against OpenCode Zen (OpenAI-compatible). `opencode-go` is a convenience alias that sets `base_url` to the Go endpoint, `api` to `"openai"`, `model` to one the Go endpoint serves, and `api_key_env` to `"OPENCODE_API_KEY"`. It still uses `[provider.opencode]` for overrides. See [`doc/providers/opencode.md`](providers/opencode.md).
 
@@ -1024,6 +1028,9 @@ denied by permission rule: deny "bash(rm -rf ~/**)"
   Code, where agent-cli has nothing to gate. Use that backend's own
   `permission_mode` / `tools` / `allowed_tools` / `disallowed_tools` — see
   [`doc/providers/claude-cli.md`](providers/claude-cli.md).
+- **The `codex-cli` backend** runs its tools inside Codex in the same way. Use
+  its `sandbox` / `add_dir` / `approval_policy` — see
+  [`doc/providers/codex-cli.md`](providers/codex-cli.md).
 
 ### 12.6 A guardrail, not a sandbox
 

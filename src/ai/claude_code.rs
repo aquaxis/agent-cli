@@ -12,29 +12,39 @@
 //!     [`ProviderEvent::ToolUse`]; by the time such a block is observed the
 //!     tool has already run inside Claude Code, so converting it would make
 //!     the agent loop execute the same command a second time.
-//!   - `"gateway"`: `--tools ""` disables Claude Code's tools and the backend
-//!     is used as a chat endpoint. Note that agent-cli's own tools cannot be
-//!     offered either — `claude -p` has no way to accept external tool
-//!     definitions short of MCP — so gateway mode is chat-only.
+//!   - `"gateway"`: the backend is used as a chat endpoint. `--tools ""`
+//!     disables Claude Code's built-in tools only, so `--strict-mcp-config`
+//!     goes with it: without that flag the tools of the MCP servers in the
+//!     user's Claude Code settings and account stay available. agent-cli's own
+//!     tools cannot be offered either — `claude -p` has no way to accept
+//!     external tool definitions short of MCP — so gateway mode is chat-only,
+//!     unless `extra_args` names servers with `--mcp-config`.
 //!
-//! * **`transport`** — `"stream"` (default) uses `--output-format stream-json`
-//!   (`--verbose --include-partial-messages`) for token-level streaming;
-//!   `"oneshot"` uses `--output-format json` and yields the whole reply at the
-//!   end of the turn.
+//! * **`transport`** — `"stream"` (default) adds `--include-partial-messages`
+//!   for token-level streaming; `"oneshot"` leaves it out and yields the whole
+//!   reply, taken from the `result` line, at the end of the turn.
+//!
+//! Every combination speaks JSON both ways (`--input-format stream-json
+//! --output-format stream-json --verbose`): the prompt is one JSON line on
+//! stdin, never an argument, so neither the argument-length limit nor the
+//! process list sees it. `--output-format json` is not an option here — the
+//! CLI refuses it together with JSON input.
 //!
 //! Only `delegation` + `stream` + `session = "persistent"` keeps a resident
 //! child process, fed one JSON line per turn on stdin. Every other combination
 //! spawns one child per turn: a stateful child that is also re-sent the whole
-//! transcript would accumulate a duplicated history.
+//! transcript would accumulate a duplicated history. The stdin of such a child
+//! stays open until its `result` line has arrived; only then is it closed, so
+//! that the child ends by itself.
 //!
-//! Observed against Claude Code `2.1.233`. The stream-json message shapes are
+//! Observed against Claude Code `2.1.358`. The stream-json message shapes are
 //! an implementation detail of that CLI, so parsing here ignores unknown line
 //! types and unparsable lines rather than failing the turn.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -43,6 +53,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::error::Elapsed;
 use tokio::time::Instant;
 
 use crate::ai::claude::{handle_frame, ClaudeParseState};
@@ -59,22 +71,27 @@ const DEFAULT_BIN: &str = "claude";
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 900;
 /// Lines of the child's stderr retained for error messages.
 const STDERR_TAIL_LINES: usize = 20;
+/// How long a child that served its one turn may take to end by itself once
+/// its stdin is closed (it still saves the session), before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+/// How long to wait for the rest of an ended child's stderr.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 
 /// Who owns the agent loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// Claude Code runs its own tools and keeps its own session.
     Delegation,
-    /// `--tools ""`; chat-only.
+    /// `--tools "" --strict-mcp-config`; chat-only.
     Gateway,
 }
 
-/// Output format / streaming granularity.
+/// Streaming granularity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transport {
-    /// `--output-format stream-json`, token-level deltas.
+    /// `--include-partial-messages`, token-level deltas.
     Stream,
-    /// `--output-format json`, whole reply at end of turn.
+    /// Whole reply at the end of the turn.
     OneShot,
 }
 
@@ -177,8 +194,7 @@ impl Settings {
     }
 
     /// True when `--include-partial-messages` is in effect, i.e. assistant
-    /// text arrives as deltas and the final `assistant` message would be a
-    /// duplicate.
+    /// text arrives as deltas. Without it the `result` line carries the text.
     fn partial_messages(&self) -> bool {
         self.transport == Transport::Stream
     }
@@ -189,7 +205,7 @@ impl Settings {
 pub(crate) enum SessionAction {
     /// No session flag (resident child, or a stateless turn).
     None,
-    /// `--session-id <uuid>` — first turn of a resumable one-shot session.
+    /// `--session-id <uuid>` — a one-shot turn that starts a session.
     New(String),
     /// `--resume <uuid>` — later turns of the same session.
     Resume(String),
@@ -199,39 +215,26 @@ pub(crate) enum SessionAction {
 #[derive(Debug, Clone)]
 pub(crate) struct TurnPlan {
     pub system_prompt: Option<String>,
-    /// Positional prompt. `None` for a resident child, which is fed on stdin.
-    pub prompt: Option<String>,
     pub session: SessionAction,
 }
 
 /// Build the child's argument vector. Pure: no I/O, so the flag set of every
-/// mode/transport combination is unit-testable.
+/// mode/transport combination is unit-testable. The prompt is not part of it:
+/// it goes to stdin in every combination.
 ///
 /// Flag order is fixed (and asserted by tests) so that changes are visible in
 /// diffs: `-p`, output format, streaming flags, input format, model, system
-/// prompt, tool policy, permission mode, session flags, budget, `extra_args`,
-/// prompt.
+/// prompt, tool policy, permission mode, session flags, budget, `extra_args`.
 pub(crate) fn build_args(s: &Settings, plan: &TurnPlan) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-p".into()];
-
-    match s.transport {
-        Transport::Stream => {
-            a.push("--output-format".into());
-            a.push("stream-json".into());
-            // stream-json under --print is rejected without --verbose.
-            a.push("--verbose".into());
-            a.push("--include-partial-messages".into());
-        }
-        Transport::OneShot => {
-            a.push("--output-format".into());
-            a.push("json".into());
-        }
+    // stream-json output under --print is rejected without --verbose.
+    let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
+        .map(String::from)
+        .to_vec();
+    if s.partial_messages() {
+        a.push("--include-partial-messages".into());
     }
-
-    if s.resident() {
-        a.push("--input-format".into());
-        a.push("stream-json".into());
-    }
+    a.push("--input-format".into());
+    a.push("stream-json".into());
 
     if let Some(model) = &s.model {
         a.push("--model".into());
@@ -249,16 +252,12 @@ pub(crate) fn build_args(s: &Settings, plan: &TurnPlan) -> Vec<String> {
     }
 
     match s.mode {
-        // Gateway disables Claude Code's tools outright; the configured tool
-        // policy is deliberately ignored so the two cannot half-overlap.
-        Mode::Gateway => {
-            a.push("--tools".into());
-            a.push(String::new());
-        }
+        // Gateway runs without tools; the configured tool policy is
+        // deliberately ignored so the two cannot half-overlap.
+        Mode::Gateway => push_tools(&mut a, "", &s.extra_args),
         Mode::Delegation => {
             if let Some(tools) = &s.tools {
-                a.push("--tools".into());
-                a.push(tools.join(","));
+                push_tools(&mut a, &tools.join(","), &s.extra_args);
             }
             if let Some(tools) = &s.allowed_tools {
                 a.push("--allowed-tools".into());
@@ -299,17 +298,32 @@ pub(crate) fn build_args(s: &Settings, plan: &TurnPlan) -> Vec<String> {
     }
 
     a.extend(s.extra_args.iter().cloned());
-
-    if let Some(prompt) = &plan.prompt {
-        a.push(prompt.clone());
-    }
     a
+}
+
+/// Push `--tools`, and `--strict-mcp-config` when the list is empty: `--tools`
+/// governs the built-in tools only, so "no tools" also has to shut out the MCP
+/// servers Claude Code would load by itself.
+///
+/// Servers named with `--mcp-config` in `extra_args` stay available, in either
+/// mode: `extra_args` is passed on verbatim, and naming a server there is the
+/// user's explicit choice. Claude Code runs their tools itself.
+fn push_tools(a: &mut Vec<String>, tools: &str, extra_args: &[String]) {
+    const STRICT_MCP: &str = "--strict-mcp-config";
+    a.push("--tools".into());
+    a.push(tools.into());
+    if tools.is_empty() && !extra_args.iter().any(|arg| arg == STRICT_MCP) {
+        a.push(STRICT_MCP.into());
+    }
 }
 
 /// Parser state carried across the lines of one turn.
 #[derive(Default)]
 pub(crate) struct LineState {
     claude: ClaudeParseState,
+    /// The first line that was not JSON: the only explanation there is when
+    /// the child ends without a result and without a word on stderr.
+    stray: Option<String>,
 }
 
 pub(crate) struct LineOutcome {
@@ -328,9 +342,10 @@ impl LineOutcome {
 
 /// Map one stdout line of `claude` to agent-cli events.
 ///
-/// `partial` reflects `--include-partial-messages`: when set, assistant text
-/// already arrived as `stream_event` deltas and the final `assistant` message
-/// is ignored to avoid emitting it twice.
+/// `partial` reflects `--include-partial-messages`: when set, the text arrives
+/// as `stream_event` deltas; otherwise it is taken from the `result` line. The
+/// `assistant` message repeats it and is never a source, to avoid emitting the
+/// text twice.
 pub(crate) fn map_line(line: &str, st: &mut LineState, partial: bool) -> LineOutcome {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -341,6 +356,7 @@ pub(crate) fn map_line(line: &str, st: &mut LineState, partial: bool) -> LineOut
         Err(e) => {
             // A stray non-JSON line (a warning, a banner) must not kill a turn.
             tracing::debug!(target: "agent_cli::ai::claude_code", error = %e, line = %trimmed, "unparsable line ignored");
+            st.stray.get_or_insert_with(|| excerpt(trimmed));
             LineOutcome::empty()
         }
     }
@@ -367,25 +383,15 @@ pub(crate) fn map_value(v: &Value, st: &mut LineState, partial: bool) -> LineOut
         }
         "assistant" => {
             for block in blocks(v) {
-                match block.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-                    "text" if !partial => {
-                        if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                            events.push(ProviderEvent::Text {
-                                delta: text.to_string(),
-                            });
-                        }
-                    }
-                    // NEVER converted to ProviderEvent::ToolUse: Claude Code
-                    // has already executed it, so handing it to the agent loop
-                    // would run the same command a second time.
-                    "tool_use" => {
-                        tracing::debug!(
-                            target: "agent_cli::ai::claude_code",
-                            tool = block.get("name").and_then(|n| n.as_str()).unwrap_or(""),
-                            "tool executed by Claude Code"
-                        );
-                    }
-                    _ => {}
+                // NEVER converted to ProviderEvent::ToolUse: Claude Code has
+                // already executed it, so handing it to the agent loop would
+                // run the same command a second time.
+                if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                    tracing::debug!(
+                        target: "agent_cli::ai::claude_code",
+                        tool = block.get("name").and_then(|n| n.as_str()).unwrap_or(""),
+                        "tool executed by Claude Code"
+                    );
                 }
             }
         }
@@ -394,14 +400,8 @@ pub(crate) fn map_value(v: &Value, st: &mut LineState, partial: bool) -> LineOut
             tracing::debug!(target: "agent_cli::ai::claude_code", "tool result echo");
         }
         "result" => {
-            if v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false) {
-                let msg = v
-                    .get("result")
-                    .and_then(|r| r.as_str())
-                    .or_else(|| v.get("subtype").and_then(|s| s.as_str()))
-                    .unwrap_or("claude reported an error")
-                    .to_string();
-                events.push(ProviderEvent::Error { message: msg });
+            if let Some(message) = result_error(v) {
+                events.push(ProviderEvent::Error { message });
             } else if !partial {
                 if let Some(text) = v.get("result").and_then(|r| r.as_str()) {
                     events.push(ProviderEvent::Text {
@@ -428,6 +428,44 @@ pub(crate) fn map_value(v: &Value, st: &mut LineState, partial: bool) -> LineOut
         events,
         turn_done: false,
     }
+}
+
+/// The message of a failed `result` line, `None` for a successful one. The
+/// text is in `result` or, when the turn did not get as far as a reply, in
+/// `errors[]`; the subtype is what remains when both are empty.
+fn result_error(v: &Value) -> Option<String> {
+    let subtype = v.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
+    let failed = v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false)
+        || subtype.starts_with("error");
+    if !failed {
+        return None;
+    }
+    let errors = v.get("errors").and_then(|e| e.as_array());
+    let mut parts: Vec<String> = Vec::new();
+    for item in v
+        .get("result")
+        .into_iter()
+        .chain(errors.into_iter().flatten())
+    {
+        let text = match item {
+            Value::Null => continue,
+            Value::String(s) => s.trim().to_string(),
+            other => other.to_string(),
+        };
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
+    }
+    Some(match (parts.is_empty(), subtype.is_empty()) {
+        (false, _) => parts.join("\n"),
+        (true, false) => subtype.to_string(),
+        (true, true) => "claude reported an error".to_string(),
+    })
+}
+
+/// Whether `text` says that the session named by `--resume` does not exist.
+fn is_lost_session(text: &str) -> bool {
+    text.contains("No conversation found")
 }
 
 fn blocks(v: &Value) -> &[Value] {
@@ -464,19 +502,16 @@ pub(crate) fn resolve_bin(raw: &str) -> Result<PathBuf> {
 /// The child's piped ends, plus a background drain of stderr.
 struct ChildParts {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+    stderr_task: Option<JoinHandle<()>>,
 }
 
-fn spawn(settings: &Settings, args: &[String], pipe_stdin: bool) -> Result<ChildParts> {
+fn spawn(settings: &Settings, args: &[String]) -> Result<ChildParts> {
     let mut cmd = Command::new(&settings.bin);
     cmd.args(args)
-        .stdin(if pipe_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Guarantees no orphan survives agent-cli exiting or the provider
@@ -488,13 +523,16 @@ fn spawn(settings: &Settings, args: &[String], pipe_stdin: bool) -> Result<Child
             format!("failed to spawn {}: {e}", settings.bin.display()),
         )
     })?;
-    let stdin = if pipe_stdin { child.stdin.take() } else { None };
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| AppError::provider("claude-cli", "child stdin unavailable"))?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| AppError::provider("claude-cli", "child stdout unavailable"))?;
     let stderr_tail = Arc::new(StdMutex::new(VecDeque::new()));
-    if let Some(stderr) = child.stderr.take() {
+    let stderr_task = child.stderr.take().map(|stderr| {
         let tail = Arc::clone(&stderr_tail);
         // Drained continuously: an undrained pipe would block the child once
         // the buffer fills, and the tail is what error messages quote.
@@ -508,14 +546,39 @@ fn spawn(settings: &Settings, args: &[String], pipe_stdin: bool) -> Result<Child
                     t.push_back(line);
                 }
             }
-        });
-    }
+        })
+    });
     Ok(ChildParts {
         child,
         stdin,
         stdout: BufReader::new(stdout).lines(),
         stderr_tail,
+        stderr_task,
     })
+}
+
+/// Wait for a child whose stdin is closed to end by itself, and kill it after
+/// [`EXIT_GRACE`]. Its remaining output is read and dropped, because a full
+/// pipe would keep it from ending.
+async fn finish_child(
+    child: &mut Child,
+    stdout: &mut Lines<BufReader<ChildStdout>>,
+) -> Option<ExitStatus> {
+    let ended = tokio::time::timeout(EXIT_GRACE, async {
+        let drained = async {
+            while let Ok(Some(_)) = stdout.next_line().await {}
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            status = child.wait() => status.ok(),
+            _ = drained => None,
+        }
+    })
+    .await;
+    if ended.is_err() {
+        let _ = child.start_kill();
+    }
+    ended.ok().flatten()
 }
 
 fn tail_text(tail: &Arc<StdMutex<VecDeque<String>>>) -> String {
@@ -527,19 +590,35 @@ fn tail_text(tail: &Arc<StdMutex<VecDeque<String>>>) -> String {
 /// A resident child serving every turn (delegation + stream + persistent).
 struct Session {
     parts: ChildParts,
-    stdin: ChildStdin,
     /// History entries already delivered to the child.
     sent: usize,
     /// System prompt the child was spawned with; a change forces a respawn.
     system: Option<String>,
 }
 
+/// The session a one-shot delegation turn can `--resume`.
+struct Resumable {
+    id: String,
+    /// System prompt the session was started with. Another one (a new persona,
+    /// a history compaction) starts a session of its own, as it does for the
+    /// resident child.
+    system: Option<String>,
+}
+
+/// What came first while a turn is served.
+enum Step {
+    /// The prompt is written, or could not be.
+    Written(ChildStdin, std::io::Result<()>),
+    Line(std::result::Result<std::io::Result<Option<String>>, Elapsed>),
+}
+
 pub struct ClaudeCodeProvider {
     pub(crate) settings: Settings,
     context: ProviderContext,
     session: Mutex<Option<Session>>,
-    /// One-shot delegation: the session id to `--resume` after the first turn.
-    resume_id: Mutex<Option<String>>,
+    /// One-shot delegation: the session to `--resume`. Recorded only once a
+    /// turn in it succeeded, and forgotten when Claude Code does not know it.
+    resume: Mutex<Option<Resumable>>,
 }
 
 impl ClaudeCodeProvider {
@@ -553,7 +632,7 @@ impl ClaudeCodeProvider {
             settings,
             context: ProviderContext::new(source, None, None),
             session: Mutex::new(None),
-            resume_id: Mutex::new(None),
+            resume: Mutex::new(None),
         })
     }
 
@@ -573,131 +652,91 @@ impl ClaudeCodeProvider {
         )
     }
 
-    /// The prompt text for a non-resident turn, and how many history entries
-    /// it covers.
-    async fn plan_for_child(&self, messages: &[Message]) -> Result<TurnPlan> {
+    /// The arguments' variable part and the prompt text of a non-resident turn.
+    async fn plan_for_child(&self, messages: &[Message]) -> Result<(TurnPlan, String)> {
         let system = join_system(messages);
         if self.settings.incremental() {
             // Delegation + oneshot + persistent: Claude Code holds the
             // transcript; carry it across processes with --session-id/--resume.
-            let mut guard = self.resume_id.lock().await;
-            let action = match guard.clone() {
-                Some(id) => SessionAction::Resume(id),
-                None => {
-                    let id = new_session_uuid();
-                    *guard = Some(id.clone());
-                    SessionAction::New(id)
-                }
-            };
-            let text = last_user(messages).ok_or_else(|| {
+            let last = last_user(messages).ok_or_else(|| {
                 AppError::provider("claude-cli", "no user message to send".to_string())
             })?;
-            Ok(TurnPlan {
-                system_prompt: system,
-                prompt: Some(text),
-                session: action,
-            })
+            let resume = self.resume.lock().await;
+            let (session, text) = match resume.as_ref().filter(|r| r.system == system) {
+                Some(r) => (SessionAction::Resume(r.id.clone()), last),
+                // A new session knows nothing yet, so it gets all there is.
+                None => (
+                    SessionAction::New(new_session_uuid()),
+                    whole_conversation(messages),
+                ),
+            };
+            Ok((
+                TurnPlan {
+                    system_prompt: system,
+                    session,
+                },
+                text,
+            ))
         } else {
             let (sys, body) = flatten_history(messages);
-            Ok(TurnPlan {
-                system_prompt: sys.or(system),
-                prompt: Some(body),
-                session: SessionAction::None,
-            })
+            Ok((
+                TurnPlan {
+                    system_prompt: sys.or(system),
+                    session: SessionAction::None,
+                },
+                body,
+            ))
         }
     }
 
-    /// One child per turn, `--output-format json`.
-    async fn oneshot_turn(&self, messages: &[Message]) -> Result<EventStream<'_>> {
-        let plan = self.plan_for_child(messages).await?;
-        let args = build_args(&self.settings, &plan);
-        let output = tokio::time::timeout(
-            self.settings.turn_timeout,
-            Command::new(&self.settings.bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-
-        let events = match output {
-            Err(_) => vec![
-                ProviderEvent::Error {
-                    message: self.error(
-                        "claude-cli: turn timed out",
-                        format!("no result within {:?}", self.settings.turn_timeout),
-                    ),
-                },
-                ProviderEvent::Done,
-            ],
-            Ok(Err(e)) => vec![
-                ProviderEvent::Error {
-                    message: self.error("claude-cli: failed to run", e),
-                },
-                ProviderEvent::Done,
-            ],
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                if !out.status.success() {
-                    // Failure shape: non-zero exit, empty stdout, message on
-                    // stderr.
-                    vec![
-                        ProviderEvent::Error {
-                            message: self.error(
-                                &format!("claude-cli: exited with {}", out.status),
-                                if stderr.trim().is_empty() {
-                                    stdout.trim().to_string()
-                                } else {
-                                    stderr.trim().to_string()
-                                },
-                            ),
-                        },
-                        ProviderEvent::Done,
-                    ]
-                } else {
-                    match serde_json::from_str::<Value>(stdout.trim()) {
-                        Ok(v) => {
-                            let mut st = LineState::default();
-                            let outcome = map_value(&v, &mut st, false);
-                            let mut events = outcome.events;
-                            if !outcome.turn_done {
-                                events.push(ProviderEvent::Done);
-                            }
-                            events
-                        }
-                        Err(e) => vec![
-                            ProviderEvent::Error {
-                                message: self.error(
-                                    "claude-cli: could not parse output",
-                                    format!("{e}: {}", excerpt(&stdout)),
-                                ),
-                            },
-                            ProviderEvent::Done,
-                        ],
-                    }
-                }
-            }
-        };
-        Ok(Box::pin(futures::stream::iter(events)))
-    }
-
-    /// One child per turn, `--output-format stream-json` (gateway, or
-    /// delegation with an ephemeral session).
+    /// One child per turn: every combination but the resident one. The child
+    /// belongs to the stream, so dropping the stream (a cancelled turn) kills
+    /// it.
     async fn per_turn_stream(&self, messages: &[Message]) -> Result<EventStream<'_>> {
-        let plan = self.plan_for_child(messages).await?;
+        let (plan, text) = self.plan_for_child(messages).await?;
         let args = build_args(&self.settings, &plan);
-        let parts = spawn(&self.settings, &args, false)?;
+        let parts = spawn(&self.settings, &args)?;
         let deadline = Instant::now() + self.settings.turn_timeout;
         let partial = self.settings.partial_messages();
         let stream = async_stream::stream! {
-            let mut parts = parts;
+            let ChildParts { mut child, mut stdin, mut stdout, stderr_tail, stderr_task } = parts;
             let mut st = LineState::default();
+            // Written while the output is being read: a prompt larger than the
+            // pipe would otherwise wait for a child that waits for us.
+            let mut write = Some(Box::pin(async move {
+                let written = send_user_line(&mut stdin, &text).await;
+                Step::Written(stdin, written)
+            }));
+            // Kept open until the result: whether an earlier end of input lets
+            // the turn complete is not known.
+            let mut open_stdin = None;
+            let mut write_error = None;
             loop {
-                match tokio::time::timeout_at(deadline, parts.stdout.next_line()).await {
+                let step = tokio::select! {
+                    written = async {
+                        match write.as_mut() {
+                            Some(w) => w.await,
+                            None => std::future::pending().await,
+                        }
+                    } => written,
+                    line = tokio::time::timeout_at(deadline, stdout.next_line()) => Step::Line(line),
+                };
+                let line = match step {
+                    Step::Written(stdin, written) => {
+                        write = None;
+                        match written {
+                            Ok(()) => open_stdin = Some(stdin),
+                            // The child stopped reading. What it has to say
+                            // about that is still on its way.
+                            Err(e) => write_error = Some(e),
+                        }
+                        continue;
+                    }
+                    Step::Line(line) => line,
+                };
+                match line {
                     Err(_) => {
-                        let _ = parts.child.start_kill();
+                        let _ = child.start_kill();
                         yield ProviderEvent::Error {
                             message: self.error("claude-cli: turn timed out", format!("no result within {:?}", self.settings.turn_timeout)),
                         };
@@ -711,29 +750,78 @@ impl ClaudeCodeProvider {
                     }
                     Ok(Ok(None)) => {
                         // stdout closed without a result line.
-                        let status = parts.child.wait().await.ok();
+                        drop(write.take());
+                        drop(open_stdin.take());
+                        let status = finish_child(&mut child, &mut stdout).await;
+                        if let Some(task) = stderr_task {
+                            let _ = tokio::time::timeout(STDERR_GRACE, task).await;
+                        }
+                        let mut detail = format!(
+                            "exit {} {}",
+                            status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into()),
+                            tail_text(&stderr_tail)
+                        );
+                        if let Some(stray) = &st.stray {
+                            detail.push_str(&format!("\n  could not parse: {stray}"));
+                        }
+                        if let Some(e) = write_error {
+                            detail.push_str(&format!("\n  sending the prompt failed: {e}"));
+                        }
+                        self.note_failure(&plan, &detail).await;
                         yield ProviderEvent::Error {
-                            message: self.error(
-                                "claude-cli: ended without a result",
-                                format!(
-                                    "exit {} {}",
-                                    status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into()),
-                                    tail_text(&parts.stderr_tail)
-                                ),
-                            ),
+                            message: self.error("claude-cli: ended without a result", detail),
                         };
                         yield ProviderEvent::Done;
                         return;
                     }
                     Ok(Ok(Some(line))) => {
                         let outcome = map_line(&line, &mut st, partial);
-                        for ev in outcome.events { yield ev; }
-                        if outcome.turn_done { return; }
+                        if !outcome.turn_done {
+                            for ev in outcome.events { yield ev; }
+                            continue;
+                        }
+                        let failure = outcome.events.iter().find_map(|ev| match ev {
+                            ProviderEvent::Error { message } => Some(message.clone()),
+                            _ => None,
+                        });
+                        match failure {
+                            Some(message) => self.note_failure(&plan, &message).await,
+                            None => self.note_success(&plan).await,
+                        }
+                        // `Done` waits until the child has ended: the stream is
+                        // dropped after it, which would cut off the child's
+                        // saving of the session.
+                        for ev in outcome.events {
+                            if !matches!(ev, ProviderEvent::Done) { yield ev; }
+                        }
+                        drop(write.take());
+                        drop(open_stdin.take());
+                        finish_child(&mut child, &mut stdout).await;
+                        yield ProviderEvent::Done;
+                        return;
                     }
                 }
             }
         };
         Ok(Box::pin(stream))
+    }
+
+    /// A turn succeeded: the session it started can be resumed from now on.
+    async fn note_success(&self, plan: &TurnPlan) {
+        if let SessionAction::New(id) = &plan.session {
+            *self.resume.lock().await = Some(Resumable {
+                id: id.clone(),
+                system: plan.system_prompt.clone(),
+            });
+        }
+    }
+
+    /// A turn failed: forget the session when Claude Code no longer has it, so
+    /// that the next turn starts a new one with the whole conversation.
+    async fn note_failure(&self, plan: &TurnPlan, message: &str) {
+        if matches!(plan.session, SessionAction::Resume(_)) && is_lost_session(message) {
+            *self.resume.lock().await = None;
+        }
     }
 
     /// One resident child for the whole conversation, fed a JSON line per turn.
@@ -751,17 +839,12 @@ impl ClaudeCodeProvider {
             *guard = None;
             let plan = TurnPlan {
                 system_prompt: system.clone(),
-                prompt: None,
                 session: SessionAction::None,
             };
             let args = build_args(&self.settings, &plan);
-            let mut parts = spawn(&self.settings, &args, true)?;
-            let stdin = parts.stdin.take().ok_or_else(|| {
-                AppError::provider("claude-cli", "child stdin unavailable".to_string())
-            })?;
+            let parts = spawn(&self.settings, &args)?;
             *guard = Some(Session {
                 parts,
-                stdin,
                 sent: 0,
                 system: system.clone(),
             });
@@ -778,13 +861,7 @@ impl ClaudeCodeProvider {
         };
         session.sent = messages.len();
 
-        let line = format!("{}\n", user_line(&text));
-        if let Err(e) = session.stdin.write_all(line.as_bytes()).await {
-            let msg = self.error("claude-cli: failed to send the turn", e);
-            *guard = None;
-            return Err(AppError::provider("claude-cli", msg));
-        }
-        if let Err(e) = session.stdin.flush().await {
+        if let Err(e) = send_user_line(&mut session.parts.stdin, &text).await {
             let msg = self.error("claude-cli: failed to send the turn", e);
             *guard = None;
             return Err(AppError::provider("claude-cli", msg));
@@ -861,6 +938,27 @@ fn user_line(text: &str) -> String {
     .to_string()
 }
 
+/// Write the prompt as one line of JSON; the newline is what makes the child
+/// take it up.
+async fn send_user_line(stdin: &mut ChildStdin, text: &str) -> std::io::Result<()> {
+    let line = format!("{}\n", user_line(text));
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.flush().await
+}
+
+/// The prompt that starts a new session: the user's words as they are as long
+/// as nothing has been answered yet, otherwise the labelled transcript.
+fn whole_conversation(messages: &[Message]) -> String {
+    let answered = messages
+        .iter()
+        .any(|m| !matches!(m, Message::System { .. } | Message::User { .. }));
+    if answered {
+        flatten_history(messages).1
+    } else {
+        join_user_since(messages, 0)
+    }
+}
+
 fn last_user(messages: &[Message]) -> Option<String> {
     messages.iter().rev().find_map(|m| match m {
         Message::User { content } => Some(content.clone()),
@@ -902,11 +1000,16 @@ impl Provider for ClaudeCodeProvider {
         // be offered to it in either mode.
         if self.settings.resident() {
             self.resident_turn(messages).await
-        } else if self.settings.transport == Transport::Stream {
-            self.per_turn_stream(messages).await
         } else {
-            self.oneshot_turn(messages).await
+            self.per_turn_stream(messages).await
         }
+    }
+
+    async fn reset_conversation(&self) {
+        // Dropping the resident child kills it; what it was sent is counted
+        // with it.
+        *self.session.lock().await = None;
+        *self.resume.lock().await = None;
     }
 }
 
@@ -935,7 +1038,6 @@ mod tests {
     fn plan() -> TurnPlan {
         TurnPlan {
             system_prompt: None,
-            prompt: None,
             session: SessionAction::None,
         }
     }
@@ -972,11 +1074,10 @@ mod tests {
     }
 
     #[test]
-    fn oneshot_args_use_json_output_and_no_input_format() {
+    fn oneshot_args_are_bidirectional_json_without_partial_messages() {
         let mut s = settings();
         s.transport = Transport::OneShot;
         let mut p = plan();
-        p.prompt = Some("hi".into());
         p.session = SessionAction::New("11111111-2222-4333-8444-555555555555".into());
         let args = build_args(&s, &p);
         assert_eq!(
@@ -984,13 +1085,14 @@ mod tests {
             vec![
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
+                "--input-format",
+                "stream-json",
                 "--session-id",
                 "11111111-2222-4333-8444-555555555555",
-                "hi",
             ]
         );
-        assert!(!args.contains(&"--input-format".to_string()));
     }
 
     #[test]
@@ -998,12 +1100,11 @@ mod tests {
         let mut s = settings();
         s.transport = Transport::OneShot;
         let mut p = plan();
-        p.prompt = Some("again".into());
         p.session = SessionAction::Resume("abc".into());
         let args = build_args(&s, &p);
-        assert!(args.windows(2).any(|w| w == ["--resume", "abc"]));
         assert!(!args.contains(&"--session-id".to_string()));
-        assert_eq!(args.last().unwrap(), "again");
+        // Nothing follows the session: the prompt is not an argument.
+        assert!(args.ends_with(&["--resume".to_string(), "abc".to_string()]));
     }
 
     #[test]
@@ -1012,14 +1113,72 @@ mod tests {
         s.mode = Mode::Gateway;
         // A configured tool policy is ignored in gateway mode.
         s.tools = Some(vec!["Bash".into()]);
-        let mut p = plan();
-        p.prompt = Some("hello".into());
-        let args = build_args(&s, &p);
+        let args = build_args(&s, &plan());
         let joined = args.join(" ");
         assert!(args.windows(2).any(|w| w == ["--tools", ""]));
         assert!(joined.contains("--no-session-persistence"));
         assert!(!joined.contains("--tools Bash"));
-        assert_eq!(args.last().unwrap(), "hello");
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--input-format",
+                "stream-json",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_tools_also_shuts_out_mcp_servers() {
+        let tail = |tools: Option<Vec<&str>>, extra: &[&str]| {
+            let mut s = settings();
+            s.tools = tools.map(|t| t.into_iter().map(String::from).collect());
+            s.extra_args = extra.iter().map(|a| a.to_string()).collect();
+            // The first seven are the JSON flags every resident child gets.
+            build_args(&s, &plan()).split_off(7)
+        };
+        assert_eq!(
+            tail(Some(vec![]), &[]),
+            ["--tools", "", "--strict-mcp-config"]
+        );
+        assert_eq!(
+            tail(Some(vec![""]), &[]),
+            ["--tools", "", "--strict-mcp-config"]
+        );
+        assert_eq!(tail(Some(vec!["Read"]), &[]), ["--tools", "Read"]);
+        assert!(tail(None, &[]).is_empty());
+        // The user's own servers are passed on behind it.
+        assert_eq!(
+            tail(Some(vec![]), &["--mcp-config", "my.json"]),
+            [
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "my.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_mcp_config_is_not_repeated() {
+        for mode in [Mode::Gateway, Mode::Delegation] {
+            let mut s = settings();
+            s.mode = mode;
+            s.tools = Some(Vec::new());
+            s.extra_args = vec!["--strict-mcp-config".into()];
+            let args = build_args(&s, &plan());
+            let count = args.iter().filter(|a| *a == "--strict-mcp-config").count();
+            assert_eq!(count, 1, "{args:?}");
+        }
     }
 
     #[test]
@@ -1043,19 +1202,17 @@ mod tests {
     }
 
     #[test]
-    fn model_budget_and_extra_args_are_placed_before_the_prompt() {
+    fn model_budget_and_extra_args_are_forwarded_in_order() {
         let mut s = settings();
         s.model = Some("opus".into());
         s.max_budget_usd = Some(0.5);
         s.extra_args = vec!["--add-dir".into(), "/tmp".into()];
-        let mut p = plan();
-        p.prompt = Some("go".into());
-        let args = build_args(&s, &p);
+        let args = build_args(&s, &plan());
         assert!(args.windows(2).any(|w| w == ["--model", "opus"]));
         assert!(args.windows(2).any(|w| w == ["--max-budget-usd", "0.5"]));
         let dir = args.iter().position(|a| a == "--add-dir").unwrap();
         assert_eq!(args[dir + 1], "/tmp");
-        assert_eq!(args.last().unwrap(), "go");
+        assert_eq!(args.len(), dir + 2);
     }
 
     #[test]
@@ -1079,10 +1236,36 @@ mod tests {
     fn ephemeral_delegation_does_not_persist_a_session() {
         let mut s = settings();
         s.session = SessionMode::Ephemeral;
-        let mut p = plan();
-        p.prompt = Some("hi".into());
-        let args = build_args(&s, &p);
-        assert!(args.contains(&"--no-session-persistence".to_string()));
+        for transport in [Transport::Stream, Transport::OneShot] {
+            s.transport = transport;
+            let args = build_args(&s, &plan());
+            assert!(args.contains(&"--no-session-persistence".to_string()));
+        }
+    }
+
+    #[test]
+    fn every_mode_speaks_json_both_ways() {
+        for mode in [Mode::Delegation, Mode::Gateway] {
+            for transport in [Transport::Stream, Transport::OneShot] {
+                for session in [SessionMode::Persistent, SessionMode::Ephemeral] {
+                    let mut s = settings();
+                    (s.mode, s.transport, s.session) = (mode, transport, session);
+                    let args = build_args(&s, &plan());
+                    for pair in [
+                        ["--output-format", "stream-json"],
+                        ["--input-format", "stream-json"],
+                    ] {
+                        assert!(args.windows(2).any(|w| w == pair), "{args:?}");
+                    }
+                    assert!(args.contains(&"--verbose".to_string()), "{args:?}");
+                    assert_eq!(
+                        args.contains(&"--include-partial-messages".to_string()),
+                        transport == Transport::Stream,
+                        "{args:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1202,11 +1385,14 @@ mod tests {
     }
 
     #[test]
-    fn assistant_text_is_used_only_without_partial_messages() {
-        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#;
-        let (with_partial, _) = events(&[line], true);
-        assert_eq!(text_of(&with_partial), "");
-        let (without_partial, _) = events(&[line], false);
+    fn text_is_emitted_once_with_and_without_partial_messages() {
+        let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}"#;
+        let assistant =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"hi"}"#;
+        let (with_partial, _) = events(&[delta, assistant, result], true);
+        assert_eq!(text_of(&with_partial), "hi");
+        let (without_partial, _) = events(&[assistant, result], false);
         assert_eq!(text_of(&without_partial), "hi");
     }
 
@@ -1234,6 +1420,34 @@ mod tests {
         assert!(done);
         assert!(matches!(&evs[0], ProviderEvent::Error { message } if message == "boom"));
         assert!(matches!(evs.last(), Some(ProviderEvent::Done)));
+    }
+
+    #[test]
+    fn a_failed_result_shows_its_errors() {
+        let message = |line: &str| match &events(&[line], true).0[0] {
+            ProviderEvent::Error { message } => message.clone(),
+            other => panic!("expected an error, got {other:?}"),
+        };
+        assert_eq!(
+            message(
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["first","second"]}"#
+            ),
+            "first\nsecond"
+        );
+        // Both sources count, without repeating the same text.
+        assert_eq!(
+            message(
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"a","errors":["a","b"]}"#
+            ),
+            "a\nb"
+        );
+        // The subtype alone marks a failure, and is the text of last resort.
+        assert_eq!(
+            message(
+                r#"{"type":"result","subtype":"error_max_turns","is_error":false,"errors":[]}"#
+            ),
+            "error_max_turns"
+        );
     }
 
     #[test]
@@ -1362,7 +1576,7 @@ mod tests {
                     api_key_mask: None,
                 },
                 session: Mutex::new(None),
-                resume_id: Mutex::new(None),
+                resume: Mutex::new(None),
             }
         }
 
@@ -1384,24 +1598,402 @@ mod tests {
             }
         }
 
-        /// Run one turn to completion, absorbing the fixture-only ETXTBSY race
-        /// described on `start_turn` (the one-shot path reports a spawn failure
-        /// as an `Error` event rather than an `Err`).
+        /// Run one turn to completion.
         async fn run_turn(p: &ClaudeCodeProvider, messages: &[Message]) -> Vec<ProviderEvent> {
-            for _ in 0..50 {
-                let mut stream = start_turn(p, messages).await;
-                let evs = drain(&mut stream).await;
-                drop(stream);
-                let busy = matches!(
-                    evs.first(),
-                    Some(ProviderEvent::Error { message }) if message.contains("Text file busy")
-                );
-                if !busy {
-                    return evs;
+            let mut stream = start_turn(p, messages).await;
+            drain(&mut stream).await
+        }
+
+        fn assistant(text: &str) -> Message {
+            Message::Assistant {
+                content: text.into(),
+                tool_calls: vec![],
+                reasoning_content: None,
+            }
+        }
+
+        /// A stub that files the arguments and the line on stdin of its n-th
+        /// run as `args<n>` and `in<n>`, and goes on with `rest`, where `$n`
+        /// is that number.
+        fn recording_stub(dir: &std::path::Path, rest: &str) -> PathBuf {
+            stub_bin(
+                dir,
+                &format!(
+                    r#"cd '{}'
+echo >> runs
+n=$(($(wc -l < runs)))
+for a in "$@"; do printf '%s\n' "$a"; done > "args$n"
+head -n 1 > "in$n"
+{rest}"#,
+                    dir.display()
+                ),
+            )
+        }
+
+        const OK_RESULT: &str =
+            r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'"#;
+
+        fn recorded(dir: &std::path::Path, name: &str) -> String {
+            std::fs::read_to_string(dir.join(name)).unwrap()
+        }
+
+        /// The prompt in a recorded stdin line, which must be one whole line.
+        fn prompt_in(dir: &std::path::Path, name: &str) -> String {
+            let raw = recorded(dir, name);
+            assert!(raw.ends_with('\n'));
+            assert_eq!(raw.lines().count(), 1);
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            v["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        /// The value following `flag` in a recorded argument list.
+        fn flag_value(dir: &std::path::Path, name: &str, flag: &str) -> Option<String> {
+            let args = recorded(dir, name);
+            let mut lines = args.lines();
+            lines.find(|a| *a == flag)?;
+            lines.next().map(str::to_string)
+        }
+
+        /// Wait until the process whose number the stub filed as `pid` is gone.
+        async fn assert_ends(dir: &std::path::Path) {
+            let pid = recorded(dir, "pid").trim().to_string();
+            for _ in 0..250 {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", &pid])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
+                if !alive {
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            panic!("stub stayed busy");
+            panic!("child {pid} is still running");
+        }
+
+        async fn wait_for_file(path: &std::path::Path) {
+            for _ in 0..500 {
+                if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{} never appeared", path.display());
+        }
+
+        /// Every combination that spawns a child per turn.
+        const PER_TURN: [(Mode, Transport, SessionMode); 5] = [
+            (
+                Mode::Delegation,
+                Transport::OneShot,
+                SessionMode::Persistent,
+            ),
+            (Mode::Delegation, Transport::OneShot, SessionMode::Ephemeral),
+            (Mode::Delegation, Transport::Stream, SessionMode::Ephemeral),
+            (Mode::Gateway, Transport::OneShot, SessionMode::Persistent),
+            (Mode::Gateway, Transport::Stream, SessionMode::Persistent),
+        ];
+
+        #[tokio::test]
+        async fn the_prompt_is_a_json_line_on_stdin_in_every_mode() {
+            let text = "say \"hi\" \\ 'there'\nsecond line\n日本語の行\t$HOME";
+            let resident = (Mode::Delegation, Transport::Stream, SessionMode::Persistent);
+            for (mode, transport, session) in PER_TURN.into_iter().chain([resident]) {
+                let dir = tempfile::tempdir().unwrap();
+                let bin = recording_stub(dir.path(), OK_RESULT);
+                let p = provider(bin, |s| {
+                    (s.mode, s.transport, s.session) = (mode, transport, session);
+                });
+                let evs = run_turn(&p, &[user(text)]).await;
+                assert!(matches!(evs.last(), Some(ProviderEvent::Done)));
+                assert!(!evs.iter().any(|e| matches!(e, ProviderEvent::Error { .. })));
+                let expected = if p.settings.incremental() {
+                    text.to_string()
+                } else {
+                    format!("User: {text}")
+                };
+                assert_eq!(prompt_in(dir.path(), "in1"), expected);
+                let args = recorded(dir.path(), "args1");
+                assert!(!args.contains("second line"), "{args}");
+                assert_eq!(
+                    flag_value(dir.path(), "args1", "--input-format").as_deref(),
+                    Some("stream-json")
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn stdin_stays_open_until_the_result_and_the_child_ends_by_itself() {
+            for (mode, transport, session) in PER_TURN {
+                let dir = tempfile::tempdir().unwrap();
+                // Descriptor 3, because a background job loses its stdin.
+                let bin = recording_stub(
+                    dir.path(),
+                    r#"exec 3<&0
+(cat <&3 > /dev/null; echo > eof) &
+sleep 0.3
+[ -e eof ] && exit 1
+echo '{"type":"result","subtype":"success","is_error":false,"result":"open"}'
+wait
+sleep 0.2
+echo > ended"#,
+                );
+                let p = provider(bin, |s| {
+                    (s.mode, s.transport, s.session) = (mode, transport, session);
+                });
+                let evs = run_turn(&p, &[user("hi")]).await;
+                assert!(
+                    !evs.iter().any(|e| matches!(e, ProviderEvent::Error { .. })),
+                    "{evs:?}"
+                );
+                // `Done` came after the child had finished its own ending.
+                assert!(dir.path().join("ended").exists());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_child_that_does_not_end_after_its_result_is_killed() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(
+                dir.path(),
+                &format!("echo $$ > pid\n{OK_RESULT}\nexec sleep 60"),
+            );
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            let evs = run_turn(&p, &[user("hi")]).await;
+            assert_eq!(super::tests::text_of(&evs), "ok");
+            assert!(matches!(evs.last(), Some(ProviderEvent::Done)));
+            assert_ends(dir.path()).await;
+        }
+
+        #[tokio::test]
+        async fn a_dropped_or_timed_out_turn_kills_its_child() {
+            for (mode, transport, session) in PER_TURN {
+                for cancelled in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let bin = recording_stub(dir.path(), "echo $$ > pid\nexec sleep 60");
+                    let p = provider(bin, |s| {
+                        (s.mode, s.transport, s.session) = (mode, transport, session);
+                        if !cancelled {
+                            s.turn_timeout = Duration::from_secs(2);
+                        }
+                    });
+                    // Returns at once in every mode, so that the agent loop can
+                    // drop the stream when the turn is cancelled.
+                    let mut stream = start_turn(&p, &[user("hi")]).await;
+                    if cancelled {
+                        let pid = dir.path().join("pid");
+                        tokio::select! {
+                            _ = stream.next() => panic!("no event was due"),
+                            _ = wait_for_file(&pid) => {}
+                        }
+                    } else {
+                        let evs = drain(&mut stream).await;
+                        assert!(
+                            matches!(&evs[0], ProviderEvent::Error { message } if message.contains("timed out"))
+                        );
+                    }
+                    drop(stream);
+                    assert_ends(dir.path()).await;
+                    assert!(p.resume.lock().await.is_none());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_large_prompt_passes_while_the_child_is_writing() {
+            // More than one argument may hold (128 KB) and than a pipe holds.
+            let text = "あ".repeat(200_000);
+            for (mode, transport, session) in PER_TURN {
+                let dir = tempfile::tempdir().unwrap();
+                // Half a megabyte of output before the first byte is read.
+                let bin = stub_bin(
+                    dir.path(),
+                    &format!(
+                        r#"cd '{}'
+i=0
+while [ $i -lt 4000 ]; do
+  printf '{{"type":"system","pad":"%0100d"}}\n' 0
+  i=$((i+1))
+done
+head -n 1 > in1
+{OK_RESULT}"#,
+                        dir.path().display()
+                    ),
+                );
+                let p = provider(bin, |s| {
+                    (s.mode, s.transport, s.session) = (mode, transport, session);
+                    s.turn_timeout = Duration::from_secs(60);
+                });
+                let evs = run_turn(&p, &[user(&text)]).await;
+                assert!(
+                    !evs.iter().any(|e| matches!(e, ProviderEvent::Error { .. })),
+                    "{evs:?}"
+                );
+                assert!(prompt_in(dir.path(), "in1").ends_with(&text));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_child_that_never_reads_can_still_answer() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = stub_bin(
+                dir.path(),
+                r#"exec 0<&-
+echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["bad option"]}'
+exit 1"#,
+            );
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            let evs = run_turn(&p, &[user(&"x".repeat(300_000))]).await;
+            assert_eq!(evs.len(), 2);
+            assert!(matches!(&evs[0], ProviderEvent::Error { message } if message == "bad option"));
+        }
+
+        #[tokio::test]
+        async fn oneshot_resumes_the_session_and_sends_only_the_new_message() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(dir.path(), OK_RESULT);
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            let mut history = vec![user("one")];
+            run_turn(&p, &history).await;
+            history.extend([assistant("ok"), user("two")]);
+            run_turn(&p, &history).await;
+            let id = flag_value(dir.path(), "args1", "--session-id").unwrap();
+            assert_eq!(flag_value(dir.path(), "args2", "--resume"), Some(id));
+            assert_eq!(prompt_in(dir.path(), "in2"), "two");
+        }
+
+        #[tokio::test]
+        async fn another_system_prompt_starts_a_session_of_its_own() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(dir.path(), OK_RESULT);
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            let system = |text: &str| Message::System {
+                content: text.into(),
+            };
+            run_turn(&p, &[system("a"), user("one")]).await;
+            run_turn(
+                &p,
+                &[system("b"), user("one"), assistant("ok"), user("two")],
+            )
+            .await;
+            assert_eq!(flag_value(dir.path(), "args2", "--resume"), None);
+            assert_eq!(
+                prompt_in(dir.path(), "in2"),
+                "User: one\n\nAssistant: ok\n\nUser: two"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_first_turn_leaves_no_session_to_resume() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(
+                dir.path(),
+                &format!("[ $n = 1 ] && {{ echo 'no network' >&2; exit 1; }}\n{OK_RESULT}"),
+            );
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            let evs = run_turn(&p, &[user("one")]).await;
+            assert!(
+                matches!(&evs[0], ProviderEvent::Error { message } if message.contains("no network"))
+            );
+            run_turn(&p, &[user("one"), user("two")]).await;
+            assert_eq!(flag_value(dir.path(), "args2", "--resume"), None);
+            assert_ne!(
+                flag_value(dir.path(), "args1", "--session-id"),
+                flag_value(dir.path(), "args2", "--session-id")
+            );
+            assert_eq!(prompt_in(dir.path(), "in2"), "one\n\ntwo");
+        }
+
+        #[tokio::test]
+        async fn a_lost_session_is_replaced_by_one_with_the_whole_conversation() {
+            // Reported in the result line, or on stderr only.
+            for report in [
+                r#"echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: x"]}'"#,
+                "echo 'No conversation found with session ID: x' >&2",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let bin = recording_stub(
+                    dir.path(),
+                    &format!("[ $n = 2 ] && {{ {report}; exit 1; }}\n{OK_RESULT}"),
+                );
+                let p = provider(bin, |s| s.transport = Transport::OneShot);
+                let mut history = vec![user("one")];
+                run_turn(&p, &history).await;
+                history.extend([assistant("ok"), user("two")]);
+                let evs = run_turn(&p, &history).await;
+                assert_eq!(evs.len(), 2);
+                assert!(
+                    matches!(&evs[0], ProviderEvent::Error { message } if message.contains("No conversation found"))
+                );
+
+                history.push(user("three"));
+                let evs = run_turn(&p, &history).await;
+                assert_eq!(super::tests::text_of(&evs), "ok");
+                assert_eq!(flag_value(dir.path(), "args3", "--resume"), None);
+                let id = flag_value(dir.path(), "args3", "--session-id").unwrap();
+                assert_eq!(
+                    prompt_in(dir.path(), "in3"),
+                    "User: one\n\nAssistant: ok\n\nUser: two\n\nUser: three"
+                );
+
+                history.extend([assistant("ok"), user("four")]);
+                run_turn(&p, &history).await;
+                assert_eq!(flag_value(dir.path(), "args4", "--resume"), Some(id));
+                assert_eq!(prompt_in(dir.path(), "in4"), "four");
+            }
+        }
+
+        #[tokio::test]
+        async fn another_failure_keeps_the_session() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(
+                dir.path(),
+                &format!("[ $n = 2 ] && {{ echo 'overloaded' >&2; exit 1; }}\n{OK_RESULT}"),
+            );
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            for _ in 0..3 {
+                run_turn(&p, &[user("hi")]).await;
+            }
+            let id = flag_value(dir.path(), "args1", "--session-id");
+            assert_eq!(flag_value(dir.path(), "args3", "--resume"), id);
+        }
+
+        #[tokio::test]
+        async fn reset_starts_a_new_one_shot_session() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(dir.path(), OK_RESULT);
+            let p = provider(bin, |s| s.transport = Transport::OneShot);
+            run_turn(&p, &[user("one")]).await;
+            p.reset_conversation().await;
+            run_turn(&p, &[user("two")]).await;
+            assert_eq!(flag_value(dir.path(), "args2", "--resume"), None);
+            assert_ne!(
+                flag_value(dir.path(), "args1", "--session-id"),
+                flag_value(dir.path(), "args2", "--session-id")
+            );
+            assert_eq!(prompt_in(dir.path(), "in2"), "two");
+        }
+
+        #[tokio::test]
+        async fn reset_replaces_the_resident_child() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = recording_stub(
+                dir.path(),
+                &format!("echo $$ > pid\n{OK_RESULT}\nexec sleep 60"),
+            );
+            let p = provider(bin, |_| {});
+            run_turn(&p, &[user("one"), assistant("ok"), user("two")]).await;
+            assert_eq!(prompt_in(dir.path(), "in1"), "one\n\ntwo");
+            p.reset_conversation().await;
+            assert_ends(dir.path()).await;
+            // Shorter than what the first child was sent: a count that had
+            // survived would hide the message.
+            run_turn(&p, &[user("three")]).await;
+            assert_eq!(prompt_in(dir.path(), "in2"), "three");
         }
 
         #[tokio::test]
@@ -1481,7 +2073,7 @@ done
         }
 
         #[tokio::test]
-        async fn gateway_turn_streams_without_stdin() {
+        async fn gateway_turn_streams() {
             let dir = tempfile::tempdir().unwrap();
             let bin = stub_bin(
                 dir.path(),

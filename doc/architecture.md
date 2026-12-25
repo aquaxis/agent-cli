@@ -66,9 +66,9 @@ src/
 ├── ai/
 │   ├── mod.rs           ... Provider trait, build()
 │   ├── claude.rs        ... Anthropic Messages (SSE, thinking, tool_use)
-│   ├── claude_code.rs   ... Claude Code CLI as a child process (stream-json / --print JSON)
+│   ├── claude_code.rs   ... Claude Code CLI as a child process (stream-json in both directions)
 │   ├── codex.rs         ... OpenAI Chat Completions (SSE, function calling; keyless capable)
-│   ├── codex_code.rs    ... Codex CLI as a child process (codex exec --json / oneshot, resume)
+│   ├── codex_code.rs    ... Codex CLI as a child process (app-server JSON-RPC; codex exec --json for items / oneshot)
 │   ├── strata alias     ... kind = "strata" → codex provider with Strata defaults (config.rs apply_strata_defaults)
 │   ├── ollama.rs        ... Ollama /api/chat (NDJSON, tool_calls)
 │   ├── opencode.rs      ... OpenCode local session API / Zen cloud (OpenAI- or Anthropic-compatible via `api`)
@@ -455,7 +455,9 @@ not the receipt.
 ## 8. Context-efficiency Features (opt-in)
 
 agent-cli replays full history to the provider on every send (the provider
-APIs are stateless; only the pooled TCP/TLS socket persists). Three opt-in,
+APIs are stateless; only the pooled TCP/TLS socket persists). The child-process
+backends of §8.1 are the exception: where the program keeps the session, only new
+messages are sent. Three opt-in,
 default-OFF features reduce cost/latency without changing the per-send model.
 Full reference: [`doc/config.md`](config.md) §11.
 
@@ -472,28 +474,53 @@ bodies and history handling are byte-for-byte unchanged.
 self-update path and the MCP client — rather than further context-efficiency
 features. They keep their numbers because released CHANGELOG entries cite them.
 
-### 8.1 Child-process backend (`claude-cli`)
+### 8.1 Child-process backends (`claude-cli`, `codex-cli`)
 
-Every other backend is an HTTP client. `claude-cli` instead spawns the local
-Claude Code CLI and talks to it over pipes, which puts two things outside
-agent-cli's control:
+Every other backend is an HTTP client. These two instead spawn the locally
+installed program and exchange JSON with it over pipes. For `claude-cli` that
+puts two things outside agent-cli's control:
 
 - **Tools.** In the default `delegation` mode Claude Code executes its own
   tools and reports them afterwards, so `ai/claude_code.rs` never converts a
   `tool_use` block into `ProviderEvent::ToolUse` — doing so would make
   `agent.rs` run the same command a second time. The approval flow of §3.3 is
-  therefore not exercised by this backend. In `gateway` mode (`--tools ""`) no
-  tools run at all: `claude -p` accepts no external tool definitions, so
-  agent-cli's registry cannot be offered either.
+  therefore not exercised by this backend. `gateway` mode and `tools = []` pass
+  `--tools "" --strict-mcp-config`, which leaves neither built-in tools nor the
+  MCP servers of the user's Claude account and settings; only an `--mcp-config`
+  in `extra_args` still counts. `claude -p` accepts no external tool definitions,
+  so agent-cli's registry cannot be offered either.
 - **Process lifetime.** `delegation` + `stream` + `session = "persistent"`
   keeps one resident child for the conversation, fed one JSON line per turn and
   guarded by a per-turn timeout; every other combination spawns one child per
-  turn. Children are spawned with `kill_on_drop`, so agent-cli's exit paths in
-  §7 leave no orphan.
+  turn. The prompt is a JSON line on stdin in every combination, never an
+  argument. Children are spawned with `kill_on_drop`, so agent-cli's exit paths
+  in §7 leave no child behind; only a `SIGKILL` of agent-cli itself skips that.
 
 Text and thinking deltas arrive as Anthropic-shaped SSE wrapped in
 `stream_event`, so `ai/claude.rs::handle_frame` is reused after one unwrap.
 See [`doc/providers/claude-cli.md`](providers/claude-cli.md).
+
+`codex-cli` follows the same delegation rule and differs in the exchange:
+
+- **Transport.** The default is one resident `codex app-server` child with
+  JSON-RPC in both directions, a part of Codex that is marked experimental.
+  `items` and `oneshot` spawn one `codex exec --json` per turn, with the prompt
+  as text on stdin. The transport never changes because of a failure: the error
+  names `transport = "items"` as the way back.
+- **Turns.** A turn ends only at the `turn/completed` of its own turn id.
+  Messages of other threads and turns are ignored. A cancelled turn is stopped
+  with `turn/interrupt`, and the connection is dropped, which ends the child,
+  whenever its state is unknown (a timeout, a corrupt stream, an interrupt
+  without an end).
+- **Requests from Codex.** `approvalPolicy` is sent as `never` unless configured.
+  Whatever Codex still asks for is refused at once and shown in the output, since
+  an unanswered request would hold the turn.
+- **Process lifetime.** Children are killed as above, but a shell command that
+  Codex is running may outlive them.
+
+`Provider::reset_conversation` is called when the history is cleared, so that
+`/clear` also starts a new conversation in both programs. See
+[`doc/providers/codex-cli.md`](providers/codex-cli.md).
 
 ### 8.2 Self-update (`update`)
 

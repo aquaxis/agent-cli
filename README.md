@@ -102,24 +102,25 @@ transport = "stream"       # token-level streaming (default)
 
 Two consequences are worth knowing up front: in the default `delegation` mode
 Claude Code executes its own tools, so agent-cli's tool registry and approval
-prompt are not involved; and in `gateway` mode (`--tools ""`) nothing executes
-at all, because `claude -p` accepts no external tool definitions. See
+prompt are not involved; and in `gateway` mode Claude Code runs without tools,
+and agent-cli's own cannot be offered to it, because `claude -p` accepts no
+external tool definitions. In every mode both sides exchange JSON, and the
+prompt does not appear in the process list. See
 [`doc/providers/claude-cli.md`](doc/providers/claude-cli.md).
 
 **`codex-cli`** runs the OpenAI Codex CLI installed on the machine and adapts
-it to the provider interface the same way — delegation (Codex runs its own
-tools inside its own sandbox, so the tool-use and session behavior matches
-`claude-cli`), session persistence carried by Codex's own thread id, and no
-API key (Codex brings its own authentication, e.g. a ChatGPT login). Where
-claude-cli streams token deltas, codex-cli streams turn-level items:
-whole texts per `item.completed`, with the granularities `items` (default,
-`--json`) and `oneshot` (`-o`, the whole reply at end of turn) as transports.
-Setting `app_server = true` switches to a JSON wire instead of the `codex
-exec` spawn: a **resident** `codex app-server --listen stdio://` child,
-JSON-RPC over stdio, and **token-grain** text streams
-(`item/agentMessage/delta`).
-Codex has no gateway mode (no `--tools ""` counterpart — its child runs its
-own agent) and no system-prompt flag (a persona rides the turn payload).
+it to the provider interface the same way: Codex runs its own tools inside its
+own sandbox, keeps the session in a thread of its own, and brings its own
+authentication (e.g. a ChatGPT login), so no API key is needed. By default
+agent-cli keeps one `codex app-server` child running and exchanges JSON with it
+in both directions (JSON-RPC), with the reply streamed token by token. Codex
+marks its app-server as experimental; `transport = "items"` is the way back to
+one `codex exec --json` per turn, which delivers each message as a whole.
+`"oneshot"` does the same but delivers only the last message, at the end.
+Codex asks for no approval unless `approval_policy` says so, and since nobody
+can answer, what it then asks for is refused. A shell command that Codex is
+running may outlive a cancel or the end of agent-cli. There is no gateway mode
+and no system-prompt setting (the persona goes in front of the first prompt).
 See [`doc/providers/codex-cli.md`](doc/providers/codex-cli.md).
 
 ```toml
@@ -127,19 +128,16 @@ See [`doc/providers/codex-cli.md`](doc/providers/codex-cli.md).
 kind = "codex-cli"
 
 [provider.codex-cli]
-# transport = "items"       # turn-level item stream via --json (default)
-session   = "persistent"   # codex exec resume <thread_id> carries the session
-sandbox   = "workspace-write"  # -s; codex's own default is read-only
-
-# or, the JSON wire:
-# app_server = true         # remove the transport setting; resident JSON-RPC child
+transport = "app-server"       # JSON in both directions (default) | "items" | "oneshot"
+session   = "persistent"       # Codex keeps the conversation in its own thread
+sandbox   = "workspace-write"  # Codex's own default is read-only
 ```
 
 The mandatory verification targets are `claude` and `ollama` (with model `glm-5.3-flash:cloud`).
 
 | Capability | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
-| Streaming  | ✓ | ✓ (`transport = "stream"`) | ✓ | ✓ (`items`; app-server streams token deltas) | ✓ | ✓ (cloud SSE; local buffered) | ✓ |
+| Streaming  | ✓ | ✓ (`transport = "stream"`) | ✓ | ✓ (token deltas; `items` whole messages; not `oneshot`) | ✓ | ✓ (cloud SSE; local buffered) | ✓ |
 | Tool use   | ✓ | ✓ delegation mode — run **inside** Claude Code | ✓ (function calling) | ✓ delegation — run **inside** Codex | ✓ (model-dependent) | ✓ cloud / ✗ local (v1) | ✓ (server-build dependent) |
 | Thinking   | ✓ (`thinking_delta`) | ✓ (`transport = "stream"`) | ✗ | ✗ | ✓ (model-dependent, `message.thinking`) | ✗ | ✗ |
 
@@ -254,7 +252,7 @@ kind = "claude-cli"
 [provider.claude-cli]
 bin       = "claude"       # executable name (resolved via PATH) or full path
 model     = "opus"         # --model; omit for Claude Code's own default
-mode      = "delegation"   # "delegation" (its own tools) | "gateway" (chat only)
+mode      = "delegation"   # "delegation" (its own tools) | "gateway" (no tools)
 transport = "stream"       # "stream" (token streaming) | "oneshot"
 session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
 turn_timeout_secs = 900
@@ -539,7 +537,8 @@ In approval mode, each tool request shows `[tool approval] <tool> <args>` and `a
 This governs the tools `agent-cli` runs itself. With `kind = "claude-cli"` in
 `delegation` mode the tools run inside Claude Code, so none of the three methods
 apply — use that backend's `permission_mode` / `tools` / `allowed_tools` /
-`disallowed_tools` keys instead.
+`disallowed_tools` keys instead. The same holds for `codex-cli`, which is
+restricted with `sandbox` / `add_dir` / `approval_policy`.
 
 ### Custom slash commands
 

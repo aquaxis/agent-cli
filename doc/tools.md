@@ -26,7 +26,7 @@ Code, which carries tools of its own:
 | `[provider.claude-cli] mode` | Tools the model can use | This document applies |
 |---|---|---|
 | `"delegation"` (default) | Claude Code's own, executed inside Claude Code and reported afterwards | No — configure that set with `tools` / `allowed_tools` / `disallowed_tools` / `permission_mode` |
-| `"gateway"` | none (`--tools ""`, chat only) | No |
+| `"gateway"` | none (`--tools "" --strict-mcp-config`), except MCP servers named in `extra_args` | No |
 
 `agent-cli`'s registry is never handed to that backend, so neither the approval
 flow, nor persona `allowed_tools` / `denied_tools`, nor `[permissions]` restrict

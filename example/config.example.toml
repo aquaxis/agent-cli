@@ -31,12 +31,12 @@ thinking    = true
 # bin       = "claude"       # executable name (resolved via PATH) or full path
 # model     = "opus"         # --model; omit for Claude Code's own default
 # mode      = "delegation"   # "delegation" (Claude Code runs its own tools)
-#                            # | "gateway"  (--tools "", chat only: agent-cli's
-#                            #               tools cannot be offered to it)
+#                            # | "gateway"  (no tools: agent-cli's own cannot
+#                            #               be offered to it either)
 # transport = "stream"       # "stream" (token streaming) | "oneshot"
 # session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
 # turn_timeout_secs  = 900
-# tools              = ["Bash", "Read"]  # --tools
+# tools              = ["Bash", "Read"]  # --tools; [] = no tools at all
 # allowed_tools      = ["Bash(git *)"]   # --allowed-tools
 # disallowed_tools   = ["WebFetch"]      # --disallowed-tools
 # permission_mode    = "auto"            # --permission-mode
@@ -50,21 +50,23 @@ thinking    = true
 # its own sandbox; agent-cli's tools cannot be offered to it.
 # [provider.codex-cli]
 # bin        = "codex"              # executable name (resolved via PATH) or path
-# model      = "gpt-5.6-terra"      # -m; omit to use Codex's own default
-# app_server = false                # true: resident Codex app-server JSON-RPC
-# transport  = "items"              # "items" (--json) | "oneshot" | "app-server"
-#                                   # ("oneshot" buffers the whole turn and
-#                                   #  yields the final reply once, via -o)
+# model      = "gpt-5.6-terra"      # omit to use Codex's own default
+# transport  = "app-server"         # "app-server" (one resident child, JSON-RPC
+#                                   # both ways; experimental in Codex)
+#                                   # | "items" (one `codex exec --json` per
+#                                   # turn: the prompt goes in as text)
+#                                   # | "oneshot" (the same, but only the last
+#                                   # message is delivered, at the end)
 # session    = "persistent"         # "persistent" (resume the codex thread)
-#                                   # | "ephemeral" (--ephemeral, sessionless)
-# sandbox           = "workspace-write"  # -s read-only|workspace-write|danger-full-access
-# add_dir           = []                 # --add-dir, repeated per directory
-# approval_policy   = "never"            # -c approval_policy=...
-# bypass_sandbox_and_approvals = false   # --dangerously-bypass-approvals-and-sandbox
-# skip_git_repo_check = true            # --skip-git-repo-check
-# turn_timeout_secs = 900
-# extra_args        = []                 # passed through verbatim
-# In app-server mode, exec-only options above must be unset or empty.
+#                                   # | "ephemeral" (sessionless)
+# sandbox           = "workspace-write"  # read-only|workspace-write|danger-full-access
+# add_dir           = []                 # further directories codex may write to
+# approval_policy   = "never"            # requests for approval are refused
+# bypass_sandbox_and_approvals = false   # no sandbox and no approvals (dangerous)
+# skip_git_repo_check = true             # false needs "items" or "oneshot"
+# turn_timeout_secs = 900                # limit for the whole turn
+# extra_args        = []                 # "app-server" takes -c, --enable, --disable
+#                                        # and --strict-config; others need "items"
 
 # --- OpenAI (Codex) ---
 # [provider.codex]

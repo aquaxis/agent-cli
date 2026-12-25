@@ -101,24 +101,26 @@ transport = "stream"       # トークン単位のストリーミング（デフ
 
 先に把握しておくべき点が 2 つあります。デフォルトの `delegation` モードでは
 Claude Code 側がツールを実行するため、agent-cli のツールレジストリと承認プロンプトは
-関与しません。また `gateway` モード（`--tools ""`）ではツールが一切実行されません。
-`claude -p` は外部のツール定義を受け付けないためです。
+関与しません。また `gateway` モードでは、Claude Code はツールなしで動作します。
+`claude -p` は外部のツール定義を受け付けないため、agent-cli のツールも渡せません。
+どのモードでも双方向に JSON でやり取りし、プロンプトはプロセス一覧に表示されません。
 [`doc/providers/claude-cli.md`](doc/providers/claude-cli.md) を参照してください。
 
 必須の検証対象は `claude` と `ollama`（モデル `glm-5.3-flash:cloud`）です。
 
-**`codex-cli`** は、マシンにインストール済みの OpenAI Codex CLI（`codex`）を子プロセスとして
-起動し、`claude-cli` と同様にプロバイダー抽象に適合させます。委譲
-（Codex が自身のサンドボックス内でツールを実行し、ツール使用とセッション動作は
-`claude-cli` と同じ）と、Codex 自身のスレッド ID によるセッション維持、API キー不要
-（Codex 自身の認証—ChatGPT ログイン等—をそのまま使う）が特徴です。通常の
-`codex-cli` はターン単位のアイテム配信で、`item.completed` ごとにテキスト全体が届きます。
-トランスポートは `items`（デフォルト、`--json`）、`oneshot`（`-o`、ターン終了時に応答全体）、
-または `app_server = true` による JSON wire（常駐 `codex app-server --listen stdio://`、
-JSON-RPC over stdio、トークン単位のテキスト配信）です。Codex にゲートウェイ
-モードはありません（`--tools ""` の相当物なし — codex の子は自身のエージェントを
-実行するため）。また system-prompt の専用フラグもなく、ペルソナはターンペイロードに
-乗ります。
+**`codex-cli`** は、マシンにインストール済みの OpenAI Codex CLI を子プロセスとして
+起動し、`claude-cli` と同様にプロバイダー抽象に適合させます。ツールは Codex が自身の
+サンドボックス内で実行し、会話は Codex 自身のスレッドに保持されます。認証も Codex の
+もの（ChatGPT ログインなど）を使うため、API キーは不要です。デフォルトでは
+`codex app-server` を 1 つ常駐させ、双方向に JSON（JSON-RPC）でやり取りします。応答は
+トークン単位で届きます。app-server は Codex 側で実験的機能とされています。
+`transport = "items"` と書けば、ターンごとに `codex exec --json` を起動する方式に
+戻せます。この方式では、メッセージが 1 件ずつまとまって届きます。`"oneshot"` も同じ
+方式ですが、最後のメッセージだけをターンの終わりに表示します。
+`approval_policy` を設定しない限り、Codex は承認を求めません。設定した場合も回答できる
+相手がいないため、Codex からの要求は拒否されます。Codex が実行中のシェルコマンドは、
+キャンセルしたあとや agent-cli の終了後も動き続けることがあります。ゲートウェイモードと
+システムプロンプトの設定はありません（ペルソナは最初のプロンプトの前に付けて送ります）。
 [`doc/providers/codex-cli.md`](doc/providers/codex-cli.md) を参照してください。
 
 ```toml
@@ -126,17 +128,14 @@ JSON-RPC over stdio、トークン単位のテキスト配信）です。Codex �
 kind = "codex-cli"
 
 [provider.codex-cli]
-# transport = "items"       # ターン単位のアイテムストリーム（--json、デフォルト）
-session   = "persistent"   # codex exec resume <thread_id> がセッションを維持
-sandbox   = "workspace-write"  # -s; codex 自身のデフォルトは read-only
-
-# または JSON wire:
-# app_server = true         # transport の設定を外す。常駐 JSON-RPC プロセス
+transport = "app-server"       # 双方向の JSON（デフォルト）| "items" | "oneshot"
+session   = "persistent"       # 会話は Codex 自身のスレッドに保持される
+sandbox   = "workspace-write"  # Codex 自身のデフォルトは read-only
 ```
 
 | 機能 | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
-| ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（`items`、app-server はトークン差分） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
+| ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（トークン差分。`items` はメッセージ単位、`oneshot` は非対応） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
 | ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行 | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
 | 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✗ | ✗ |
 
@@ -251,7 +250,7 @@ kind = "claude-cli"
 [provider.claude-cli]
 bin       = "claude"       # 実行ファイル名（PATH から解決）またはフルパス
 model     = "opus"       # --model。省略時は Claude Code 自身のデフォルト
-mode      = "delegation"   # "delegation"（Claude Code 側のツール）| "gateway"（チャットのみ）
+mode      = "delegation"   # "delegation"（Claude Code 側のツール）| "gateway"（ツールなし）
 transport = "stream"       # "stream"（トークンストリーミング）| "oneshot"
 session   = "persistent"   # "persistent" | "ephemeral"（delegation のみ）
 turn_timeout_secs = 900
@@ -539,7 +538,8 @@ agent-cli mcp list   # 各サーバーへ接続してツールを一覧表示
 これは `agent-cli` 自身が実行するツールに対する仕組みです。`kind = "claude-cli"`
 を `delegation` モードで使う場合、ツールは Claude Code 内部で実行されるため、上記
 3 つの方法はいずれも適用されません。そのバックエンドの `permission_mode` /
-`tools` / `allowed_tools` / `disallowed_tools` で制御してください。
+`tools` / `allowed_tools` / `disallowed_tools` で制御してください。`codex-cli` も同様で、
+`sandbox` / `add_dir` / `approval_policy` で制御します。
 
 ### カスタムスラッシュコマンド
 
