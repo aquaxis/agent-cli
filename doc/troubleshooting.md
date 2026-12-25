@@ -23,7 +23,7 @@ When using the Anthropic Claude backend, you may see a multi-line message like t
 ```
 [error] provider error (claude): HTTP 400 Bad Request
   request_id : req_011Caekm33...
-  config     : /home/hidemi/.config/agent-cli/config.toml
+  config     : /home/user/.config/agent-cli/config.toml
   api_key_env: ANTHROPIC_API_KEY (sk-a...nQAA)
   detail     : {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."},...}
   hint       : Your Anthropic account credit balance is insufficient. Visit https://console.anthropic.com/settings/billing to check/purchase credits, or set a different account's API key in the environment variable referenced by `api_key_env`.
@@ -131,10 +131,11 @@ Working as configured — the message names the rule that refused it.
 - **`!<command>` is never gated.** It is your own typing, not a tool call the
   model asked for. `[permissions] deny = ["bash(rm:*)"]` stops the model and
   leaves `!rm` alone; use `[shell] enabled = false` to turn `!` off.
-- **The `claude-cli` backend in delegation mode is out of reach.** Its tools
-  run inside Claude Code. Use that backend's own `permission_mode` /
-  `allowed_tools` / `disallowed_tools`. The same holds for `codex-cli`, whose
-  tools run inside Codex: use its `sandbox` / `add_dir` / `approval_policy`.
+- **The tools of Claude Code and Codex are out of reach.** With `claude-cli`
+  they run inside Claude Code: use that backend's own `permission_mode` /
+  `allowed_tools` / `disallowed_tools`. With `codex-cli` they run inside Codex:
+  use its `sandbox` / `add_dir` / `approval_policy`. The rules do apply to the
+  tools of agent-cli that these programs call (`agent_tools`).
 - **A rule is not a sandbox.** Only the leading words of a command are
   inspected, so `bash(rm:*)` does not stop `/bin/rm`, `sh -c rm`,
   `cd x && rm -rf .`, or a script that calls `rm`. If you need a boundary that
@@ -272,19 +273,53 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
 ### The model describes the tool it would use instead of using it
 
 - `mode = "gateway"` and `tools = []` run Claude Code without tools: neither the
-  built-in ones nor the MCP tools of your Claude account or settings are there.
-  agent-cli's own tools cannot be offered to `claude -p` either.
+  built-in ones nor the MCP tools of your Claude account or settings are there,
+  and the tools of agent-cli only if `agent_tools` names them.
 - Switch to `mode = "delegation"` (the default) without an empty `tools` list to
-  let Claude Code use its tools. To have the tools of one MCP server only, name
-  it with `--mcp-config` in `extra_args`.
+  let Claude Code use its tools. To have the tools of agent-cli only, set
+  `agent_tools = ["all"]`. To have the tools of one MCP server only, name it with
+  `--mcp-config` in `extra_args`.
 
 ### Tools run without an approval prompt
 
-- Expected in `delegation` mode: Claude Code executes the tool inside its own
-  process and reports it afterwards, so `[runtime] auto_approve_tools`, `/auto`,
-  and persona `allowed_tools` / `denied_tools` have nothing to gate.
-- Restrict with the backend's own keys: `permission_mode`, `tools`,
+- Expected for Claude Code's own tools: it executes them inside its own process
+  and reports them afterwards, so `[runtime] auto_approve_tools`, `/auto`, and
+  persona `allowed_tools` / `denied_tools` have nothing to gate.
+- Restrict them with the backend's own keys: `permission_mode`, `tools`,
   `allowed_tools`, `disallowed_tools`.
+- A tool of agent-cli that Claude Code calls (`agent_tools`) does ask, unless an
+  allow rule matches, `/auto` is on, or the agent has no console (`serve`,
+  `spawn`, `one-shot`). There only a `[permissions]` deny rule stops it.
+
+### Claude Code or Codex does not use the tools of agent-cli
+
+- Check `agent_tools`. Without the key only `send_to`, `list_agents` and
+  `stop_agent` are offered, and only in the interactive start. With piped input,
+  `one-shot`, `serve` and detached agents write the key to have any. Nor are there
+  any by default with `mode = "gateway"`, `tools = []`, or the
+  `"items"` and `"oneshot"` transports of `codex-cli`.
+- `agent_tools` only narrows. `/tools` shows what there is to choose from:
+  `[tools] enabled`, the persona and `[mcp]` decide that. A name in `agent_tools`
+  that is no tool of the agent gives the warning `... is no tool of this agent and
+  is not offered` at startup. What concerns the persona or a tool of an `[mcp]`
+  server is known only with the first turn, and the interactive start does not
+  show a warning that comes then.
+- `list_agents` and `stop_agent` cover only agents that this agent created. To
+  send a message to another one, say its name or id in the prompt; `/list` shows
+  them.
+- The sub-agents that Codex starts itself do not have these tools, and those of
+  Claude Code may not have them. Ask for the call in the main conversation.
+- `Claude Code is not connected to agent-cli's own server` means that Claude Code
+  left the server out or could not connect to it. The turn goes on without the
+  tools.
+
+### `claude` does not start and the error mentions the MCP configuration
+
+- On a machine where an administrator manages the MCP servers of Claude Code, it
+  may refuse the server through which agent-cli offers its tools. The error then
+  ends with a hint. Set `agent_tools = []` in `[provider.claude-cli]`.
+- `--mcp-config names a server "agent-cli"` at startup: that name is reserved.
+  Give your server in `extra_args` another name, or set `agent_tools = []`.
 
 ### The session stops early with a budget error
 
@@ -300,10 +335,11 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
   session and sends only new messages.
 - A child killed **between** turns is absorbed silently — the next turn respawns
   it — while a child killed **mid-turn** surfaces an error and the turn ends.
-  Either way the following turn runs on a fresh child, which gets your earlier
-  prompts once more, but not the replies to them.
+  Either way the following turn runs on a fresh child, which gets the whole
+  conversation so far, replies included. A cancelled turn has the same effect.
 - `/clear` starts a new conversation in Claude Code, too. `/reload-persona` does
-  so when it changes the system prompt.
+  so when it changes the system prompt. When the system prompt or the offered
+  tools of agent-cli change, the new one gets the conversation so far.
 - With `transport = "oneshot"`, `No conversation found` means that Claude Code no
   longer has the session. The next turn starts a new one with the whole
   conversation.

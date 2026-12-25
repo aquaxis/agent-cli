@@ -182,33 +182,34 @@ whole section may be omitted. See
 |------|----|------|------|
 | `bin` | string | `"claude"` | Executable. A value containing a path separator is used as-is; otherwise it is resolved on `PATH`. A missing binary is a startup error |
 | `model` | string | (Claude Code's own) | `--model` |
-| `mode` | string | `"delegation"` | `"delegation"` — Claude Code runs its own tools and keeps its session; `"gateway"` — a chat endpoint without tools (`--tools "" --strict-mcp-config`) |
+| `mode` | string | `"delegation"` | `"delegation"` — Claude Code runs its own tools and keeps its session; `"gateway"` — a chat endpoint without tools (`--tools "" --strict-mcp-config`), except those named in `agent_tools` |
 | `transport` | string | `"stream"` | `"stream"` — token deltas; `"oneshot"` — the last result as a whole at the end of the turn. Both exchange JSON with Claude Code (`stream-json` in both directions), with the prompt on stdin |
 | `session` | string | `"persistent"` | Delegation only. `"persistent"` reuses one Claude Code session and sends only new messages; `"ephemeral"` adds `--no-session-persistence` and re-sends the transcript |
-| `tools` | array | unset | `--tools`. `[]` means no tools: `--strict-mcp-config` is added and keeps out the MCP servers of your Claude account and settings. Ignored in gateway mode, which always runs without tools |
+| `tools` | array | unset | `--tools`. `[]` means no tools: `--strict-mcp-config` is added and keeps out the MCP servers of your Claude account and settings. Ignored in gateway mode, where Claude Code never has tools of its own |
 | `allowed_tools` | array | unset | `--allowed-tools` |
 | `disallowed_tools` | array | unset | `--disallowed-tools` |
+| `agent_tools` | array | `["send_to", "list_agents", "stop_agent"]` in the interactive start, otherwise none; none with `mode = "gateway"` or `tools = []` | Tools of agent-cli that Claude Code may call: tool names, `"mcp"` for all tools of the `[mcp]` servers, `"all"` for every tool, `[]` for none. See [below](#agent_tools) |
 | `permission_mode` | string | unset | `--permission-mode`, passed through unvalidated |
 | `turn_timeout_secs` | int | `900` | Per-turn wall clock. On expiry the child is killed and the turn ends with an error; the provider stays usable |
 | `max_budget_usd` | float | unset | `--max-budget-usd`. Recommended for unattended use |
 | `system_prompt_mode` | string | `"append"` | `"append"` → `--append-system-prompt`; `"replace"` → `--system-prompt` |
-| `extra_args` | array | `[]` | Extra CLI flags appended verbatim. An `--mcp-config` written here also counts in gateway mode and with `tools = []` |
+| `extra_args` | array | `[]` | Extra CLI flags appended verbatim. An `--mcp-config` written here also counts in gateway mode and with `tools = []`. The server name `agent-cli` is reserved while tools of agent-cli may be offered |
 
 Unknown values for `mode`, `transport`, `session`, or `system_prompt_mode` are
 rejected at startup with the accepted set listed.
 
 Two consequences worth knowing before choosing a mode:
 
-- **Gateway mode runs without tools.** Claude Code has neither its built-in
-  tools nor the MCP tools of your Claude account or settings there, and
-  `claude -p` accepts no external tool definitions, so agent-cli's own tools
-  cannot be handed to it. The model will describe the tool it would use and
-  stop.
-- **Delegation mode bypasses agent-cli's approval prompt.** Claude Code has
-  already run the tool by the time it reports it, so those events are never
+- **Gateway mode runs without tools unless you name some.** Claude Code has
+  neither its built-in tools nor the MCP tools of your Claude account or settings
+  there, and the model will describe the tool it would use and stop. With
+  `agent_tools = ["all"]` it uses the tools of agent-cli, and only those.
+- **Claude Code's own tools bypass agent-cli's approval prompt.** Claude Code has
+  already run such a tool by the time it reports it, so those events are never
   turned into agent-cli tool calls (that would execute everything twice).
   Control permissions with `permission_mode` / `tools` / `allowed_tools` /
-  `disallowed_tools`.
+  `disallowed_tools`. The tools named in `agent_tools` do go through
+  `[permissions]` and approval.
 
 ### `[provider.codex-cli]`
 
@@ -230,6 +231,7 @@ be omitted. See [`doc/providers/codex-cli.md`](providers/codex-cli.md).
 | `session` | string | `"persistent"` | `"persistent"` — resumes the Codex thread, except with `"oneshot"`, which re-sends the conversation every turn; `"ephemeral"` — a fresh thread each turn that Codex does not keep |
 | `sandbox` | string | `"workspace-write"` | Codex's own default is read-only, which would block every delegated tool, so the backend default is `workspace-write`; `read-only` / `workspace-write` / `danger-full-access` |
 | `add_dir` | array | `[]` | Additional directories Codex may write to |
+| `agent_tools` | array | `["send_to", "list_agents", "stop_agent"]` in the interactive start, otherwise none; none with `"items"` and `"oneshot"` | Tools of agent-cli that Codex may call, written as for `claude-cli`. They run outside Codex's sandbox. A list that is not empty is an error with `"items"` and `"oneshot"`. See [below](#agent_tools) |
 | `approval_policy` | string | unset (`never`) | When Codex asks for approval. Nobody can answer, so over the app-server every request is refused and shown in the output. `on-failure` is sent to the app-server as `on-request` |
 | `bypass_sandbox_and_approvals` | bool | `false` | No sandbox and no approvals (overrides `sandbox` and `approval_policy`; unattended use at your own risk) |
 | `skip_git_repo_check` | bool | `true` | Lets Codex run outside a trusted git directory; `false` honours Codex's own trust gate. Only `codex exec` has that gate, so `false` needs `"items"` or `"oneshot"` |
@@ -245,13 +247,42 @@ listed in [`doc/providers/codex-cli.md`](providers/codex-cli.md#how-the-settings
 
 Two consequences worth knowing before choosing this backend:
 
-- **Delegation only.** Codex runs its own agent and accepts no external tool
-  list, so agent-cli's tool registry and approval prompt are never involved
-  (no gateway mode — the `--tools ""` counterpart claude-cli has does not
-  exist). Tool activity arrives already executed inside codex's sandbox and is
-  reported, not re-run.
+- **Delegation only.** Codex always has its own tools (there is no gateway mode,
+  because the `--tools ""` that claude-cli has does not exist). They arrive
+  already executed inside Codex's sandbox and are not run again, so agent-cli's
+  approval prompt is not involved. Only the tools named in `agent_tools` go
+  through `[permissions]` and approval.
 - **A running shell command can stay behind.** A command that Codex is running
   may outlive a cancel or the end of agent-cli, because it is a process of Codex.
+
+#### `agent_tools`
+
+The same key in `[provider.claude-cli]` and `[provider.codex-cli]`. It names the
+tools of agent-cli that the program may call:
+
+```toml
+[provider.codex-cli]
+agent_tools = ["send_to", "list_agents", "stop_agent", "mcp"]
+```
+
+- Without the key, `send_to`, `list_agents` and `stop_agent` are offered in the
+  interactive start on a terminal only. `run` with piped input, `one-shot`,
+  `serve` and detached agents offer nothing unless the key is written: a piped
+  script would lose its next line as the answer to a question, and the others
+  would run the calls without one. A written list applies everywhere.
+- It only narrows. `[tools] enabled`, the persona's lists and `[mcp]` decide which
+  tools there are.
+- The calls run in agent-cli, under [`[permissions]`](#12-permissions-allow-and-deny-rules)
+  and its approval. `turn_timeout_secs` stands still while a question is open or
+  the tool runs.
+- As with other arrays, the list of a later configuration layer replaces the
+  earlier one as a whole.
+- `agent_tools = []` is the way back: it offers nothing, and the parts of Claude
+  Code and Codex this rests on are not used. One of them is marked experimental,
+  the other is not fully documented.
+
+What is offered by default, who answers the questions and what to consider before
+naming more tools: [`doc/tools.md`](tools.md#tools-of-agent-cli-in-claude-code-and-codex).
 
 `opencode` runs in two modes selected by **API-key presence**: no resolved key → **local** mode against a running `opencode serve` (native session API); key resolved → **cloud** mode against OpenCode Zen (OpenAI-compatible). `opencode-go` is a convenience alias that sets `base_url` to the Go endpoint, `api` to `"openai"`, `model` to one the Go endpoint serves, and `api_key_env` to `"OPENCODE_API_KEY"`. It still uses `[provider.opencode]` for overrides. See [`doc/providers/opencode.md`](providers/opencode.md).
 
@@ -310,7 +341,7 @@ max_tool_iterations = 48   # Multi-step orchestrator use case
 |------|----|------|------|
 | `enabled` | string[] | `["bash","read","write","send_to","list_agents","stop_agent","monitor","edit","glob","grep","websearch","webfetch"]` | Tools to enable |
 
-If the persona has `allowed_tools` / `denied_tools`, the **intersection / difference** with this list determines the final tool set.
+If the persona has `allowed_tools` / `denied_tools`, the **intersection / difference** with this list determines the final tool set. With `claude-cli` and `codex-cli` only the tools of this set that [`agent_tools`](#agent_tools) names are offered.
 
 **`spawn` is opt-in**, and the interactive start never offers it: its sub-agents create no agents of their own. It is the one built-in absent from the default list: it creates detached agent-cli peers, and creating processes is more impactful than the rest. Add `"spawn"` to `enabled` to offer it; `[spawn]` below then bounds how many and how deep. `list_agents` and `stop_agent` are enabled by default — listing is read-only and stopping cannot reach outside the agent's own tree — so an agent that can create peers can also see and stop them. See [`doc/tools.md`](tools.md).
 
@@ -1024,13 +1055,16 @@ denied by permission rule: deny "bash(rm -rf ~/**)"
 - **`!<command>` typed at the prompt** is your own command, not a tool call the
   model asked for. It is never gated: a rule there would gate you against
   yourself. See [`doc/usage.md`](usage.md).
-- **The `claude-cli` backend in delegation mode** runs its tools inside Claude
-  Code, where agent-cli has nothing to gate. Use that backend's own
+- **Claude Code's own tools** (backend `claude-cli`) run inside Claude Code,
+  where agent-cli has nothing to gate. Use that backend's own
   `permission_mode` / `tools` / `allowed_tools` / `disallowed_tools` — see
   [`doc/providers/claude-cli.md`](providers/claude-cli.md).
-- **The `codex-cli` backend** runs its tools inside Codex in the same way. Use
-  its `sandbox` / `add_dir` / `approval_policy` — see
+- **Codex's own tools** (backend `codex-cli`) run inside Codex in the same way.
+  Use its `sandbox` / `add_dir` / `approval_policy` — see
   [`doc/providers/codex-cli.md`](providers/codex-cli.md).
+
+The tools of agent-cli that these two programs call through
+[`agent_tools`](#agent_tools) are covered like any other call.
 
 ### 12.6 A guardrail, not a sandbox
 

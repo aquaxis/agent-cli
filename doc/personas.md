@@ -227,12 +227,19 @@ system prompt. Composition itself is unchanged.
 = Actually enabled tools for this agent
 ```
 
-This filters `agent-cli`'s own tool registry. Under `kind = "claude-cli"` with
-the default `mode = "delegation"`, that registry is not what the model uses —
-Claude Code runs its own tools — so a persona whitelist does not restrict it.
-Use the backend's `tools` / `allowed_tools` / `disallowed_tools` /
-`permission_mode` keys for that. See [`doc/tools.md`](tools.md) "Which backends
-see these tools" and [`doc/providers/claude-cli.md`](providers/claude-cli.md).
+This filters the tools of `agent-cli`. With `claude-cli` and `codex-cli` the model
+also has the tools of Claude Code or Codex, and a persona's lists do not restrict
+those. Use the keys of the backend for that: `tools` / `allowed_tools` /
+`disallowed_tools` / `permission_mode` for `claude-cli`, `sandbox` / `add_dir` /
+`approval_policy` for `codex-cli`.
+
+Of agent-cli's own tools these two backends offer the ones that `agent_tools`
+names, as far as the persona leaves them. Without that key these are `send_to`,
+`list_agents` and `stop_agent` in the interactive start, and none in any other. A persona with `denied_tools: [send_to]` therefore keeps Claude Code
+and Codex from sending messages through agent-cli. The other way round, a tool in
+`allowed_tools` is not offered to them unless `agent_tools` names it: a persona
+that works with `spawn` needs it in `[tools] enabled` and in `agent_tools`. See
+[`doc/tools.md`](tools.md#which-backends-see-these-tools).
 
 ### 5.1 Example
 

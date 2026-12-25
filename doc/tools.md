@@ -20,18 +20,86 @@ In the two-level interactive start the main agent's sub-agents see this same
 registry with no `spawn` tool, so an agent that is to create peers runs
 outside those two levels (see the `spawn` tool below).
 
-The `claude-cli` backend is different, because the model it drives is Claude
-Code, which carries tools of its own:
+The `claude-cli` and `codex-cli` backends are different, because Claude Code and
+Codex carry tools of their own. They run those themselves and report them
+afterwards. Of the tools below they get only the ones that `agent_tools` names:
 
-| `[provider.claude-cli] mode` | Tools the model can use | This document applies |
+| Backend | The program's own tools | Tools of agent-cli without `agent_tools` |
 |---|---|---|
-| `"delegation"` (default) | Claude Code's own, executed inside Claude Code and reported afterwards | No — configure that set with `tools` / `allowed_tools` / `disallowed_tools` / `permission_mode` |
-| `"gateway"` | none (`--tools "" --strict-mcp-config`), except MCP servers named in `extra_args` | No |
+| `claude-cli`, `mode = "delegation"` | yes, restricted with `tools` / `allowed_tools` / `disallowed_tools` / `permission_mode` | in the interactive start `send_to`, `list_agents`, `stop_agent`; otherwise none |
+| `claude-cli`, `mode = "gateway"` or `tools = []` | none, except MCP servers named in `extra_args` | none |
+| `codex-cli`, `transport = "app-server"` | yes, restricted with `sandbox` / `add_dir` / `approval_policy` | in the interactive start `send_to`, `list_agents`, `stop_agent`; otherwise none |
+| `codex-cli`, `"items"` or `"oneshot"` | the same | none; naming some in `agent_tools` is an error at startup |
 
-`agent-cli`'s registry is never handed to that backend, so neither the approval
-flow, nor persona `allowed_tools` / `denied_tools`, nor `[permissions]` restrict
-what Claude Code runs — there is nothing on agent-cli's side of the boundary to
-gate. See [`providers/claude-cli.md`](providers/claude-cli.md).
+This document, the approval flow, `[permissions]` and a persona's
+`allowed_tools` / `denied_tools` apply to the tools of agent-cli. None of them
+restricts what Claude Code and Codex run themselves.
+
+### Tools of agent-cli in Claude Code and Codex
+
+`agent_tools` in `[provider.claude-cli]` and `[provider.codex-cli]` is a list:
+
+| Value | Offered |
+|---|---|
+| left out | `send_to`, `list_agents`, `stop_agent`, but only in the interactive start and with the exceptions in the table above |
+| tool names, such as `["send_to", "websearch"]` | these tools |
+| `"mcp"` in the list | every tool of the `[mcp]` servers; a single one is named `mcp__<server>__<tool>` |
+| `"all"` in the list | every tool this agent has |
+| `[]` | none |
+
+**Without the key, only the interactive start on a terminal offers tools** (its
+sub-agents have them), because there you are asked at the prompt. `run` with piped
+input, `one-shot`, `serve` and detached agents offer nothing until you write
+`agent_tools`: a piped script would lose its next line as the answer to a
+question, and `serve` and `one-shot` would run the calls without a question.
+`serve` agents that are to reach each other through the model, such as a
+[group](usage.md#groups), therefore need the key:
+
+```toml
+[provider.claude-cli]     # or [provider.codex-cli]
+agent_tools = ["send_to", "list_agents", "stop_agent"]
+```
+
+A written list applies in every kind of start. It replaces the default one, so name `send_to` again if you want to
+keep it. The key **only narrows**: `[tools] enabled`, the persona and `[mcp]`
+decide first which tools there are. `spawn`, for example, has to stand in
+`[tools] enabled` as well, and the interactive start never offers it. A name that
+is no tool of this agent is left out with a warning.
+
+**A call is run by agent-cli**, in its own process and working directory. It goes
+through `[permissions]` and approval, and is shown and logged like any other tool
+call. Who answers, where tools are offered:
+
+| Start | A call that no rule decides |
+|---|---|
+| interactive | you are asked at the prompt, as for every tool; `/auto on` skips the question |
+| `run` with piped input | the next input line is the answer |
+| `serve`, `spawn`, `one-shot` | runs without a question; only a deny rule stops it |
+
+Claude Code or Codex waits for the result and then goes on with the same turn.
+`turn_timeout_secs` stands still while a question is open or the tool runs.
+Several calls run one after the other. They do not count towards
+`[runtime] max_tool_iterations`.
+
+**Before you name more tools**, note where they run: `bash`, `monitor`, `write`,
+`edit`, `webfetch`, `read`, `glob` and `grep` do not run in Codex's sandbox and do
+not follow Claude Code's permission rules. `send_to` alone lets the model ask
+another agent, which may have more rights, to do something. In the interactive
+start you are asked first; a `serve` or `one-shot` agent sends without a question,
+but only if you wrote `send_to` into `agent_tools`. To prevent it everywhere, deny
+`send_to` or offer nothing:
+
+```toml
+[permissions]
+deny = ["send_to"]        # the model is told that a rule refused the call
+
+[provider.codex-cli]      # or [provider.claude-cli]
+agent_tools = []          # no tools of agent-cli at all
+```
+
+See [`providers/claude-cli.md`](providers/claude-cli.md#tools-of-agent-cli) and
+[`providers/codex-cli.md`](providers/codex-cli.md#tools-of-agent-cli) for what is
+particular to each program.
 
 ## Tool Execution Approval
 

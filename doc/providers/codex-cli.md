@@ -37,6 +37,7 @@ session   = "persistent"   # "persistent" | "ephemeral"
 sandbox   = "workspace-write"  # read-only | workspace-write | danger-full-access
 turn_timeout_secs = 900
 # add_dir                        = []       # further directories Codex may write to
+# agent_tools                    = ["send_to", "list_agents", "stop_agent"]  # tools of agent-cli
 # approval_policy                = "never"  # requests for approval are refused
 # bypass_sandbox_and_approvals   = false    # no sandbox and no approvals (dangerous)
 # skip_git_repo_check            = true     # false needs "items" or "oneshot"
@@ -55,10 +56,11 @@ defaults above apply.
 | `session` | `"persistent"` | `"persistent"` opens a Codex thread on the first turn and resumes it afterwards; `"ephemeral"` starts a new thread every turn, which Codex does not keep, and re-sends the conversation. `"oneshot"` re-sends it in either case. |
 | `sandbox` | `"workspace-write"` | Codex's own default is `read-only`, which would block the tools delegation needs, so the backend overrides it. |
 | `add_dir` | `[]` | Additional directories Codex may write to. |
+| `agent_tools` | `["send_to", "list_agents", "stop_agent"]` in the interactive start, otherwise none; none with `"items"` and `"oneshot"` | The tools of agent-cli that Codex may call, see [Tools of agent-cli](#tools-of-agent-cli). |
 | `approval_policy` | unset (`never`) | When Codex asks for approval. Whatever it asks for is refused — see [Approvals](#approvals). Passed through unvalidated. |
 | `bypass_sandbox_and_approvals` | `false` | No sandbox and no approvals (dangerous). Overrides `sandbox` and `approval_policy`. |
 | `skip_git_repo_check` | `true` | Lets Codex run outside a trusted git directory. `false` honours Codex's own trust gate, which only `codex exec` has. |
-| `turn_timeout_secs` | `900` | Limit for the whole turn; output does not extend it. On expiry the child is ended, the recorded thread is discarded, and the turn ends with an error; the next turn starts a fresh thread. |
+| `turn_timeout_secs` | `900` | Limit for the whole turn; output does not extend it. It stands still while a call of an agent-cli tool is open. On expiry the child is ended, the recorded thread is discarded, and the turn ends with an error; the next turn starts a fresh thread. |
 | `extra_args` | `[]` | Extra flags appended verbatim. The app-server takes only some of them — see below. |
 
 ### Transports
@@ -88,7 +90,8 @@ names this way back.
 |---|---|---|
 | `model` | `model` | `-m` |
 | `sandbox` | `sandbox` | `-s` |
-| `add_dir` | `runtimeWorkspaceRoots`, next to the working directory; relative paths start from there. An experimental field of the protocol, asked for only when `add_dir` is set | `--add-dir`, one flag per entry |
+| `add_dir` | `runtimeWorkspaceRoots`, next to the working directory; relative paths start from there. An experimental field of the protocol | `--add-dir`, one flag per entry |
+| `agent_tools` | `dynamicTools`, an experimental field of the protocol | **no counterpart**; a list that is not empty is an error |
 | `approval_policy` | `approvalPolicy`; `never` when unset | `-c approval_policy=...`; no flag when unset, `codex exec` itself runs with `never`, except with `approvals_reviewer = "auto_review"` in the Codex configuration |
 | `bypass_sandbox_and_approvals = true` | sandbox `danger-full-access` and approval policy `never` | `--dangerously-bypass-approvals-and-sandbox` |
 | `skip_git_repo_check = true` | nothing to send: the app-server has no such check | `--skip-git-repo-check` |
@@ -96,7 +99,10 @@ names this way back.
 | `extra_args` | `-c`/`--config`, `--enable`, `--disable` and `--strict-config` only; for any other argument there is **no counterpart** | verbatim |
 | `session = "ephemeral"` | `ephemeral` | `--ephemeral` |
 
-A setting without a counterpart is never dropped silently:
+The experimental part of the protocol is asked for only when `add_dir` is set or
+tools of agent-cli are offered.
+
+A setting without a counterpart in the app-server is never dropped silently:
 
 - With neither `transport` nor `app_server` written, it selects `items`. A
   warning at startup names the setting. Write `transport = "items"` to keep this
@@ -131,13 +137,82 @@ a warning at startup, because its protocol no longer has that value.
 
 Codex runs its own tools inside its own sandbox. Its `command_execution` items
 arrive **already executed**, so they are never converted into agent-cli tool
-calls — the backend reports `tool_use = false` — and agent-cli's approval
-prompt is not involved. Control what Codex may do with `sandbox`, `add_dir`,
+calls, and agent-cli's approval prompt is not involved. Control what Codex may do with `sandbox`, `add_dir`,
 `approval_policy`, `bypass_sandbox_and_approvals`, and `skip_git_repo_check`.
 
 Consequently there is **no gateway mode**: `claude -p`'s `--tools ""` has no
-Codex counterpart — `codex exec` runs its own agent and accepts no external
-tool list, so agent-cli's tools cannot be offered to it.
+Codex counterpart, so Codex always keeps its own tools.
+
+## Tools of agent-cli
+
+Over the app-server Codex can call tools of agent-cli, in the interactive start `send_to`,
+`list_agents` and `stop_agent`, so that the model reaches your other agents.
+`agent_tools` changes the list:
+
+```toml
+[provider.codex-cli]
+agent_tools = ["send_to", "list_agents", "stop_agent", "mcp"]
+```
+
+**Without `agent_tools` this holds only in the interactive start on a terminal.**
+`run` with piped input, `one-shot`, `serve` and detached agents offer nothing
+until you write the key: a piped script would lose its next line as the answer to
+a question, and `serve` and `one-shot` would run the calls without a question. A
+group of `serve` agents needs the key to reach each other through the model.
+
+`"mcp"` stands for all tools of agent-cli's `[mcp]` servers, `"all"` for every
+tool, `[]` for none. The values are described in
+[`doc/tools.md`](../tools.md#tools-of-agent-cli-in-claude-code-and-codex). In short:
+
+- agent-cli runs these calls itself, under its `[permissions]` and its approval.
+  Interactively you are asked at the prompt; with piped input the next line is the
+  answer; `serve` and `one-shot` run what no deny rule stops. The last two matter
+  only if you wrote the key.
+- Codex waits for the result and goes on with the same turn. The time limit of the
+  turn stands still meanwhile.
+- Codex's own tools, `sandbox` and `approval_policy` work as before, and what Codex
+  asks for is still refused.
+
+### These tools run outside Codex's sandbox
+
+The sandbox restricts Codex's own commands, not agent-cli. If you name `bash`,
+`monitor`, `write`, `edit`, `webfetch`, `read`, `glob` or `grep`, also with
+`"all"`, only `[permissions]` and your approval limit them, even with
+`sandbox = "read-only"`. A warning at startup lists the tools concerned, unless
+the sandbox is off anyway. The tools of `[mcp]` servers run outside the sandbox as
+well, without this warning.
+
+`send_to` leaves a smaller gap: with it a read-only Codex can ask **another agent
+with more rights** to act. In the interactive start, where it is offered by
+default, you are asked before the message is sent. A `serve` or `one-shot` agent
+sends it without a question, but only if you wrote `send_to` into `agent_tools`. To
+close the gap everywhere, write one of these:
+
+```toml
+[permissions]
+deny = ["send_to"]
+
+[provider.codex-cli]
+agent_tools = []
+```
+
+### Particular to Codex
+
+- `transport = "items"` and `"oneshot"` offer no tools, because `codex exec` cannot
+  call them. A list written next to one of them is an error at startup, also when
+  another setting has selected `items`. Leave `agent_tools` out there, or set it to
+  `[]`.
+- Codex keeps the list with its thread. A changed list starts a new thread with the
+  whole conversation so far, as a changed system prompt does.
+- Sub-agents that Codex starts itself do not have these tools.
+- Codex sees a tool `mcp__gh__issue` as `gh__issue`, because it reserves names that
+  begin with `mcp__`. In `agent_tools` and `[permissions]` write the full name.
+- A tool whose name is longer than 128 characters, or has other characters than
+  letters, digits, `_` and `-`, is left out with a warning.
+
+**The way back is `agent_tools = []`.** Codex marks the interface for these tools
+as experimental, so a later version could change it. With an empty list agent-cli
+does not use it.
 
 ## Process model
 
@@ -164,7 +239,9 @@ killed.
 
 **`/clear`** also starts a new conversation in Codex: the resident child is ended
 and the thread is forgotten. A changed system prompt (a new persona, a compacted
-history) starts a new thread as well.
+history) or another list of offered tools starts a new thread as well.
+
+Several messages of one turn are separated by a blank line.
 
 **Exit.** The child is killed when `agent-cli` exits. Only when `agent-cli` itself
 is killed (`kill -9`) can it not do this.
@@ -186,10 +263,10 @@ new child resumes it.
 | Feature | Support | Notes |
 |---------|---------|-------|
 | Streaming | ✓ (`app-server`, `items`) | `app-server`: token by token. `items`: each message as a whole when it is complete. `oneshot`: only the last message, at the end of the turn |
-| Tool use | ✗ as agent-cli tools | Tools are Codex's own, executed inside it; agent-cli's registry cannot be handed to the child (no `--tools ""` counterpart) |
+| Tool use | ✓ | Codex's own tools, executed inside it, not by agent-cli |
 | Thinking | ✗ | Not passed on |
-| Approval prompt | ✗ | Codex owns permission decisions, and what it asks for is refused; control with `sandbox`/`approval_policy`/`bypass_sandbox_and_approvals` |
-| agent-cli tool registry | ✗ | Cannot be offered to the child |
+| Approval prompt | ✓ for the tools of agent-cli | For its own tools Codex owns permission decisions, and what it asks for is refused; control with `sandbox`/`approval_policy`/`bypass_sandbox_and_approvals` |
+| Tools of agent-cli | ✓ (`app-server`) | Those named in `agent_tools`, run by agent-cli; without the key three in the interactive start |
 
 The one knob that differs in meaning from claude-cli's `system_prompt_mode`:
 **there is no system-prompt setting** here, so the persona is put in front of the
@@ -214,6 +291,8 @@ counts as usage.
   `codex exec` are an implementation detail of the CLI. Unknown message types are
   ignored, but a future release could still change what is exchanged. Both were
   checked with codex-cli `0.167.0`.
+- The tools of agent-cli rest on a part of the app-server that is experimental
+  even within it. `agent_tools = []` does without it.
 - A shell command that Codex is running may outlive a cancel or the end of
   `agent-cli` (see [Process model](#process-model)).
 - Codex records the threads of the app-server like those of its editor
@@ -241,6 +320,11 @@ counts as usage.
 | `no rollout found for thread id ...` / `thread not found: ...` | The recorded thread was lost (deleted sessions) | Nothing to fix: the next turn starts a new thread |
 | `the app-server wire (...) conflicts with: ...` | A setting only `codex exec` can carry out (`skip_git_repo_check = false`, some `extra_args`) next to a written app-server | Remove the named setting, or set `transport = "items"` and remove `app_server = true` |
 | `transport = "..." conflicts with app_server = true` | The two contradict each other | Remove one of them |
+| `agent_tools conflicts with transport = "..."` | `codex exec` cannot call the tools of agent-cli | Remove `agent_tools`, or change the setting the message names |
+| `agent-cli runs ... itself, outside codex's sandbox` at startup | `agent_tools` names tools that Codex's sandbox would restrict | Remove them, or restrict them with `[permissions]` |
+| `"..." is no tool of this agent and is not offered` | A name in `agent_tools` that `[tools] enabled`, the persona or `[mcp]` does not provide | Correct the name, or enable the tool |
+| An error at the start of a turn that names `agent_tools = []` | Codex refused to start the thread, perhaps because of the offered tools | Set `agent_tools = []` |
+| `[codex-cli] refused: codex asked for a tool of agent-cli` | Codex called a tool that is not offered, or outside the running turn | Nothing to fix; name the tool in `agent_tools` if Codex should have it |
 | Warning `using transport = "items"` at startup | A setting the app-server has no counterpart for | Write `transport = "items"` to keep it, or remove the setting |
 | `app-server link lost mid-turn` / `sent an unparsable line` | The resident child died or its JSON stream got corrupt | Nothing to fix: the next turn starts a new child |
 | `[codex-cli] refused: codex asked for ...` | `approval_policy` lets Codex ask, and nobody can answer | Leave `approval_policy` unset, or widen `sandbox` / `add_dir` |

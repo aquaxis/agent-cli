@@ -101,11 +101,10 @@ transport = "stream"       # token-level streaming (default)
 ```
 
 Two consequences are worth knowing up front: in the default `delegation` mode
-Claude Code executes its own tools, so agent-cli's tool registry and approval
-prompt are not involved; and in `gateway` mode Claude Code runs without tools,
-and agent-cli's own cannot be offered to it, because `claude -p` accepts no
-external tool definitions. In every mode both sides exchange JSON, and the
-prompt does not appear in the process list. See
+Claude Code executes its own tools, and agent-cli's approval prompt is not
+involved in them; and in `gateway` mode Claude Code runs without tools of its
+own. In every mode both sides exchange JSON, and the prompt does not appear in
+the process list. See
 [`doc/providers/claude-cli.md`](doc/providers/claude-cli.md).
 
 **`codex-cli`** runs the OpenAI Codex CLI installed on the machine and adapts
@@ -133,12 +132,27 @@ session   = "persistent"       # Codex keeps the conversation in its own thread
 sandbox   = "workspace-write"  # Codex's own default is read-only
 ```
 
+**Claude Code and Codex can call tools of agent-cli**, in the interactive start
+`send_to`, `list_agents` and `stop_agent`, so that they reach your other agents.
+agent-cli runs these calls itself, under its `[permissions]` and approval.
+`agent_tools` in the section of the backend names other tools (`"mcp"` for those
+of your `[mcp]` servers, `"all"` for every one) or, with `[]`, none. Piped input,
+`one-shot`, `serve` and detached agents offer nothing unless the key is written,
+because a piped script would lose its next line as the answer to a question, and
+the others would run the calls without one. A group of `serve` agents needs the
+key to reach each other through the model. Without the key nothing is offered
+either in `gateway` mode or with `tools = []`; the `"items"` and `"oneshot"`
+transports of `codex-cli` cannot offer any. Two things to know: these tools run
+**outside Codex's sandbox**, and they rest on interfaces that are experimental in
+Codex and not fully documented in Claude Code; `agent_tools = []` is the way back.
+See [`doc/tools.md`](doc/tools.md#tools-of-agent-cli-in-claude-code-and-codex).
+
 The mandatory verification targets are `claude` and `ollama` (with model `glm-5.3-flash:cloud`).
 
 | Capability | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
 | Streaming  | ✓ | ✓ (`transport = "stream"`) | ✓ | ✓ (token deltas; `items` whole messages; not `oneshot`) | ✓ | ✓ (cloud SSE; local buffered) | ✓ |
-| Tool use   | ✓ | ✓ delegation mode — run **inside** Claude Code | ✓ (function calling) | ✓ delegation — run **inside** Codex | ✓ (model-dependent) | ✓ cloud / ✗ local (v1) | ✓ (server-build dependent) |
+| Tool use   | ✓ | ✓ delegation mode — run **inside** Claude Code; those in `agent_tools` by agent-cli | ✓ (function calling) | ✓ delegation — run **inside** Codex; those in `agent_tools` by agent-cli | ✓ (model-dependent) | ✓ cloud / ✗ local (v1) | ✓ (server-build dependent) |
 | Thinking   | ✓ (`thinking_delta`) | ✓ (`transport = "stream"`) | ✗ | ✗ | ✓ (model-dependent, `message.thinking`) | ✗ | ✗ |
 
 `opencode-go` has the same capabilities as `opencode` (cloud mode); it is a config shortcut, not a separate backend.
@@ -252,11 +266,12 @@ kind = "claude-cli"
 [provider.claude-cli]
 bin       = "claude"       # executable name (resolved via PATH) or full path
 model     = "opus"         # --model; omit for Claude Code's own default
-mode      = "delegation"   # "delegation" (its own tools) | "gateway" (no tools)
+mode      = "delegation"   # "delegation" (its own tools) | "gateway" (none of its own)
 transport = "stream"       # "stream" (token streaming) | "oneshot"
 session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
 turn_timeout_secs = 900
 # tools           = ["Bash", "Read"]
+# agent_tools     = ["send_to", "list_agents", "stop_agent"]  # tools of agent-cli; this default: interactive start only
 # permission_mode = "auto"
 # max_budget_usd  = 1.0
 ```
@@ -534,11 +549,11 @@ Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websear
 
 In approval mode, each tool request shows `[tool approval] <tool> <args>` and `approve? [y/N]:`; in the interactive start the name of the sub-agent that asks stands before the tool. Only `y` / `yes` is accepted; anything else counts as denial. A question opens only after 700 ms without a key, so that it does not catch what you are typing. Control and invisible characters in a request are shown as `\u{…}`.
 
-This governs the tools `agent-cli` runs itself. With `kind = "claude-cli"` in
-`delegation` mode the tools run inside Claude Code, so none of the three methods
-apply — use that backend's `permission_mode` / `tools` / `allowed_tools` /
-`disallowed_tools` keys instead. The same holds for `codex-cli`, which is
-restricted with `sandbox` / `add_dir` / `approval_policy`.
+This governs the tools `agent-cli` runs itself, also when Claude Code or Codex
+calls them (`agent_tools`). The own tools of these two programs run inside them,
+so none of the three methods apply — use the `permission_mode` / `tools` /
+`allowed_tools` / `disallowed_tools` keys of `claude-cli`, and `sandbox` /
+`add_dir` / `approval_policy` of `codex-cli` instead.
 
 ### Custom slash commands
 

@@ -31,14 +31,21 @@ thinking    = true
 # bin       = "claude"       # executable name (resolved via PATH) or full path
 # model     = "opus"         # --model; omit for Claude Code's own default
 # mode      = "delegation"   # "delegation" (Claude Code runs its own tools)
-#                            # | "gateway"  (no tools: agent-cli's own cannot
-#                            #               be offered to it either)
+#                            # | "gateway"  (no tools, except those of
+#                            #               agent-cli named in agent_tools)
 # transport = "stream"       # "stream" (token streaming) | "oneshot"
 # session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
 # turn_timeout_secs  = 900
 # tools              = ["Bash", "Read"]  # --tools; [] = no tools at all
 # allowed_tools      = ["Bash(git *)"]   # --allowed-tools
 # disallowed_tools   = ["WebFetch"]      # --disallowed-tools
+# agent_tools        = ["send_to", "list_agents", "stop_agent"]
+#                                        # agent-cli's own tools Claude Code may
+#                                        # call; "mcp" = those of [mcp] servers,
+#                                        # "all" = every one, [] = none. This is
+#                                        # the default in the interactive start;
+#                                        # piped input, one-shot, serve, "gateway"
+#                                        # and tools = [] have none by default
 # permission_mode    = "auto"            # --permission-mode
 # max_budget_usd     = 1.0               # --max-budget-usd
 # system_prompt_mode = "append"          # "append" | "replace"
@@ -47,7 +54,8 @@ thinking    = true
 # --- Codex CLI (drives the locally installed `codex` binary) ---
 # No API key: it uses whatever authentication Codex itself already has
 # (e.g. a ChatGPT login). Delegation only — codex runs its own tools inside
-# its own sandbox; agent-cli's tools cannot be offered to it.
+# its own sandbox. The tools of agent-cli named in agent_tools run in
+# agent-cli, outside that sandbox and under [permissions].
 # [provider.codex-cli]
 # bin        = "codex"              # executable name (resolved via PATH) or path
 # model      = "gpt-5.6-terra"      # omit to use Codex's own default
@@ -61,6 +69,13 @@ thinking    = true
 #                                   # | "ephemeral" (sessionless)
 # sandbox           = "workspace-write"  # read-only|workspace-write|danger-full-access
 # add_dir           = []                 # further directories codex may write to
+# agent_tools       = ["send_to", "list_agents", "stop_agent"]
+#                                        # agent-cli's own tools codex may call;
+#                                        # "mcp" = those of [mcp] servers, "all" =
+#                                        # every one, [] = none. This is the
+#                                        # default in the interactive start; piped
+#                                        # input, one-shot and serve have none by
+#                                        # default, "items" and "oneshot" never
 # approval_policy   = "never"            # requests for approval are refused
 # bypass_sandbox_and_approvals = false   # no sandbox and no approvals (dangerous)
 # skip_git_repo_check = true             # false needs "items" or "oneshot"

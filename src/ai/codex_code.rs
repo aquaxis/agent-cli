@@ -5,8 +5,8 @@
 //! agent-cli's own layers (REPL, personas, peer IPC, logging). This module is
 //! the codex-CLI sibling of [`crate::ai::claude_code`]: the same delegation
 //! rule, the same stream-driven child, a deliberately smaller flag surface —
-//! codex exposes no external tool list and no system-prompt flags, and a
-//! different session mechanism (codex's own threads, resumed by id).
+//! codex exposes no system-prompt flags, and a different session mechanism
+//! (codex's own threads, resumed by id).
 //!
 //! The JSONL event shapes of `codex exec` (`thread.started` / `turn.started` /
 //! `item.*` / `turn.failed`), observed against Codex CLI `0.166.0`, are an
@@ -22,8 +22,10 @@
 //!
 //! * `initialize` (`clientInfo{name,version}`), then the `initialized`
 //!   notification — once per link. `capabilities.experimentalApi` is asked for
-//!   only when `add_dir` is set, because `runtimeWorkspaceRoots` needs it;
-//! * first turn: `thread/start` `{cwd, sandbox, approvalPolicy, model?}` —
+//!   only when `add_dir` is set or tools are offered, because
+//!   `runtimeWorkspaceRoots` and `dynamicTools` need it;
+//! * first turn: `thread/start` `{cwd, sandbox, approvalPolicy, model?,
+//!   dynamicTools?}` —
 //!   later turns of a persistent session: `thread/resume` `{threadId,
 //!   excludeTurns:true, …}` — a `session = "ephemeral"` turn: `thread/start`
 //!   with `ephemeral:true` (a fresh thread every turn, never recorded);
@@ -44,7 +46,29 @@
 //!
 //! The server can also send **requests** (approvals, questions). Nobody can
 //! answer them here, so each is refused at once, with a line in the output; an
-//! unanswered one would hold the turn until its time limit.
+//! unanswered one would hold the turn until its time limit. The one exception
+//! is a call of a tool that agent-cli offered.
+//!
+//! ## Tools of agent-cli
+//!
+//! The tools named in `agent_tools` ([`Offer`]) go out as `dynamicTools` of
+//! `thread/start`. Codex keeps the list with the thread and restores it on
+//! `thread/resume`, which has no such field; so a changed list starts a new
+//! thread with the whole conversation, as a changed system prompt does.
+//!
+//! Codex calls one with the request `item/tool/call`. If it belongs to the
+//! running turn and names an offered tool, it becomes a
+//! [`ProviderEvent::HostedCall`]: the agent loop decides, asks and runs, and
+//! the result is the answer to the request. Meanwhile the link is read on, so
+//! notifications and further calls pass a call that waits, and the time limit
+//! of the turn stands still. What is written goes through a queue that is
+//! emptied next to the reading: neither side ever waits for the other to read
+//! first.
+//!
+//! A call still open when the turn ends or is cancelled is withdrawn and
+//! answered with an error; codex takes no harm from an answer that comes late.
+//! `codex exec` has no way to offer a tool, so a list written out next to
+//! `items` or `oneshot` is an error.
 //!
 //! `approvalPolicy` is sent as `never` when nothing is configured: that is what
 //! `codex exec` runs with, while the app-server's own default is to ask.
@@ -64,8 +88,7 @@
 //! `command_execution` items are **never** mapped to
 //! [`ProviderEvent::ToolUse`]; by the time an item completes the command has
 //! already run inside codex, so converting it would make the agent loop
-//! execute the same command a second time. `capabilities().tool_use` is
-//! false accordingly. (Probed on this cycle's session: typed
+//! execute the same command a second time. (Probed on this cycle's session: typed
 //! `command_execution` `item.started`/`item.completed` with
 //! `command`/`aggregated_output`/`exit_code`/`status`, on fresh *and* resume
 //! legs.)
@@ -86,9 +109,10 @@
 //! | `skip_git_repo_check = false` | flag omitted | no counterpart |
 //! | `extra_args` | verbatim | `-c`, `--enable`, `--disable`, `--strict-config` only |
 //! | `session = "ephemeral"` | `--ephemeral` | `ephemeral:true` |
+//! | `agent_tools` | no counterpart: an error unless empty | `dynamicTools` |
 //!
-//! A setting without a counterpart selects `items` when no wire is written in
-//! the config, with a notice; next to a written app-server it is an error.
+//! A setting without a counterpart in the app-server selects `items` when no
+//! wire is written in the config, with a notice; next to a written app-server it is an error.
 //!
 //! ## `codex exec` modes (`items`, `oneshot`)
 //!
@@ -119,25 +143,32 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::{json, Value};
 use tokio::io::Lines;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
 use crate::ai::cli_child;
-use crate::ai::opencode::flatten_history;
+use crate::ai::hosted::{
+    codex_result, known_at_start, transcript, Fingerprint, Offer, Program, SeenCalls, ToolRequest,
+    REPEATED,
+};
 use crate::ai::{
-    join_system, join_user_since, Capabilities, EventStream, Message, Provider, ProviderContext,
-    ProviderEvent, ToolSpec,
+    join_system, join_user_since, Capabilities, EventStream, HostedResult, Message, Provider,
+    ProviderContext, ProviderEvent, ToolSpec,
 };
 use crate::config::{Config, ConfigSource, ProviderEntry};
 use crate::error::{AppError, Result};
@@ -153,6 +184,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a cancelled turn may take to end in codex before the link is
 /// dropped. The next turn waits for it.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+/// How long the output of a child that takes no more input is still read. What
+/// it said before it went is worth more than the write error.
+const BROKEN_PIPE_GRACE: Duration = Duration::from_millis(500);
 /// Lines of the child's stderr retained for error messages.
 const STDERR_TAIL_LINES: usize = 20;
 /// Bound on the stderr line channel. A chatty server can outpace the turn's
@@ -205,6 +239,9 @@ pub(crate) struct Settings {
     /// `app_server = true` was written. The wire itself is `transport`; this
     /// only tells a message which key the user has to change.
     pub app_server: bool,
+    /// The tools of agent-cli codex may call, as written; `None` is the default
+    /// list. Never a non-empty list next to an exec transport.
+    pub agent_tools: Option<Vec<String>>,
     /// What the user has to know about how the settings were read. Logged once
     /// when the provider is built.
     pub notices: Vec<String>,
@@ -338,6 +375,39 @@ impl Settings {
             }
             (None, false) => Transport::AppServer,
         };
+        if transport != Transport::AppServer
+            && entry.agent_tools.as_ref().is_some_and(|t| !t.is_empty())
+        {
+            // The wire may have been chosen by another setting, so the message
+            // says what to change about that, too.
+            let name = if transport == Transport::OneShot {
+                "oneshot"
+            } else {
+                "items"
+            };
+            let (why, remedy) = if written.is_some() {
+                (String::new(), "use transport = \"app-server\"".to_string())
+            } else if entry.app_server.is_some() {
+                (
+                    " (chosen by app_server = false)".to_string(),
+                    "remove app_server = false".to_string(),
+                )
+            } else {
+                let cause = exec_only.join(", ");
+                (
+                    format!(" (chosen because of {cause})"),
+                    format!("remove {cause}"),
+                )
+            };
+            return Err(AppError::provider(
+                "codex-cli",
+                format!(
+                    "[provider.codex-cli] agent_tools conflicts with transport = \"{name}\"{why}: \
+                     `codex exec` cannot call the tools of agent-cli.\n  \
+                     Remove agent_tools or set it to [], or {remedy}."
+                ),
+            ));
+        }
         let bypass = entry.bypass_sandbox_and_approvals.unwrap_or(false);
         if transport == Transport::AppServer
             && !bypass
@@ -384,8 +454,24 @@ impl Settings {
             ),
             extra_args,
             app_server,
+            agent_tools: entry.agent_tools.clone(),
             notices,
         })
+    }
+
+    /// Whether codex can be offered tools of agent-cli at all.
+    fn offers_tools(&self) -> bool {
+        self.transport == Transport::AppServer
+            && self.agent_tools.as_ref().is_none_or(|t| !t.is_empty())
+    }
+
+    /// The sandbox in effect.
+    fn sandbox_in_effect(&self) -> &str {
+        if self.bypass_sandbox_and_approvals {
+            "danger-full-access"
+        } else {
+            &self.sandbox
+        }
     }
 
     /// True when delegation persists its codex-side session across turns.
@@ -433,6 +519,9 @@ pub(crate) struct TurnPlan {
     /// leg re-reads it, so the value rides to the commit for symmetry with
     /// `delivered`.
     pub system: Option<String>,
+    /// The tools a thread started by this turn is given (`None` when there are
+    /// none); recorded with `system`.
+    pub offered: Option<Fingerprint>,
 }
 
 /// Build the argument vector of a `codex exec` turn. Pure: no I/O, so the flag
@@ -603,6 +692,63 @@ pub(crate) fn map_value(v: &Value, st: &mut LineState) -> LineOutcome {
     }
 }
 
+/// The output of one turn, as far as its line ends matter: codex can send
+/// several messages in a turn, and shown one after the other they would run
+/// together. The text of a message is passed on as it is.
+struct Spacing {
+    /// The message the last text belonged to.
+    item: Option<String>,
+    /// A blank line is due before the next text that is more than line feeds.
+    due: bool,
+    /// Line feeds the output ends with; the beginning counts as a line's start.
+    feeds: usize,
+}
+
+impl Spacing {
+    fn new() -> Self {
+        Self {
+            item: None,
+            due: false,
+            feeds: 1,
+        }
+    }
+
+    /// Text of the message `item`, with what is missing of the blank line that
+    /// separates it from the message before.
+    fn text(&mut self, item: &str, delta: String) -> String {
+        if delta.is_empty() {
+            return delta;
+        }
+        if self.item.as_deref() != Some(item) {
+            self.due = self.item.is_some();
+            self.item = Some(item.to_string());
+        }
+        let leading = delta.len() - delta.trim_start_matches('\n').len();
+        if leading == delta.len() {
+            self.feeds += leading;
+            return delta;
+        }
+        let missing = if std::mem::take(&mut self.due) {
+            2usize.saturating_sub(self.feeds + leading)
+        } else {
+            0
+        };
+        self.feeds = delta.len() - delta.trim_end_matches('\n').len();
+        if missing == 0 {
+            delta
+        } else {
+            format!("{}{delta}", "\n".repeat(missing))
+        }
+    }
+
+    /// A line of agent-cli's own, on a line of its own.
+    fn line(&mut self, line: &str) -> String {
+        let lead = if self.feeds == 0 { "\n" } else { "" };
+        self.feeds = 1;
+        format!("{lead}{line}\n")
+    }
+}
+
 /// The stderr signature of a resume leg whose thread no longer exists
 /// (probed: rc=1, empty stdout,
 /// `Error: thread/resume: ... no rollout found for thread id ... (code -32600)`).
@@ -620,7 +766,7 @@ fn is_thread_lost(message: &str) -> bool {
 /// text (there is no system-prompt flag to carry it) followed by the whole
 /// transcript, flattened.
 pub(crate) fn fresh_prompt(messages: &[Message]) -> String {
-    let (system, body) = flatten_history(messages);
+    let (system, body) = transcript(messages);
     match system {
         Some(sys) if body.is_empty() => sys,
         Some(sys) => format!("{sys}\n\n{body}"),
@@ -758,8 +904,17 @@ struct AppServer {
     child: Child,
     /// Newline-delimited JSON-RPC 2.0 from the server.
     stdout: Lines<BufReader<ChildStdout>>,
-    /// The server's stdin: one JSON line per request.
+    /// The server's stdin: one JSON line per request. Written only by
+    /// [`AppServer::step`] and [`AppServer::send`].
     stdin: ChildStdin,
+    /// What is still to be written. It outlives a dropped turn, so a line is
+    /// never left half written.
+    outbox: VecDeque<u8>,
+    /// Set once the server takes no more input: the error, and until when its
+    /// output is still read.
+    broken: Option<(String, Instant)>,
+    /// `capabilities.experimentalApi` was asked for. It cannot be added later.
+    experimental: bool,
     /// Lines of the child's stderr kept for error messages (drained by a
     /// dedicated task; an undrained pipe would block the child).
     stderr_tail: StderrRx,
@@ -861,6 +1016,7 @@ fn class_of(method: &str) -> Option<MethodName> {
         "item/completed" => Some(MethodName::ItemCompleted),
         "turn/completed" => Some(MethodName::TurnCompleted),
         "error" => Some(MethodName::Error),
+        "serverRequest/resolved" => Some(MethodName::RequestResolved),
         _ => None,
     }
 }
@@ -870,6 +1026,9 @@ fn class_of(method: &str) -> Option<MethodName> {
 enum MethodName {
     /// `item/agentMessage/delta`: `params.delta` is token-grain reply text.
     AgentDelta,
+    /// `params.requestId` names a request of the server that is settled: it was
+    /// answered, or codex wants no answer any more.
+    RequestResolved,
     /// An item is complete (typed item object).
     ItemCompleted,
     /// A turn reached its end: `params.turn.status` is `completed`,
@@ -985,6 +1144,28 @@ enum Incoming {
     Notice(MethodName, Value),
     /// The server asked something and got a refusal; the line to show.
     Refused(String),
+    /// `item/tool/call`: the id and the params. Not answered yet, because it
+    /// takes the running turn to judge it.
+    Call(Value, Value),
+}
+
+/// The request by which codex calls a tool of agent-cli.
+const TOOL_CALL: &str = "item/tool/call";
+
+/// What a call is answered that has no result, because nobody took it or it
+/// was given up.
+const NO_RESULT: &str = "no result: agent-cli did not run the call or gave it up halfway";
+/// The same for a call the end of its turn cut off.
+const TURN_OVER: &str = "no result: the turn is over";
+
+/// The answer to a call that is refused outright.
+fn refused_call() -> Value {
+    json!({ "contentItems": [], "success": false })
+}
+
+/// The answer line for a request of the server.
+fn answer_line(id: &Value, result: Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
 /// The answer to a request from the server, and what to tell the user.
@@ -1027,10 +1208,7 @@ fn refusal(method: &str, params: &Value) -> (std::result::Result<Value, Value>, 
             json!({ "action": "decline", "content": null, "_meta": null }),
             ("an answer for an MCP server", field("message")),
         ),
-        "item/tool/call" => (
-            json!({ "contentItems": [], "success": false }),
-            ("a tool of agent-cli", field("tool")),
-        ),
+        TOOL_CALL => (refused_call(), ("a tool of agent-cli", field("tool"))),
         "execCommandApproval" | "applyPatchApproval" => (
             json!({ "decision": { "denied": { "rejection": "agent-cli grants no approvals" } } }),
             ("approval", field("command").or_else(|| field("reason"))),
@@ -1061,51 +1239,108 @@ fn refusal(method: &str, params: &Value) -> (std::result::Result<Value, Value>, 
     (Ok(answer), line)
 }
 
+/// How [`AppServer::step`] ended.
+enum Step {
+    Read(RpcMessage),
+    /// Part of the outbox is written, or the server takes no more.
+    Wrote,
+    /// stdout reached its end.
+    Eof,
+    /// The deadline passed.
+    Expired,
+}
+
 impl AppServer {
-    /// Write one JSON line. Bounded by `deadline`: a child that stopped reading
-    /// would otherwise block the write for ever once the pipe is full.
-    async fn write_line(
-        &mut self,
-        mut line: String,
-        deadline: Instant,
-    ) -> std::result::Result<(), RpcError> {
-        line.push('\n');
-        let write = async {
-            self.stdin.write_all(line.as_bytes()).await?;
-            self.stdin.flush().await
-        };
-        match tokio::time::timeout_at(deadline, write).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                let tail = self.stderr_at_exit().await;
-                Err(RpcError::Write(format!("{e} {tail}")))
-            }
-            Err(_) => Err(RpcError::TimedOut(self.stderr_now())),
+    /// Queue one JSON line. What the pipe takes at once is written at once, so
+    /// that an answer does not wait for the next turn when this one is over.
+    fn send(&mut self, line: &str) {
+        if self.broken.is_some() {
+            return;
+        }
+        self.outbox.extend(line.as_bytes());
+        self.outbox.push_back(b'\n');
+        while !self.outbox.is_empty() {
+            let Some(written) = self.stdin.write(self.outbox.as_slices().0).now_or_never() else {
+                return;
+            };
+            self.written(written);
         }
     }
 
-    /// The next message, with every request from the server already refused.
+    /// Account for one write. After an error nothing is written any more.
+    fn written(&mut self, written: std::io::Result<usize>) {
+        let error = match written {
+            Ok(0) => std::io::Error::from(std::io::ErrorKind::WriteZero),
+            Ok(n) => {
+                self.outbox.drain(..n);
+                return;
+            }
+            Err(e) => e,
+        };
+        self.outbox.clear();
+        self.broken = Some((error.to_string(), Instant::now() + BROKEN_PIPE_GRACE));
+    }
+
+    /// Read one message or write a piece of the outbox, whichever is possible:
+    /// a server that waits for its output to be read would never read a line
+    /// that has to be written first. Can be dropped at any time without loss.
+    async fn step(&mut self, deadline: Instant) -> Step {
+        let deadline = match &self.broken {
+            Some((_, until)) => deadline.min(*until),
+            None => deadline,
+        };
+        tokio::select! {
+            biased;
+            written = self.stdin.write(self.outbox.as_slices().0), if !self.outbox.is_empty() => {
+                self.written(written);
+                Step::Wrote
+            }
+            msg = read_message(&mut self.stdout) => msg.map_or(Step::Eof, Step::Read),
+            _ = tokio::time::sleep_until(deadline) => Step::Expired,
+        }
+    }
+
+    /// What a step brought: a message, nothing yet, or why there will be none.
+    /// Every request of the server except a tool call is refused here.
+    async fn outcome(&mut self, step: Step) -> std::result::Result<Option<RpcMessage>, RpcError> {
+        let msg = match step {
+            Step::Wrote => return Ok(None),
+            Step::Eof => return Err(RpcError::Lost(self.stderr_at_exit().await)),
+            Step::Expired => {
+                let tail = self.stderr_now();
+                return Err(match &self.broken {
+                    Some((e, _)) => RpcError::Write(format!("{e} {tail}")),
+                    None => RpcError::TimedOut(tail),
+                });
+            }
+            Step::Read(RpcMessage::Malformed) => {
+                return Err(RpcError::Malformed(self.stderr_now()));
+            }
+            Step::Read(msg) => msg,
+        };
+        if let RpcMessage::Request { id, method, params } = &msg {
+            if method != TOOL_CALL {
+                let line = match refusal(method, params).0 {
+                    Ok(result) => answer_line(id, result),
+                    Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }).to_string(),
+                };
+                self.send(&line);
+            }
+        }
+        Ok(Some(msg))
+    }
+
+    /// The next message, with the outbox written meanwhile.
     async fn next_message(
         &mut self,
         deadline: Instant,
     ) -> std::result::Result<RpcMessage, RpcError> {
-        let read = tokio::time::timeout_at(deadline, read_message(&mut self.stdout)).await;
-        let msg = match read {
-            Err(_) => return Err(RpcError::TimedOut(self.stderr_now())),
-            Ok(None) => return Err(RpcError::Lost(self.stderr_at_exit().await)),
-            Ok(Some(RpcMessage::Malformed)) => {
-                return Err(RpcError::Malformed(self.stderr_now()));
+        loop {
+            let step = self.step(deadline).await;
+            if let Some(msg) = self.outcome(step).await? {
+                return Ok(msg);
             }
-            Ok(Some(msg)) => msg,
-        };
-        if let RpcMessage::Request { id, method, params } = &msg {
-            let answer = match refusal(method, params).0 {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-            };
-            self.write_line(answer.to_string(), deadline).await?;
         }
-        Ok(msg)
     }
 
     /// Send one request and await its answer. What arrives in between is put
@@ -1120,8 +1355,7 @@ impl AppServer {
         deadline: Instant,
     ) -> std::result::Result<Value, RpcError> {
         let id = seq.fetch_add(1, Ordering::Relaxed);
-        self.write_line(request(id, method, params), deadline)
-            .await?;
+        self.send(&request(id, method, params));
         loop {
             match self.next_message(deadline).await? {
                 // One request waits at a time, so the next answer is its own.
@@ -1139,23 +1373,35 @@ impl AppServer {
     }
 
     /// Stop a turn and read up to its end, so that nothing of it is left for
-    /// the next one. False when the end did not come.
-    async fn interrupt(&mut self, seq: &AtomicU64, thread: &str, turn: &str) -> bool {
+    /// the next one. `open` are the calls it waits for; they and those that
+    /// still come are answered with an error. False when the end did not come.
+    async fn interrupt(
+        &mut self,
+        seq: &AtomicU64,
+        thread: &str,
+        turn: &str,
+        open: Vec<Value>,
+    ) -> bool {
         let deadline = Instant::now() + INTERRUPT_GRACE;
         let id = seq.fetch_add(1, Ordering::Relaxed);
         let params = json!({ "threadId": thread, "turnId": turn });
-        let line = request(id, "turn/interrupt", params);
-        if self.write_line(line, deadline).await.is_err() {
-            return false;
+        // First, so that the model gets no chance to go on with the errors.
+        self.send(&request(id, "turn/interrupt", params));
+        for call in open {
+            self.send(&answer_line(&call, codex_result(TURN_OVER, true)));
         }
         let (mut answered, mut ended) = (false, false);
-        while !(answered && ended) {
-            match self.next_message(deadline).await {
+        while !(answered && ended && self.outbox.is_empty()) {
+            let step = self.step(deadline).await;
+            match self.outcome(step).await {
                 // An error answer too: the turn ended by itself meanwhile, and
                 // its end is on the way or already read.
-                Ok(RpcMessage::Answer(got, _)) if got == json!(id) => answered = true,
-                Ok(RpcMessage::Notice(Some(MethodName::TurnCompleted), params)) => {
+                Ok(Some(RpcMessage::Answer(got, _))) if got == json!(id) => answered = true,
+                Ok(Some(RpcMessage::Notice(Some(MethodName::TurnCompleted), params))) => {
                     ended |= turn_id_of(&params) == Some(turn);
+                }
+                Ok(Some(RpcMessage::Request { id, method, .. })) if method == TOOL_CALL => {
+                    self.send(&answer_line(&id, codex_result(TURN_OVER, true)));
                 }
                 Ok(_) => {}
                 Err(_) => return false,
@@ -1169,6 +1415,9 @@ impl AppServer {
 fn incoming(msg: RpcMessage) -> Option<Incoming> {
     match msg {
         RpcMessage::Notice(class, params) => Some(Incoming::Notice(class?, params)),
+        RpcMessage::Request { id, method, params } if method == TOOL_CALL => {
+            Some(Incoming::Call(id, params))
+        }
         RpcMessage::Request { method, params, .. } => {
             Some(Incoming::Refused(refusal(&method, &params).1))
         }
@@ -1186,6 +1435,64 @@ enum LinkState {
     Running { thread: String, turn: String },
 }
 
+/// The time limit of a turn. It stands still while a hosted call is open: a
+/// question may wait for the user longer than any turn is allowed to take.
+struct TurnClock {
+    deadline: Instant,
+    /// What was left when the clock was stopped.
+    left: Option<Duration>,
+}
+
+impl TurnClock {
+    fn start(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            left: None,
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.left.is_none() {
+            self.left = Some(self.deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn go_on(&mut self) {
+        if let Some(left) = self.left.take() {
+            self.deadline = Instant::now() + left;
+        }
+    }
+
+    /// The deadline as of now; far away while the clock stands.
+    fn deadline(&self) -> Instant {
+        match self.left {
+            Some(_) => Instant::now() + Duration::from_secs(365 * 24 * 60 * 60),
+            None => self.deadline,
+        }
+    }
+}
+
+/// A tool call of codex that agent-cli works on.
+struct OpenCall {
+    /// The id of the request to answer.
+    id: Value,
+    reply: oneshot::Receiver<HostedResult>,
+}
+
+/// The first of `calls` that has its answer, with its index. Never ends when
+/// there are none.
+async fn first_result(calls: &mut [OpenCall]) -> (usize, Option<HostedResult>) {
+    std::future::poll_fn(|cx| {
+        for (at, call) in calls.iter_mut().enumerate() {
+            if let Poll::Ready(result) = Pin::new(&mut call.reply).poll(cx) {
+                return Poll::Ready((at, result.ok()));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// The link as one turn holds it, exclusively and to its end. Dropping it in
 /// the middle is how a turn is cancelled, so the clean-up is in `Drop`.
 struct LinkGuard {
@@ -1194,6 +1501,12 @@ struct LinkGuard {
     seq: Arc<AtomicU64>,
     inbox: VecDeque<Incoming>,
     state: LinkState,
+    clock: TurnClock,
+    /// The calls that wait for their result. Dropping one withdraws it.
+    calls: Vec<OpenCall>,
+    /// Those passed on in this turn. A call of an earlier one names its turn
+    /// and is refused for that.
+    seen: SeenCalls,
 }
 
 impl LinkGuard {
@@ -1204,15 +1517,65 @@ impl LinkGuard {
         }
     }
 
+    fn answer(&mut self, id: &Value, result: Value) {
+        if let Some(server) = self.slot.as_mut().and_then(|slot| slot.as_mut()) {
+            server.send(&answer_line(id, result));
+        }
+    }
+
+    /// Pass a call on to the agent loop. From here on its receiver is watched
+    /// by [`LinkGuard::next`], and the clock stands still.
+    fn host(&mut self, id: Value, call: ToolRequest) -> ProviderEvent {
+        let (reply, receiver) = oneshot::channel();
+        self.calls.push(OpenCall {
+            id,
+            reply: receiver,
+        });
+        self.clock.stop();
+        ProviderEvent::HostedCall {
+            name: call.name,
+            args: call.args,
+            reply,
+        }
+    }
+
+    /// Whether the call may be passed on: not one with an id that was passed on
+    /// before. While the first one is open, its answer serves both; afterwards
+    /// the repeated one is refused.
+    fn is_first(&mut self, id: &Value) -> bool {
+        if self.seen.first_request(id) {
+            return true;
+        }
+        if !self.calls.iter().any(|call| call.id == *id) {
+            self.answer(id, codex_result(REPEATED, true));
+        }
+        false
+    }
+
+    /// Take a call off the list.
+    fn close(&mut self, at: usize) -> OpenCall {
+        let call = self.calls.remove(at);
+        if self.calls.is_empty() {
+            self.clock.go_on();
+        }
+        call
+    }
+
+    /// Codex has ended the turn. Nobody waits for its calls any more; the
+    /// answers only keep the link tidy.
+    fn turn_ended(&mut self) {
+        self.state = LinkState::Idle;
+        for call in std::mem::take(&mut self.calls) {
+            self.answer(&call.id, codex_result(TURN_OVER, true));
+        }
+        self.take_refusals();
+    }
+
     /// [`AppServer::call`], with the link dropped unless its state is known
     /// afterwards. A late answer would otherwise be read by the next request,
     /// and every later one be off by one.
-    async fn call(
-        &mut self,
-        method: &str,
-        params: Value,
-        deadline: Instant,
-    ) -> std::result::Result<Value, RpcError> {
+    async fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, RpcError> {
+        let deadline = self.clock.deadline();
         let Some(server) = self.slot.as_mut().and_then(|slot| slot.as_mut()) else {
             return Err(RpcError::Lost(String::new()));
         };
@@ -1228,19 +1591,44 @@ impl LinkGuard {
     }
 
     /// The next thing for the running turn: first what came in while an answer
-    /// was awaited. An error drops the link.
-    async fn next(&mut self, deadline: Instant) -> std::result::Result<Incoming, RpcError> {
+    /// was awaited. Results of hosted calls are passed on to codex meanwhile.
+    /// An error drops the link and withdraws every call.
+    async fn next(&mut self) -> std::result::Result<Incoming, RpcError> {
         loop {
-            if let Some(item) = self.inbox.pop_front() {
-                return Ok(item);
+            match self.inbox.pop_front() {
+                Some(Incoming::Notice(MethodName::RequestResolved, params)) => {
+                    // Codex does not want this answer any more.
+                    let id = params.get("requestId");
+                    if let Some(at) = self.calls.iter().position(|c| Some(&c.id) == id) {
+                        self.close(at);
+                    }
+                    continue;
+                }
+                Some(item) => return Ok(item),
+                None => {}
             }
+            let deadline = self.clock.deadline();
             let Some(server) = self.slot.as_mut().and_then(|slot| slot.as_mut()) else {
                 return Err(RpcError::Lost(String::new()));
             };
-            match server.next_message(deadline).await {
-                Ok(msg) => self.inbox.extend(incoming(msg)),
+            let step = tokio::select! {
+                biased;
+                (at, result) = first_result(&mut self.calls) => {
+                    let call = self.close(at);
+                    let result = match result {
+                        Some(r) => codex_result(&r.content, r.is_error),
+                        None => codex_result(NO_RESULT, true),
+                    };
+                    self.answer(&call.id, result);
+                    continue;
+                }
+                step = server.step(deadline) => step,
+            };
+            match server.outcome(step).await {
+                Ok(msg) => self.inbox.extend(msg.and_then(incoming)),
                 Err(e) => {
                     self.state = LinkState::Idle;
+                    self.calls.clear();
                     self.set_server(None);
                     return Err(e);
                 }
@@ -1249,15 +1637,21 @@ impl LinkGuard {
     }
 
     /// Empty the inbox, keeping the lines about refused requests: the
-    /// notifications belong to no turn of ours.
+    /// notifications belong to no turn of ours, and neither do the calls,
+    /// which are refused.
     fn take_refusals(&mut self) -> Vec<String> {
-        self.inbox
-            .drain(..)
-            .filter_map(|item| match item {
-                Incoming::Refused(line) => Some(line),
-                Incoming::Notice(..) => None,
-            })
-            .collect()
+        let mut lines = Vec::new();
+        while let Some(item) = self.inbox.pop_front() {
+            match item {
+                Incoming::Refused(line) => lines.push(line),
+                Incoming::Call(id, params) => {
+                    self.answer(&id, refused_call());
+                    lines.push(refusal(TOOL_CALL, &params).1);
+                }
+                Incoming::Notice(..) => {}
+            }
+        }
+        lines
     }
 }
 
@@ -1276,7 +1670,7 @@ impl Drop for LinkGuard {
                 if turn_id_of(params) == Some(turn.as_str()))
         });
         if ended {
-            return;
+            return self.turn_ended();
         }
         // Codex goes on working, and would add the next `turn/start` to this
         // turn. The lock moves into the task, so the next turn waits for the
@@ -1288,9 +1682,19 @@ impl Drop for LinkGuard {
             return;
         };
         let seq = self.seq.clone();
+        // Those that came in and were not looked at yet, too.
+        let open: Vec<Value> = self
+            .calls
+            .drain(..)
+            .map(|call| call.id)
+            .chain(self.inbox.drain(..).filter_map(|item| match item {
+                Incoming::Call(id, _) => Some(id),
+                _ => None,
+            }))
+            .collect();
         runtime.spawn(async move {
             let stopped = match slot.as_mut() {
-                Some(server) => server.interrupt(&seq, &thread, &turn).await,
+                Some(server) => server.interrupt(&seq, &thread, &turn, open).await,
                 None => true,
             };
             if !stopped {
@@ -1354,8 +1758,8 @@ fn turn_error_text(params: &Value) -> Option<String> {
 
 /// What a notification does to the turn that reads it.
 enum TurnEvent {
-    /// Reply text (token-grain delta or a deduplicated replay).
-    Text(String),
+    /// Reply text (token-grain delta or a deduplicated replay) of a message.
+    Text { item: String, delta: String },
     /// The turn is over; the error when it did not succeed.
     Ended(std::result::Result<(), String>),
 }
@@ -1408,7 +1812,10 @@ impl TurnReader {
                 // chunk contents are NOT deduped: two chunks of a reply can
                 // have identical text, and dropping one would truncate it.
                 self.delta_ids.insert(item.to_string());
-                Some(TurnEvent::Text(delta.to_string()))
+                Some(TurnEvent::Text {
+                    item: item.to_string(),
+                    delta: delta.to_string(),
+                })
             }
             MethodName::ItemCompleted => {
                 // A completed item replays whole text; when its text already
@@ -1424,8 +1831,13 @@ impl TurnReader {
                 if !first || self.delta_ids.contains(id) || text.is_empty() {
                     return None;
                 }
-                Some(TurnEvent::Text(text.to_string()))
+                Some(TurnEvent::Text {
+                    item: id.to_string(),
+                    delta: text.to_string(),
+                })
             }
+            // Settled by the link, which holds the open calls.
+            MethodName::RequestResolved => None,
             MethodName::TurnCompleted => {
                 let status = turn_status(params);
                 if status == "completed" {
@@ -1463,7 +1875,7 @@ impl TurnReader {
 /// Spawns the resident `codex app-server --listen stdio://` child. Of the
 /// settings only `extra_args` is on its argv; the others are request
 /// parameters.
-async fn spawn_app_server(settings: &Settings) -> Result<AppServer> {
+async fn spawn_app_server(settings: &Settings, experimental: bool) -> Result<AppServer> {
     let bin = settings.bin.as_path();
     let mut cmd = Command::new(bin);
     cmd.arg("app-server")
@@ -1507,6 +1919,9 @@ async fn spawn_app_server(settings: &Settings) -> Result<AppServer> {
         child,
         stdout: BufReader::new(stdout).lines(),
         stdin,
+        outbox: VecDeque::new(),
+        broken: None,
+        experimental,
         stderr_tail,
     })
 }
@@ -1557,6 +1972,11 @@ pub struct CodexCodeProvider {
     /// The system text the current thread was opened with; a change forces a
     /// fresh conversation (the persona would otherwise be lost).
     current_system: Mutex<Option<String>>,
+    /// The tools the current thread was started with; codex keeps them with
+    /// it, also across children. A change forces a fresh conversation, too.
+    offered: Mutex<Option<Fingerprint>>,
+    /// What the user was told about the offered tools.
+    told: std::sync::Mutex<HashSet<String>>,
     /// The resident `codex app-server` child (app-server mode, spawned lazily
     /// on the first turn). `None` also marks a dead link. A turn holds the
     /// lock to its end, and a cancelled one until codex has stopped it.
@@ -1571,16 +1991,28 @@ impl CodexCodeProvider {
         // An absent [provider.codex-cli] section is fine: every key has a
         // default, and the backend needs no credentials of its own (codex
         // carries its own authentication, as the claude-cli backend does).
-        let entry = cfg.provider.codex_code.clone().unwrap_or_default();
+        let entry = cfg.start.cli_entry(cfg.provider.codex_code.as_ref());
         let bin = resolve_bin(entry.bin.as_deref().unwrap_or(DEFAULT_BIN))?;
         let settings = Settings::from_entry(&entry, bin)?;
         for notice in &settings.notices {
             tracing::warn!("{notice}");
         }
-        Ok(Self::new(
-            settings,
-            ProviderContext::new(source, None, None),
-        ))
+        let provider = Self::new(settings, ProviderContext::new(source, None, None));
+        provider.check_agent_tools(cfg);
+        Ok(provider)
+    }
+
+    /// Tell at the start what can be told of `agent_tools` by then; see
+    /// [`known_at_start`]. The first request tells the rest.
+    fn check_agent_tools(&self, cfg: &Config) {
+        let Some(names) = &self.settings.agent_tools else {
+            return;
+        };
+        if !self.settings.offers_tools() {
+            return;
+        }
+        let (names, tools) = known_at_start(names, cfg);
+        self.select(Some(&names), &tools);
     }
 
     fn new(settings: Settings, context: ProviderContext) -> Self {
@@ -1590,6 +2022,8 @@ impl CodexCodeProvider {
             resume_id: Mutex::new(None),
             sent: Mutex::new(0),
             current_system: Mutex::new(None),
+            offered: Mutex::new(None),
+            told: std::sync::Mutex::new(HashSet::new()),
             server: Arc::new(Mutex::new(None)),
             rpc_seq: Arc::new(AtomicU64::new(1)),
         }
@@ -1647,6 +2081,32 @@ impl CodexCodeProvider {
         *self.resume_id.lock().await = None;
         *self.sent.lock().await = 0;
         *self.current_system.lock().await = None;
+        *self.offered.lock().await = None;
+    }
+
+    /// The tools offered to codex in this request. A request without tools, as
+    /// the one that condenses the history, offers nothing.
+    fn offer(&self, tools: &[ToolSpec]) -> Offer {
+        self.select(self.settings.agent_tools.as_deref(), tools)
+    }
+
+    /// Select `names` from `tools` and log what the user has to know about
+    /// that, each thing once.
+    fn select(&self, names: Option<&[String]>, tools: &[ToolSpec]) -> Offer {
+        let (offer, notices) = Offer::select(Program::Codex, names, true, tools);
+        let sandbox = offer.sandbox_notice(self.settings.sandbox_in_effect());
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        // The sandbox is one matter, whichever tools the notice lists.
+        let all = notices
+            .into_iter()
+            .map(|n| (n.clone(), n))
+            .chain(sandbox.map(|n| ("sandbox".to_string(), n)));
+        for (key, notice) in all {
+            if told.insert(key) {
+                tracing::warn!("{notice}");
+            }
+        }
+        offer
     }
 
     /// The prompt text for this turn, and how the session advances.
@@ -1655,15 +2115,22 @@ impl CodexCodeProvider {
     /// system text prepended — codex is seeing this conversation for the
     /// first time) and records the thread it opens; a resume leg sends only
     /// the user turns codex has not seen; an ephemeral leg re-flattens every
-    /// turn (each conversation stands alone). A persona change re-enters
-    /// fresh, as the claude-cli resident path respawns on one.
+    /// turn (each conversation stands alone). A change of the persona or of the
+    /// offered tools re-enters fresh: a thread keeps what it was started with.
+    /// So does a history compaction, whose request has a system text of its own
+    /// and no tools; the request after it opens a thread with the whole
+    /// conversation again.
     ///
     /// A resume leg without anything new means that the recorded state does
     /// not belong to this history: it re-enters fresh, too. An empty prompt is
     /// never sent.
-    async fn plan_for_turn(&self, messages: &[Message]) -> Result<TurnPlan> {
+    async fn plan_for_turn(
+        &self,
+        messages: &[Message],
+        offered: Option<Fingerprint>,
+    ) -> Result<TurnPlan> {
         let system = join_system(messages);
-        if *self.current_system.lock().await != system {
+        if *self.current_system.lock().await != system || *self.offered.lock().await != offered {
             self.clear_thread().await;
         }
         let mut action = {
@@ -1698,41 +2165,49 @@ impl CodexCodeProvider {
             session: action,
             delivered: messages.len(),
             system,
+            offered,
         })
     }
 
     /// Advance the delivery watermarks after a committed turn: the history
-    /// count and the system text this turn left codex holding. Called exactly
+    /// count, the system text and the tools this turn left codex holding. Called exactly
     /// where a turn's acceptance is established (below), never on a failed
     /// delivery.
-    async fn commit_delivery(&self, delivered: usize, system: Option<String>) {
+    async fn commit_delivery(
+        &self,
+        delivered: usize,
+        system: Option<String>,
+        offered: Option<Fingerprint>,
+    ) {
         *self.sent.lock().await = delivered;
         *self.current_system.lock().await = system;
+        *self.offered.lock().await = offered;
     }
 
     /// One child per turn for the exec wires; the resident JSON-RPC child
     /// (`self.server`, spawned on first use) for the app-server.
-    async fn turn(&self, messages: &[Message]) -> Result<EventStream<'_>> {
+    async fn turn(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<EventStream<'_>> {
         match self.settings.transport {
             Transport::Items | Transport::OneShot => self.exec_turn(messages).await,
-            Transport::AppServer => self.app_server_turn(messages).await,
+            Transport::AppServer => self.app_server_turn(messages, tools).await,
         }
     }
 
     /// Spawn an app-server child and greet it with `initialize`. On failure
-    /// the child is gone with the returned error.
-    async fn open_server(&self) -> Result<AppServer> {
+    /// the child is gone with the returned error. `experimental` asks for the
+    /// part of the protocol that offering tools needs.
+    async fn open_server(&self, experimental: bool) -> Result<AppServer> {
         let failed = |stage: &str, detail: String| {
             AppError::provider("codex-cli", self.error(stage, self.with_way_back(detail)))
         };
-        let mut server = spawn_app_server(&self.settings)
+        let mut server = spawn_app_server(&self.settings, experimental)
             .await
             .map_err(|e| failed("the codex app-server could not be started", e.to_string()))?;
         let mut params = json!({ "clientInfo": {
             "name": "agent-cli",
             "version": env!("CARGO_PKG_VERSION"),
         }});
-        if !self.settings.add_dir.is_empty() {
+        if experimental {
             params["capabilities"] = json!({ "experimentalApi": true });
         }
         let deadline = Instant::now() + self.settings.turn_timeout.min(OPEN_TIMEOUT);
@@ -1750,17 +2225,19 @@ impl CodexCodeProvider {
             })?;
         // A failure shows at the next request, which can start a new child.
         let initialized = json!({ "jsonrpc": "2.0", "method": "initialized" });
-        let _ = server.write_line(initialized.to_string(), deadline).await;
+        server.send(&initialized.to_string());
         Ok(server)
     }
 
     /// Take the link for one turn. A child that exited since the last one is
     /// replaced: its threads live in rollout files on disk, so the new one
-    /// resumes them.
-    async fn open_link(&self) -> Result<(LinkGuard, bool)> {
+    /// resumes them. So is one that was started without `experimental` when it
+    /// is needed.
+    async fn open_link(&self, experimental: bool) -> Result<(LinkGuard, bool)> {
         let mut slot = self.server.clone().lock_owned().await;
         if let Some(server) = slot.as_mut() {
-            if matches!(server.child.try_wait(), Ok(Some(_))) {
+            let exited = matches!(server.child.try_wait(), Ok(Some(_)));
+            if exited || (experimental && !server.experimental) {
                 *slot = None;
             } else {
                 // What it said before this turn explains nothing in it, and a
@@ -1770,20 +2247,30 @@ impl CodexCodeProvider {
         }
         let resident = slot.is_some();
         if !resident {
-            *slot = Some(self.open_server().await?);
+            *slot = Some(self.open_server(experimental).await?);
         }
         let link = LinkGuard {
             slot: Some(slot),
             seq: self.rpc_seq.clone(),
             inbox: VecDeque::new(),
             state: LinkState::Idle,
+            clock: TurnClock::start(self.settings.turn_timeout),
+            calls: Vec::new(),
+            seen: SeenCalls::default(),
         };
         Ok((link, resident))
     }
 
-    async fn app_server_turn(&self, messages: &[Message]) -> Result<EventStream<'_>> {
-        let (link, resident) = self.open_link().await?;
-        let plan = self.plan_for_turn(messages).await?;
+    async fn app_server_turn(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<EventStream<'_>> {
+        let offer = self.offer(tools);
+        let experimental = !self.settings.add_dir.is_empty() || !offer.is_empty();
+        let (link, resident) = self.open_link(experimental).await?;
+        let offered = (!offer.is_empty()).then(|| offer.fingerprint());
+        let plan = self.plan_for_turn(messages, offered).await?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut params = thread_params(&self.settings, &cwd);
         let ephemeral = plan.session == SessionAction::None;
@@ -1800,16 +2287,24 @@ impl CodexCodeProvider {
             }
             SessionAction::New => "thread/start",
         };
+        // A resumed thread has them from its start.
+        let mut offering = false;
+        if method == "thread/start" {
+            if let Some(tools) = offer.dynamic_tools() {
+                params["dynamicTools"] = tools;
+                offering = true;
+            }
+        }
         let stream = async_stream::stream! {
             let mut link = link;
-            let deadline = Instant::now() + self.settings.turn_timeout;
+            link.clock = TurnClock::start(self.settings.turn_timeout);
 
             // --- Thread resolution -------------------------------------------
-            let mut answer = link.call(method, params.clone(), deadline).await;
+            let mut answer = link.call(method, params.clone()).await;
             // A resident child can die after `open_link` last looked. This leg
             // starts no turn, so it is repeated once on a new child.
             if resident && matches!(&answer, Err(e) if e.link_was_dead()) {
-                match self.open_server().await {
+                match self.open_server(experimental).await {
                     Ok(server) => link.set_server(Some(server)),
                     Err(e) => {
                         yield ProviderEvent::Error { message: e.to_string() };
@@ -1817,7 +2312,7 @@ impl CodexCodeProvider {
                         return;
                     }
                 }
-                answer = link.call(method, params, deadline).await;
+                answer = link.call(method, params).await;
             }
             for line in link.take_refusals() {
                 yield ProviderEvent::Text { delta: format!("{line}\n") };
@@ -1828,7 +2323,14 @@ impl CodexCodeProvider {
                     if e.thread_lost() {
                         self.clear_thread().await;
                     }
-                    yield ProviderEvent::Error { message: self.rpc_error(method, &e) };
+                    let mut message = self.rpc_error(method, &e);
+                    if offering && matches!(e, RpcError::Refused(_)) && !e.unknown_method(method) {
+                        message.push_str(
+                            "\n  way back   : if the tools of agent-cli are the reason, set \
+                             [provider.codex-cli] agent_tools = [] to offer none",
+                        );
+                    }
+                    yield ProviderEvent::Error { message };
                     yield ProviderEvent::Done;
                     return;
                 }
@@ -1849,7 +2351,7 @@ impl CodexCodeProvider {
                 "threadId": thread,
                 "input": [{ "type": "text", "text": plan.prompt }],
             });
-            let turn = match link.call("turn/start", turn_params, deadline).await {
+            let turn = match link.call("turn/start", turn_params).await {
                 Ok(reply) => match reply.pointer("/turn/id").and_then(|id| id.as_str()) {
                     Some(id) => id.to_string(),
                     // A turn runs that could be neither followed nor stopped.
@@ -1882,31 +2384,45 @@ impl CodexCodeProvider {
             };
             link.state = LinkState::Running { thread: thread.clone(), turn: turn.clone() };
             // The answer is the commit point: codex has taken the text.
-            self.commit_delivery(plan.delivered, plan.system).await;
+            self.commit_delivery(plan.delivered, plan.system, plan.offered).await;
 
             // --- Notifications until the turn's end --------------------------
             let mut reader = TurnReader::new(thread, turn);
-            // Whether the output stands in the middle of a line.
-            let mut mid_line = false;
+            let mut spacing = Spacing::new();
             loop {
-                let failure = match link.next(deadline).await {
+                let failure = match link.next().await {
                     Ok(Incoming::Refused(line)) => {
-                        let lead = if mid_line { "\n" } else { "" };
-                        mid_line = false;
-                        yield ProviderEvent::Text { delta: format!("{lead}{line}\n") };
+                        yield ProviderEvent::Text { delta: spacing.line(&line) };
+                        continue;
+                    }
+                    Ok(Incoming::Call(id, params)) => {
+                        let call = if offer.is_empty() {
+                            Err(refused_call())
+                        } else {
+                            offer.codex_call(&params, &reader.thread, &reader.turn)
+                        };
+                        match call {
+                            Ok(call) => {
+                                if link.is_first(&id) {
+                                    yield link.host(id, call);
+                                }
+                            }
+                            Err(answer) => {
+                                link.answer(&id, answer);
+                                let line = refusal(TOOL_CALL, &params).1;
+                                yield ProviderEvent::Text { delta: spacing.line(&line) };
+                            }
+                        }
                         continue;
                     }
                     Ok(Incoming::Notice(name, params)) => match reader.feed(name, &params) {
                         None => continue,
-                        Some(TurnEvent::Text(delta)) => {
-                            if !delta.is_empty() {
-                                mid_line = !delta.ends_with('\n');
-                            }
-                            yield ProviderEvent::Text { delta };
+                        Some(TurnEvent::Text { item, delta }) => {
+                            yield ProviderEvent::Text { delta: spacing.text(&item, delta) };
                             continue;
                         }
                         Some(TurnEvent::Ended(result)) => {
-                            link.state = LinkState::Idle;
+                            link.turn_ended();
                             if result.is_ok() && !ephemeral {
                                 self.record_thread(&reader.thread).await;
                             }
@@ -1961,7 +2477,7 @@ impl CodexCodeProvider {
     /// `--output-last-message` would.
     async fn exec_turn(&self, messages: &[Message]) -> Result<EventStream<'_>> {
         let oneshot = self.settings.transport == Transport::OneShot;
-        let plan = self.plan_for_turn(messages).await?;
+        let plan = self.plan_for_turn(messages, None).await?;
         let args = build_args(&self.settings, &plan);
         let had_thread = matches!(plan.session, SessionAction::Resume(_));
         // Rides to the commit point (the clean exit below): a failed turn must
@@ -1974,6 +2490,8 @@ impl CodexCodeProvider {
         let stream = async_stream::stream! {
             let mut parts = parts;
             let mut st = LineState::default();
+            let mut spacing = Spacing::new();
+            let mut texts = 0usize;
             // The latest message of a one-shot turn.
             let mut reply = String::new();
             // `error` items. Codex also reports with them what does not stop
@@ -2040,7 +2558,7 @@ impl CodexCodeProvider {
                             // after it. A failed turn (timeout, read error,
                             // nonzero exit, turn.failed) leaves the watermark
                             // untouched.
-                            self.commit_delivery(delivered, system).await;
+                            self.commit_delivery(delivered, system, None).await;
                         }
                         break;
                     }
@@ -2052,6 +2570,12 @@ impl CodexCodeProvider {
                         for ev in outcome.events {
                             match ev {
                                 ProviderEvent::Text { delta } if oneshot => reply = delta,
+                                // On this wire each text is a whole message.
+                                ProviderEvent::Text { delta } => {
+                                    texts += 1;
+                                    let delta = spacing.text(&texts.to_string(), delta);
+                                    yield ProviderEvent::Text { delta };
+                                }
                                 ProviderEvent::Error { message } if outcome.turn_done => {
                                     failure = Some(message);
                                 }
@@ -2109,10 +2633,10 @@ impl Provider for CodexCodeProvider {
             // Token-grain deltas on the app-server, whole items on `items`;
             // one-shot delivers the reply once at the end.
             streaming: self.settings.transport != Transport::OneShot,
-            // Tools are codex's own, executed inside it (probed: typed
-            // command_execution items on fresh and resume legs); nothing is
-            // offered to the agent loop.
-            tool_use: false,
+            // Read by the start banner only, where it tells the user whether
+            // tools of agent-cli can be called. Codex runs its own ones in any
+            // case, and none of them is ever a `ToolUse`.
+            tool_use: self.settings.offers_tools(),
             thinking: false,
         }
     }
@@ -2124,13 +2648,11 @@ impl Provider for CodexCodeProvider {
     async fn complete_stream(
         &self,
         messages: &[Message],
-        _tools: &[ToolSpec],
+        tools: &[ToolSpec],
     ) -> Result<EventStream<'_>> {
-        // `_tools` is unused by design: `codex exec` accepts no external tool
-        // definitions (see the module header), so agent-cli's registry cannot
-        // be offered to it — the same delegation rule claude-cli's module
-        // header records.
-        self.turn(messages).await
+        // `codex exec` takes no tool definitions, so only the app-server uses
+        // `tools`.
+        self.turn(messages, tools).await
     }
 
     async fn reset_conversation(&self) {
@@ -2159,6 +2681,7 @@ mod tests {
             turn_timeout: Duration::from_secs(900),
             extra_args: Vec::new(),
             app_server: false,
+            agent_tools: None,
             notices: Vec::new(),
         }
     }
@@ -2171,6 +2694,7 @@ mod tests {
             // points inside the turn drivers.
             delivered: 0,
             system: None,
+            offered: None,
         }
     }
 
@@ -2522,6 +3046,94 @@ mod tests {
         assert!(s.notices.is_empty());
     }
 
+    /// `codex exec` cannot call tools of agent-cli, whichever setting chose it.
+    #[test]
+    fn written_agent_tools_need_the_app_server() {
+        let entry = |tools: &[&str], transport: Option<&str>, app_server| ProviderEntry {
+            agent_tools: args(tools),
+            transport: transport.map(Into::into),
+            app_server,
+            ..Default::default()
+        };
+        let fallback = ProviderEntry {
+            skip_git_repo_check: Some(false),
+            ..entry(&["bash"], None, None)
+        };
+        for (entry, wire, remedy) in [
+            (
+                entry(&["bash"], Some("items"), None),
+                "\"items\"",
+                "transport = \"app-server\"",
+            ),
+            (
+                entry(&["mcp"], Some("oneshot"), None),
+                "\"oneshot\"",
+                "transport = \"app-server\"",
+            ),
+            (
+                entry(&["all"], None, Some(false)),
+                "\"items\"",
+                "remove app_server = false",
+            ),
+            (fallback, "\"items\"", "remove skip_git_repo_check = false"),
+        ] {
+            let msg = parsed(entry.clone()).unwrap_err().to_string();
+            assert!(msg.contains("agent_tools conflicts"), "{msg}");
+            assert!(msg.contains(wire) && msg.contains(remedy), "{msg}");
+            assert!(msg.contains("set it to []"), "{msg}");
+            // Empty or left out it asks for nothing, and nothing is offered.
+            for none in [Some(Vec::new()), None] {
+                let s = parsed(ProviderEntry {
+                    agent_tools: none,
+                    ..entry.clone()
+                })
+                .unwrap();
+                assert!(!s.offers_tools());
+            }
+        }
+        assert!(parsed(entry(&["bash"], None, None)).unwrap().offers_tools());
+        assert!(parsed(entry(&[], Some("app-server"), None)).is_ok_and(|s| !s.offers_tools()));
+        assert!(parsed(ProviderEntry::default()).unwrap().offers_tools());
+    }
+
+    #[test]
+    fn two_messages_of_a_turn_are_a_blank_line_apart() {
+        let joined = |parts: &[(&str, &str)]| {
+            let mut spacing = Spacing::new();
+            let text = |(item, t): &(&str, &str)| spacing.text(item, t.to_string());
+            parts.iter().map(text).collect::<String>()
+        };
+        for (parts, want) in [
+            (
+                &[("1", "Hel"), ("1", "lo"), ("2", "FINAL")][..],
+                "Hello\n\nFINAL",
+            ),
+            (&[("1", "a\n"), ("2", "b")], "a\n\nb"),
+            (&[("1", "a\n\n"), ("2", "b")], "a\n\nb"),
+            (&[("1", "a\n\n\n"), ("2", "b")], "a\n\n\nb"),
+            (&[("1", "a"), ("2", "\n\nb")], "a\n\nb"),
+            (&[("1", "a"), ("2", "\nb")], "a\n\nb"),
+            // The line feeds can come one by one.
+            (
+                &[("1", "a"), ("2", "\n"), ("2", "\n"), ("2", "b")],
+                "a\n\nb",
+            ),
+            (&[("1", "a"), ("2", "\n"), ("2", "b")], "a\n\nb"),
+            (&[("1", ""), ("2", "b"), ("3", "")], "b"),
+            // One message stays what it is.
+            (&[("1", "\n\na\n"), ("1", "b\n\n\n")], "\n\na\nb\n\n\n"),
+        ] {
+            assert_eq!(joined(parts), want, "{parts:?}");
+        }
+        let mut spacing = Spacing::new();
+        assert_eq!(spacing.line("x"), "x\n");
+        assert_eq!(spacing.text("1", "a".into()), "a");
+        assert_eq!(spacing.line("x"), "\nx\n");
+        assert_eq!(spacing.text("1", "b".into()), "b");
+        assert_eq!(spacing.line("x"), "\nx\n");
+        assert_eq!(spacing.text("2", "c".into()), "\nc");
+    }
+
     #[test]
     fn defaults_match_the_documented_ones() {
         let s = Settings::from_entry(&ProviderEntry::default(), PathBuf::from("codex")).unwrap();
@@ -2712,6 +3324,30 @@ mod tests {
         assert_eq!(join_user_since(&messages, 0), "first\n\nsecond");
         assert_eq!(join_user_since(&messages, 2), "second");
         assert_eq!(join_user_since(&messages, 3), "");
+    }
+
+    #[test]
+    fn fresh_prompt_names_the_calls_agent_cli_ran() {
+        let messages = vec![
+            Message::Assistant {
+                content: String::new(),
+                tool_calls: vec![crate::ai::ToolCall {
+                    id: "hosted-1".into(),
+                    name: "list_agents".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                reasoning_content: None,
+            },
+            Message::ToolResult {
+                tool_use_id: "hosted-1".into(),
+                content: "bob".into(),
+                is_error: false,
+            },
+        ];
+        assert_eq!(
+            fresh_prompt(&messages),
+            "Assistant: (tool call: list_agents {})\n\nTool result: bob"
+        );
     }
 
     #[test]
@@ -3882,6 +4518,7 @@ n=0
 say() { printf '%s\n' "$1"; }
 started() { say '{"id":'$id',"result":{"turn":{"id":"t'$n'","status":"inProgress"}}}'; }
 text() { say '{"method":"item/agentMessage/delta","params":{"threadId":"tid-j","turnId":"t'$1'","itemId":"m'$1'","delta":"'$2'"}}'; }
+call() { say '{"id":'$1',"method":"item/tool/call","params":{"threadId":"tid-j","turnId":"t'$2'","callId":"c'$1'","namespace":"agent_cli","tool":"'$3'","arguments":{"n":'$1'}}}'; }
 ended() { say '{"method":"turn/completed","params":{"threadId":"tid-j","turn":{"id":"t'$1'","status":"'$2'","error":'"${3:-null}"'}}}'; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$0.log"
@@ -4096,7 +4733,7 @@ done
             assert_answered(&run_app_turn(&p, &[user("a")]).await, "ok1");
             {
                 let history = [user("a"), user("SLOW")];
-                let mut stream = p.complete_stream(&history, &[]).await.unwrap();
+                let mut stream = open(&p, &history, &[]).await;
                 let first = stream.next().await;
                 assert!(matches!(first, Some(ProviderEvent::Text { delta }) if delta == "begun"));
             }
@@ -4122,7 +4759,7 @@ done
             );
             {
                 let history = [user("SLOW")];
-                let mut stream = p.complete_stream(&history, &[]).await.unwrap();
+                let mut stream = open(&p, &history, &[]).await;
                 assert!(stream.next().await.is_some());
             }
             assert_answered(&run_app_turn(&p, &[user("a")]).await, "ok1");
@@ -4137,7 +4774,7 @@ done
             let p = app_server(dir.path(), r#"    *'"method":"turn/start"'*SLOW*) ;;"#);
             {
                 let history = [user("SLOW")];
-                let mut stream = p.complete_stream(&history, &[]).await.unwrap();
+                let mut stream = open(&p, &history, &[]).await;
                 let sent = async {
                     while received_of(dir.path(), "turn/start").is_empty() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4327,6 +4964,634 @@ done
             let evs = run_app_turn(&p, &[]).await;
             assert!(errors_of(&evs)[0].contains("nothing to send"), "{evs:?}");
             assert_eq!(prompts(dir.path()).len(), 2);
+        }
+
+        #[tokio::test]
+        async fn messages_of_one_turn_do_not_run_together() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*)
+      started
+      text 1 Hel; text 1 lo
+      say '{"method":"item/completed","params":{"threadId":"tid-j","turnId":"t1","item":{"id":"m1","type":"agentMessage","text":"Hello"}}}'
+      say '{"method":"item/completed","params":{"threadId":"tid-j","turnId":"t1","item":{"id":"m2","type":"agentMessage","text":"FINAL"}}}'
+      ended 1 completed ;;
+"#,
+            );
+            assert_answered(&run_app_turn(&p, &[user("a")]).await, "Hello\n\nFINAL");
+
+            let dir = tempfile::tempdir().unwrap();
+            let bin = stub_bin(
+                dir.path(),
+                r#"cat > /dev/null
+printf '%s\n' '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Hello"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"FINAL"}}'"#,
+            );
+            let p = provider(bin, |_| {});
+            assert_answered(&run_turn(&p, &[user("a")]).await, "Hello\n\nFINAL");
+        }
+
+        // --- Tools of agent-cli -------------------------------------------------
+
+        fn specs(names: &[&str]) -> Vec<ToolSpec> {
+            names
+                .iter()
+                .map(|name| ToolSpec {
+                    name: name.to_string(),
+                    description: format!("Does {name}."),
+                    schema: json!({ "type": "object" }),
+                })
+                .collect()
+        }
+
+        fn agent_specs() -> Vec<ToolSpec> {
+            specs(&["bash", "list_agents", "send_to", "stop_agent"])
+        }
+
+        /// The stream of a turn with tools. The first turn of a test also takes
+        /// the fixture's ETXTBSY race.
+        async fn open<'a>(
+            p: &'a CodexCodeProvider,
+            messages: &[Message],
+            tools: &[ToolSpec],
+        ) -> EventStream<'a> {
+            for _ in 0..50 {
+                match p.complete_stream(messages, tools).await {
+                    Ok(stream) => return stream,
+                    Err(e) if e.to_string().contains("Text file busy") => {}
+                    Err(e) => panic!("{e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("stub stayed busy");
+        }
+
+        async fn within<T>(what: impl Future<Output = T>) -> T {
+            tokio::time::timeout(Duration::from_secs(20), what)
+                .await
+                .expect("it happens in time")
+        }
+
+        type Reply = oneshot::Sender<HostedResult>;
+
+        /// The next event, which has to be a call: its name, `n` of its
+        /// arguments and where the result goes.
+        async fn next_call(stream: &mut EventStream<'_>) -> (String, u64, Reply) {
+            match within(stream.next()).await {
+                Some(ProviderEvent::HostedCall { name, args, reply }) => {
+                    (name, args["n"].as_u64().unwrap(), reply)
+                }
+                other => panic!("expected a call, got {other:?}"),
+            }
+        }
+
+        async fn next_text(stream: &mut EventStream<'_>) -> String {
+            match within(stream.next()).await {
+                Some(ProviderEvent::Text { delta }) => delta,
+                other => panic!("expected text, got {other:?}"),
+            }
+        }
+
+        fn result(text: &str) -> HostedResult {
+            HostedResult {
+                content: text.into(),
+                is_error: false,
+            }
+        }
+
+        /// The answers the stand-in got, by request id, in their order.
+        fn answers(dir: &Path) -> Vec<(u64, Value)> {
+            received(dir)
+                .into_iter()
+                .filter(|m| m.get("method").is_none())
+                .map(|m| (m["id"].as_u64().unwrap(), m["result"].clone()))
+                .collect()
+        }
+
+        fn failed(answer: &Value) -> bool {
+            answer["success"] == false
+        }
+
+        #[tokio::test]
+        async fn a_tool_call_is_run_by_agent_cli_and_answered_once() {
+            let dir = tempfile::tempdir().unwrap();
+            // The call can overtake the answer to the `turn/start`.
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*CALL*) text $n before; call 70 $n send_to; started ;;
+    *'"id":70,'*'"result"'*) text $n after; ended $n completed ;;
+"#,
+            );
+            assert!(p.capabilities().tool_use);
+            let tools = agent_specs();
+            let mut stream = open(&p, &[user("CALL")], &tools).await;
+            assert_eq!(next_text(&mut stream).await, "before");
+            let (name, n, reply) = next_call(&mut stream).await;
+            assert_eq!((name.as_str(), n), ("send_to", 70));
+            reply.send(result("届いた \"ok\"\n2")).unwrap();
+            assert_answered(&within(drain(&mut stream)).await, "after");
+            drop(stream);
+            let mut stream = open(&p, &[user("CALL"), user("b")], &tools).await;
+            assert_answered(&within(drain(&mut stream)).await, "ok2");
+
+            assert_eq!(
+                answers(dir.path()),
+                [(70, codex_result("届いた \"ok\"\n2", false))]
+            );
+            let init = &received_of(dir.path(), "initialize")[0]["params"];
+            assert_eq!(init["capabilities"]["experimentalApi"], true);
+            let start = received_of(dir.path(), "thread/start");
+            assert_eq!(start.len(), 1);
+            let offered = &start[0]["params"]["dynamicTools"][0];
+            assert_eq!(offered["name"], "agent_cli");
+            let names: Vec<&Value> = offered["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| &t["name"])
+                .collect();
+            assert_eq!(names, ["list_agents", "send_to", "stop_agent"]);
+            let resume = &received_of(dir.path(), "thread/resume")[0]["params"];
+            assert!(resume.get("dynamicTools").is_none(), "{resume}");
+            assert_eq!(prompts(dir.path())[1], "b");
+        }
+
+        /// While a call waits, text, a further call and another request pass it,
+        /// and the calls are answered in the order their results come.
+        #[tokio::test]
+        async fn a_waiting_call_holds_nothing_up() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*)
+      started; call 70 1 send_to; text 1 on; call 71 1 list_agents
+      say '{"id":72,"method":"item/tool/requestUserInput","params":{"threadId":"tid-j"}}' ;;
+    *'"id":72,'*) text 1 asked ;;
+    *'"id":71,'*) text 1 second ;;
+    *'"id":70,'*) text 1 first; ended 1 completed ;;
+"#,
+            );
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            let (_, first, reply1) = next_call(&mut stream).await;
+            assert_eq!(next_text(&mut stream).await, "on");
+            let (_, second, reply2) = next_call(&mut stream).await;
+            assert_eq!((first, second), (70, 71));
+            assert!(next_text(&mut stream).await.contains("refused"));
+            assert_eq!(next_text(&mut stream).await, "asked");
+            reply2.send(result("two")).unwrap();
+            assert_eq!(next_text(&mut stream).await, "second");
+            reply1.send(result("one")).unwrap();
+            assert_answered(&within(drain(&mut stream)).await, "first");
+            let ids: Vec<u64> = answers(dir.path()).iter().map(|a| a.0).collect();
+            assert_eq!(ids, [72, 71, 70]);
+        }
+
+        /// A repeated request runs nothing, neither while the first one is open
+        /// nor after its answer, and gets one of its own only then.
+        #[tokio::test]
+        async fn a_repeated_call_runs_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*) started; call 70 1 send_to; call 70 1 send_to; text 1 on ;;
+    *'"id":70,'*'"success":true'*) call 70 1 send_to ;;
+    *'"id":70,'*) text 1 refused; ended 1 completed ;;
+"#,
+            );
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            let (_, _, reply) = next_call(&mut stream).await;
+            assert_eq!(next_text(&mut stream).await, "on");
+            reply.send(result("one")).unwrap();
+            assert_answered(&within(drain(&mut stream)).await, "refused");
+            assert_eq!(
+                answers(dir.path()),
+                [
+                    (70, codex_result("one", false)),
+                    (70, codex_result(REPEATED, true))
+                ]
+            );
+        }
+
+        /// The consumer may ignore the event; the turn goes on with an error.
+        #[tokio::test]
+        async fn a_call_nobody_takes_is_answered_with_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*) started; call 70 1 send_to ;;
+    *'"id":70,'*) text 1 on; ended 1 completed ;;
+"#,
+            );
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            drop(next_call(&mut stream).await);
+            assert_answered(&within(drain(&mut stream)).await, "on");
+            let answers = answers(dir.path());
+            assert_eq!(answers, [(70, codex_result(NO_RESULT, true))]);
+        }
+
+        #[tokio::test]
+        async fn a_call_of_another_turn_or_tool_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let cases = r#"
+    *'"method":"thread/start"'*)
+      call 60 1 send_to
+      say '{"id":'$id',"result":{"thread":{"id":"tid-j"}}}' ;;
+    *'"method":"turn/start"'*)
+      started; call 70 9 send_to; call 71 1 bash
+      say '{"id":72,"method":"item/tool/call","params":{"threadId":"tid-j","turnId":"t1","namespace":"x","tool":"send_to","arguments":{}}}'
+      say '{"id":73,"method":"item/tool/call","params":{"threadId":"sub","turnId":"t1","namespace":"agent_cli","tool":"send_to","arguments":{}}}' ;;
+    *'"id":73,'*) text 1 on; ended 1 completed ;;
+"#;
+            let p = app_server(dir.path(), cases);
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            let evs = within(drain(&mut stream)).await;
+            assert!(errors_of(&evs).is_empty(), "{evs:?}");
+            let text = super::tests::text_of(&evs);
+            assert_eq!(text.matches("refused: codex asked for a tool").count(), 5);
+            assert!(text.ends_with("\non"), "{text}");
+            let answers = answers(dir.path());
+            assert_eq!(answers.len(), 5);
+            assert!(answers.iter().all(|(_, a)| failed(a)), "{answers:?}");
+            assert_eq!(answers[2].0, 71);
+            assert!(answers[2].1.to_string().contains("bash"), "{answers:?}");
+
+            // Nothing offered: refused as ever.
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(dir.path(), cases);
+            let evs = run_app_turn(&p, &[user("a")]).await;
+            assert!(evs
+                .iter()
+                .all(|e| !matches!(e, ProviderEvent::HostedCall { .. })));
+        }
+
+        #[tokio::test]
+        async fn the_time_limit_stands_still_while_a_call_is_open() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = scenario(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*) started; call 70 $n send_to; call 71 $n send_to ;;
+    *'"id":71,'*) [ $n -eq 1 ] && ended 1 completed ;;
+"#,
+            );
+            let p = provider(bin, |s| {
+                s.transport = Transport::AppServer;
+                s.turn_timeout = Duration::from_secs(1);
+            });
+            let tools = agent_specs();
+            let mut stream = open(&p, &[user("a")], &tools).await;
+            let one = next_call(&mut stream).await.2;
+            let two = next_call(&mut stream).await.2;
+            let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+            tokio::select! {
+                ev = stream.next() => panic!("{ev:?}"),
+                _ = wait(1300) => {}
+            }
+            // One of the two is still open.
+            one.send(result("1")).unwrap();
+            tokio::select! {
+                ev = stream.next() => panic!("{ev:?}"),
+                _ = wait(1300) => {}
+            }
+            two.send(result("2")).unwrap();
+            assert_answered(&within(drain(&mut stream)).await, "");
+            drop(stream);
+
+            // Afterwards the rest of the time runs, and no more than that.
+            let mut stream = open(&p, &[user("a"), user("b")], &tools).await;
+            let one = next_call(&mut stream).await.2;
+            let two = next_call(&mut stream).await.2;
+            tokio::select! {
+                ev = stream.next() => panic!("{ev:?}"),
+                _ = wait(1300) => {}
+            }
+            one.send(result("1")).unwrap();
+            two.send(result("2")).unwrap();
+            let since = Instant::now();
+            let evs = within(drain(&mut stream)).await;
+            assert!(errors_of(&evs)[0].contains("turn timed out"), "{evs:?}");
+            assert!(since.elapsed() < Duration::from_millis(1500));
+        }
+
+        /// Cancelled with a call open, one unseen and one that comes while the
+        /// turn is stopped: each is answered with an error.
+        #[tokio::test]
+        async fn a_cancelled_turn_answers_its_calls_and_the_next_one_is_clean() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*CALL*) started; call 70 $n send_to; call 71 $n send_to ;;
+    *'"method":"turn/interrupt"'*)
+      call 72 $n send_to; text $n late
+      say '{"id":'$id',"result":{}}'; ended $n interrupted ;;
+"#,
+            );
+            let tools = agent_specs();
+            let mut stream = open(&p, &[user("CALL")], &tools).await;
+            let reply = next_call(&mut stream).await.2;
+            drop(stream);
+            assert!(reply.is_closed());
+
+            // Nothing of the first turn was recorded, so it is all sent again.
+            let mut stream = open(&p, &[user("CALL"), user("b")], &tools).await;
+            assert!(matches!(
+                within(stream.next()).await,
+                Some(ProviderEvent::HostedCall { .. })
+            ));
+            drop(stream);
+            let mut stream = open(&p, &[user("c")], &tools).await;
+            assert_answered(&within(drain(&mut stream)).await, "ok3");
+            assert_eq!(spawns(dir.path()), 1);
+            let answers = answers(dir.path());
+            let mut ids: Vec<u64> = answers.iter().map(|a| a.0).collect();
+            ids.sort();
+            assert_eq!(ids, [70, 70, 71, 71, 72, 72]);
+            assert!(answers.iter().all(|(_, a)| failed(a)), "{answers:?}");
+            // The turn is stopped before the errors could make it go on.
+            let first = received(dir.path())
+                .into_iter()
+                .position(|m| m.get("method").is_none());
+            let stop = received(dir.path())
+                .into_iter()
+                .position(|m| m["method"] == "turn/interrupt");
+            assert!(stop < first);
+        }
+
+        #[tokio::test]
+        async fn the_end_of_the_turn_or_of_the_child_withdraws_open_calls() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*END*) started; call 70 $n send_to; ended $n completed ;;
+    *'"method":"turn/start"'*DIE*) started; call 70 $n send_to; echo last words >&2; exit 3 ;;
+"#,
+            );
+            let tools = agent_specs();
+            let mut stream = open(&p, &[user("END")], &tools).await;
+            let reply = next_call(&mut stream).await.2;
+            assert_answered(&within(drain(&mut stream)).await, "");
+            assert!(reply.is_closed());
+            drop(stream);
+
+            let history = [user("END"), user("DIE")];
+            let mut stream = open(&p, &history, &tools).await;
+            let reply = next_call(&mut stream).await.2;
+            let evs = within(drain(&mut stream)).await;
+            assert!(reply.is_closed());
+            let errors = errors_of(&evs);
+            assert!(errors[0].contains("link lost mid-turn"), "{errors:?}");
+            assert!(errors[0].contains("last words"), "{errors:?}");
+            drop(stream);
+
+            let history = [user("END"), user("DIE"), user("b")];
+            let mut stream = open(&p, &history, &tools).await;
+            assert_answered(&within(drain(&mut stream)).await, "ok1");
+            let answers = answers(dir.path());
+            assert_eq!(answers, [(70, codex_result(TURN_OVER, true))]);
+        }
+
+        /// Codex says so when it no longer waits for a request.
+        #[tokio::test]
+        async fn a_call_codex_gives_up_is_withdrawn() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*)
+      started; call 70 1 send_to
+      say '{"method":"serverRequest/resolved","params":{"threadId":"tid-j","requestId":70}}'
+      text 1 on; ended 1 completed ;;
+"#,
+            );
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            let reply = next_call(&mut stream).await.2;
+            assert_eq!(next_text(&mut stream).await, "on");
+            assert!(reply.is_closed());
+            assert_answered(&within(drain(&mut stream)).await, "");
+            assert!(answers(dir.path()).is_empty());
+        }
+
+        /// The server writes more than the pipe holds and reads only then.
+        #[tokio::test]
+        async fn a_large_answer_and_a_busy_server_do_not_block_each_other() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"turn/start"'*)
+      started; call 70 1 send_to; sleep 0.3
+      pad=$(head -c 2000 /dev/zero | tr '\0' x); i=0
+      while [ $i -lt 200 ]; do text 1 $pad; i=$((i+1)); done ;;
+    *'"id":70,'*) ended 1 completed ;;
+"#,
+            );
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            let reply = next_call(&mut stream).await.2;
+            let large = "y".repeat(300_000);
+            reply.send(result(&large)).unwrap();
+            let evs = within(drain(&mut stream)).await;
+            assert!(errors_of(&evs).is_empty(), "{evs:?}");
+            assert_eq!(super::tests::text_of(&evs).len(), 400_000);
+            assert!(answers(dir.path()) == [(70, codex_result(&large, false))]);
+        }
+
+        /// The list belongs to the thread: another one needs another thread,
+        /// a new child does not.
+        #[tokio::test]
+        async fn a_changed_offer_starts_a_new_thread_and_a_new_child_does_not() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(dir.path(), "");
+            let history = [user("a"), user("b"), user("c"), user("d")];
+            let turn = |n: usize, tools: Vec<ToolSpec>| {
+                let (p, history) = (&p, &history[..n]);
+                async move {
+                    let mut stream = open(p, history, &tools).await;
+                    let evs = within(drain(&mut stream)).await;
+                    assert!(errors_of(&evs).is_empty(), "{evs:?}");
+                }
+            };
+            turn(1, agent_specs()).await;
+            if let Some(server) = p.server.lock().await.as_mut() {
+                server.child.kill().await.unwrap();
+            }
+            // A tool that is not offered makes no difference.
+            turn(2, specs(&["send_to", "stop_agent", "list_agents", "read"])).await;
+            assert_eq!(spawns(dir.path()), 2);
+            assert_eq!(received_of(dir.path(), "thread/start").len(), 1);
+            turn(3, specs(&["send_to"])).await;
+            turn(4, specs(&["send_to"])).await;
+            let starts = received_of(dir.path(), "thread/start");
+            assert_eq!(starts.len(), 2);
+            let offered = &starts[1]["params"]["dynamicTools"][0]["tools"];
+            assert_eq!(offered.as_array().unwrap().len(), 1);
+            assert_eq!(
+                prompts(dir.path()),
+                ["User: a", "b", "User: a\n\nUser: b\n\nUser: c", "d"]
+            );
+            assert_eq!(spawns(dir.path()), 2);
+        }
+
+        /// The request that condenses the history has no tools and a system
+        /// text of its own. The conversation goes on whole, with its tools.
+        #[tokio::test]
+        async fn a_compaction_offers_nothing_and_loses_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = provider(scenario(dir.path(), ""), |s| {
+                s.transport = Transport::AppServer;
+                s.agent_tools = args(&["bash", "nonsense"]);
+            });
+            let system = |text: &str| Message::System {
+                content: text.into(),
+            };
+            let tools = agent_specs();
+            let summarize = [system("condense"), user("old")];
+            // As the first request, it starts a child that cannot take tools.
+            for (history, tools) in [
+                (&summarize[..], &[][..]),
+                (&[system("p"), user("a")], &tools),
+                (&[system("p"), user("a"), user("b")], &tools),
+                (&summarize, &[]),
+                (&[system("p"), system("sum"), user("c")], &tools),
+                (&[system("p"), system("sum"), user("c"), user("d")], &tools),
+            ] {
+                let mut stream = open(&p, history, tools).await;
+                let evs = within(drain(&mut stream)).await;
+                assert!(errors_of(&evs).is_empty(), "{evs:?}");
+            }
+            assert_eq!(
+                prompts(dir.path()),
+                [
+                    "condense\n\nUser: old",
+                    "p\n\nUser: a",
+                    "b",
+                    "condense\n\nUser: old",
+                    "p\nsum\n\nUser: c",
+                    "d"
+                ]
+            );
+            let offered: Vec<bool> = received_of(dir.path(), "thread/start")
+                .iter()
+                .map(|m| m["params"].get("dynamicTools").is_some())
+                .collect();
+            assert_eq!(offered, [false, true, false, true]);
+            assert_eq!(spawns(dir.path()), 2);
+            // The unknown name and the sandbox, each once in all these turns.
+            assert_eq!(p.told.lock().unwrap().len(), 2);
+        }
+
+        /// At the start the user is told what is certain by then.
+        #[test]
+        fn the_start_tells_about_agent_tools() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = stub_bin(dir.path(), "");
+            let told = |tools: &str, more: &str| {
+                let cfg: Config = toml::from_str(&format!(
+                    "[provider]\nkind = \"codex-cli\"\n[provider.codex-cli]\nbin = {bin:?}\n{tools}\n{more}"
+                ))
+                .unwrap();
+                let source = ConfigSource::default();
+                let p = CodexCodeProvider::from_config(&cfg, &source).unwrap();
+                let mut told: Vec<String> = p.told.lock().unwrap().iter().cloned().collect();
+                told.sort();
+                // The first request does not repeat it.
+                p.offer(&crate::tools::ToolRegistry::build(&cfg, None, None).specs());
+                let after = p.told.lock().unwrap().len();
+                (told, after)
+            };
+            let (first, after) = told("agent_tools = [\"bash\", \"nonsense\"]", "");
+            assert_eq!((first.len(), after), (2, 2), "{first:?}");
+            assert!(first[0].contains("\"nonsense\"") && first[1] == "sandbox");
+            for quiet in ["", "agent_tools = []", "agent_tools = [\"send_to\"]"] {
+                assert_eq!(told(quiet, ""), (Vec::new(), 0));
+            }
+            let (first, _) = told("agent_tools = [\"mcp\"]", "");
+            assert!(first[0].contains("[mcp] servers"), "{first:?}");
+            // What the persona takes away neither runs nor gets a notice.
+            let mut cfg: Config = toml::from_str(&format!(
+                "[provider]\nkind = \"codex-cli\"\n[provider.codex-cli]\nbin = {bin:?}\n\
+                 agent_tools = [\"all\"]"
+            ))
+            .unwrap();
+            cfg.start.allowed_tools = Some(vec!["send_to".into(), "read".into()]);
+            cfg.start.denied_tools = Some(vec!["read".into()]);
+            let p = CodexCodeProvider::from_config(&cfg, &ConfigSource::default()).unwrap();
+            assert!(p.told.lock().unwrap().is_empty());
+            // With servers, only the first request can tell.
+            let server = "[[mcp.servers]]\nname = \"x\"\ncommand = \"x\"";
+            let (first, after) = told("agent_tools = [\"mcp\"]", server);
+            assert_eq!((first.len(), after), (0, 1));
+        }
+
+        /// Neither the requests nor the banner speak of tools of agent-cli where
+        /// nobody is asked and none are written.
+        #[test]
+        fn the_default_tools_need_a_person_at_the_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = stub_bin(dir.path(), "");
+            for (at_prompt, tools, offered) in [
+                (true, "", 3),
+                (false, "", 0),
+                (true, "agent_tools = []", 0),
+                (false, "agent_tools = [\"bash\"]", 1),
+            ] {
+                let mut cfg: Config = toml::from_str(&format!(
+                    "[provider]\nkind = \"codex-cli\"\n[provider.codex-cli]\nbin = {bin:?}\n{tools}"
+                ))
+                .unwrap();
+                cfg.start.at_prompt = at_prompt;
+                let p = CodexCodeProvider::from_config(&cfg, &ConfigSource::default()).unwrap();
+                assert_eq!(p.offer(&agent_specs()).names().count(), offered);
+                assert_eq!(p.capabilities().tool_use, offered > 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_empty_agent_tools_sends_what_was_sent_without_the_feature() {
+            let requests = |agent_tools: Option<Vec<String>>, tools: Vec<ToolSpec>| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let p = provider(scenario(dir.path(), ""), |s| {
+                    s.transport = Transport::AppServer;
+                    s.agent_tools = agent_tools;
+                });
+                for history in [&[user("a")][..], &[user("a"), user("b")]] {
+                    let mut stream = open(&p, history, &tools).await;
+                    let evs = within(drain(&mut stream)).await;
+                    assert!(errors_of(&evs).is_empty(), "{evs:?}");
+                }
+                received(dir.path())
+            };
+            let off = requests(Some(Vec::new()), agent_specs()).await;
+            assert_eq!(off, requests(None, Vec::new()).await);
+            assert!(off[0]["params"].get("capabilities").is_none());
+            assert!(off[2]["params"].get("dynamicTools").is_none());
+        }
+
+        #[tokio::test]
+        async fn a_refused_offer_names_the_way_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = app_server(
+                dir.path(),
+                r#"
+    *'"method":"thread/start"'*)
+      say '{"id":'$id',"error":{"code":-32600,"message":"dynamic tool name is reserved: x"}}' ;;
+"#,
+            );
+            let mut stream = open(&p, &[user("a")], &agent_specs()).await;
+            let errors = errors_of(&within(drain(&mut stream)).await);
+            assert!(errors[0].contains("name is reserved"), "{errors:?}");
+            assert!(errors[0].contains("agent_tools = []"), "{errors:?}");
+            drop(stream);
+            // Without an offer it is not the reason.
+            let errors = errors_of(&run_app_turn(&p, &[user("a")]).await);
+            assert!(!errors[0].contains("agent_tools"), "{errors:?}");
         }
     }
 }

@@ -100,9 +100,8 @@ transport = "stream"       # トークン単位のストリーミング（デフ
 ```
 
 先に把握しておくべき点が 2 つあります。デフォルトの `delegation` モードでは
-Claude Code 側がツールを実行するため、agent-cli のツールレジストリと承認プロンプトは
-関与しません。また `gateway` モードでは、Claude Code はツールなしで動作します。
-`claude -p` は外部のツール定義を受け付けないため、agent-cli のツールも渡せません。
+Claude Code が自身のツールを実行し、そこに agent-cli の承認プロンプトは関与しません。
+また `gateway` モードでは、Claude Code は自身のツールなしで動作します。
 どのモードでも双方向に JSON でやり取りし、プロンプトはプロセス一覧に表示されません。
 [`doc/providers/claude-cli.md`](doc/providers/claude-cli.md) を参照してください。
 
@@ -133,10 +132,26 @@ session   = "persistent"       # 会話は Codex 自身のスレッドに保持�
 sandbox   = "workspace-write"  # Codex 自身のデフォルトは read-only
 ```
 
+**Claude Code と Codex は、agent-cli のツールを呼び出せます。** 対話式の起動では、
+デフォルトで `send_to`・`list_agents`・`stop_agent` の 3 つを使い、ほかのエージェントと
+やり取りできます。
+呼び出しは agent-cli 自身が、`[permissions]` と承認に従って実行します。各バックエンドの
+セクションの `agent_tools` で、ほかのツールも指定できます（`"mcp"` は `[mcp]` サーバーの
+全ツール、`"all"` はすべてのツール、`[]` はツールなし）。パイプ入力、`one-shot`、`serve`、
+切り離されたエージェントでは、`agent_tools` を書かない限り何も提供されません。パイプ入力では
+スクリプトの次の行が確認への回答として読み取られ、`serve` と `one-shot` では確認なしで
+実行されてしまうためです。`serve` エージェントのグループがモデルを通じて互いにやり取りするには、
+このキーが必要です。`gateway` モードと `tools = []` でも、キーを書かなければ何も提供されません。
+`codex-cli` の `"items"` と `"oneshot"` では使えません。
+注意点が 2 つあります。これらのツールは **Codex のサンドボックスの外**で動作します。
+また、Codex では実験的とされ、Claude Code では十分に文書化されていないインターフェースを
+利用しています。使わない場合は `agent_tools = []` と書いてください。詳細は
+[`doc/tools.md`](doc/tools.md#tools-of-agent-cli-in-claude-code-and-codex) を参照してください。
+
 | 機能 | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
 | ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（トークン差分。`items` はメッセージ単位、`oneshot` は非対応） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
-| ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行 | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
+| ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行。`agent_tools` のツールは agent-cli が実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行（`agent_tools` のツールは agent-cli が実行） | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
 | 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✗ | ✗ |
 
 `opencode-go` の機能は `opencode`（クラウドモード）と同じです。設定のショートカットであり、別のバックエンドではありません。
@@ -250,11 +265,12 @@ kind = "claude-cli"
 [provider.claude-cli]
 bin       = "claude"       # 実行ファイル名（PATH から解決）またはフルパス
 model     = "opus"       # --model。省略時は Claude Code 自身のデフォルト
-mode      = "delegation"   # "delegation"（Claude Code 側のツール）| "gateway"（ツールなし）
+mode      = "delegation"   # "delegation"（Claude Code 側のツール）| "gateway"（Claude Code のツールなし）
 transport = "stream"       # "stream"（トークンストリーミング）| "oneshot"
 session   = "persistent"   # "persistent" | "ephemeral"（delegation のみ）
 turn_timeout_secs = 900
 # tools           = ["Bash", "Read"]
+# agent_tools     = ["send_to", "list_agents", "stop_agent"]  # agent-cli のツール（このデフォルトは対話式の起動のみ）
 # permission_mode = "auto"
 # max_budget_usd  = 1.0
 ```
@@ -535,11 +551,11 @@ agent-cli mcp list   # 各サーバーへ接続してツールを一覧表示
 
 承認モードでは、各ツール要求が `[tool approval] <tool> <args>` と `approve? [y/N]:` を表示します。対話式の起動では、ツール名の前に要求元のサブエージェントの名前が付きます。受理されるのは `y` / `yes` のみで、それ以外は拒否として扱われます。入力中の文字が回答として扱われないよう、確認はキー入力が 700 ミリ秒途切れてから表示されます。要求に含まれる制御文字や不可視文字は `\u{…}` と表示されます。
 
-これは `agent-cli` 自身が実行するツールに対する仕組みです。`kind = "claude-cli"`
-を `delegation` モードで使う場合、ツールは Claude Code 内部で実行されるため、上記
-3 つの方法はいずれも適用されません。そのバックエンドの `permission_mode` /
-`tools` / `allowed_tools` / `disallowed_tools` で制御してください。`codex-cli` も同様で、
-`sandbox` / `add_dir` / `approval_policy` で制御します。
+これは `agent-cli` 自身が実行するツールに対する仕組みで、Claude Code や Codex が
+呼び出した場合（`agent_tools`）にも適用されます。この 2 つのプログラムが持つツールは
+それぞれの内部で実行されるため、上記 3 つの方法はいずれも適用されません。`claude-cli` は
+`permission_mode` / `tools` / `allowed_tools` / `disallowed_tools` で、`codex-cli` は
+`sandbox` / `add_dir` / `approval_policy` で制御してください。
 
 ### カスタムスラッシュコマンド
 

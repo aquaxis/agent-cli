@@ -1,12 +1,16 @@
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use crate::ai::{Message, Provider, ProviderEvent, ToolCall};
+use crate::ai::{HostedResult, Message, Provider, ProviderEvent, ToolCall};
 use crate::config::{Config, ConfigSource};
 use crate::error::Result;
 use crate::hand_over::{self, HandOverNews, HandOverRequest, HandOverSlot};
@@ -16,7 +20,7 @@ use crate::ipc::link::ToMain;
 use crate::ipc::{IpcMessage, TurnOutcome};
 use crate::log::{ConversationLog, LogEvent};
 use crate::persona::Persona;
-use crate::tools::{ToolCtx, ToolRegistry};
+use crate::tools::{ToolCtx, ToolOutput, ToolRegistry};
 
 /// Tool execution approval request sent to the REPL input loop.
 ///
@@ -118,6 +122,13 @@ const CANCELLED_TOOL_OUTPUT: &str = "cancelled by user";
 /// The same for a call in an answer that ended with a provider error.
 const BROKEN_OFF_TOOL_OUTPUT: &str = "not run: the answer broke off with an error";
 
+/// A hosted call the backend gave up, by dropping the receiver of its answer or
+/// by ending the turn, while its question was open or its tool was running.
+const WITHDRAWN_TOOL_OUTPUT: &str = "abandoned: the backend gave the call up before it finished";
+
+/// The same before the call was started.
+const NOT_STARTED_TOOL_OUTPUT: &str = "not run: the backend gave the call up before it started";
+
 /// How long a `--exit-when-idle` agent keeps draining its queue after it has
 /// raised `stopping` for its quiet exit. It covers an input the IPC server
 /// accepted (and acked) just before the flag went up but that is still being
@@ -144,6 +155,114 @@ fn failed_tool_results(calls: &[(String, String, Value)], why: &str) -> Vec<Mess
             is_error: true,
         })
         .collect()
+}
+
+/// What every tool call of a turn needs besides its name and arguments.
+struct CallScope<'a> {
+    event_tx: &'a mpsc::Sender<AgentEvent>,
+    log: Option<&'a ConversationLog>,
+    ctx: ToolCtx,
+}
+
+/// How [`Agent::run_call`] ended.
+enum CallEnd {
+    /// The call has its result, a refusal included, and it has been reported.
+    Finished(ToolOutput),
+    /// The turn was cancelled while the tool ran. Nothing has been reported.
+    Cancelled,
+    /// The turn may move while its question was open. Nothing has been
+    /// reported, and the question is closed.
+    Moving,
+    /// Nobody wants the result any more. Nothing has been reported.
+    Withdrawn,
+}
+
+/// A [`ProviderEvent::HostedCall`] on its way through the turn.
+struct HostedCall {
+    id: String,
+    name: String,
+    args: Value,
+    reply: oneshot::Sender<HostedResult>,
+    /// What the model wrote and thought between the call before and this one.
+    text: String,
+    reasoning: String,
+}
+
+impl HostedCall {
+    /// Record the text so far together with the call. A result has to follow.
+    async fn record(&mut self, history: &mut Vec<Message>, log: Option<&ConversationLog>) {
+        if let Some(l) = log.filter(|_| !self.text.is_empty()) {
+            l.write(LogEvent::Assistant { text: &self.text }).await.ok();
+        }
+        let reasoning = std::mem::take(&mut self.reasoning);
+        history.push(Message::Assistant {
+            content: std::mem::take(&mut self.text),
+            tool_calls: vec![ToolCall {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                arguments: self.args.clone(),
+            }],
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+        });
+    }
+
+    fn result(&self, output: &ToolOutput) -> Message {
+        Message::ToolResult {
+            tool_use_id: self.id.clone(),
+            content: output.content.clone(),
+            is_error: !output.ok,
+        }
+    }
+}
+
+/// The hosted call that is being worked on, if any.
+///
+/// Its future may stop anywhere, also while it holds the log's lock or stands
+/// first in the line for the event channel. Whoever then awaits the same thing
+/// without polling it waits for ever, so everything the turn awaits while a
+/// call may be open goes through [`alongside`](Self::alongside).
+#[derive(Default)]
+struct OpenHosted<'a> {
+    running: Option<BoxFuture<'a, (HostedCall, ToolOutput)>>,
+    /// The end of the call, until it is collected.
+    ended: Option<(HostedCall, ToolOutput)>,
+}
+
+impl<'a> OpenHosted<'a> {
+    fn start(&mut self, call: impl Future<Output = (HostedCall, ToolOutput)> + Send + 'a) {
+        self.running = Some(Box::pin(call));
+    }
+
+    fn is_open(&self) -> bool {
+        self.running.is_some() || self.ended.is_some()
+    }
+
+    fn poll_call(&mut self, cx: &mut Context<'_>) {
+        if let Some(Poll::Ready(end)) = self.running.as_mut().map(|call| call.as_mut().poll(cx)) {
+            self.running = None;
+            self.ended = Some(end);
+        }
+    }
+
+    /// Await `work` while the call goes on.
+    async fn alongside<T>(&mut self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        std::future::poll_fn(|cx| {
+            self.poll_call(cx);
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// The end of the call; never, if there is none. Dropping this future loses
+    /// nothing.
+    async fn finished(&mut self) -> (HostedCall, ToolOutput) {
+        std::future::poll_fn(|cx| {
+            self.poll_call(cx);
+            self.ended.take().map_or(Poll::Pending, Poll::Ready)
+        })
+        .await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -594,8 +713,14 @@ impl Agent {
                 Message::Assistant { content, .. } if !content.is_empty() => Some(content.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .fold(String::new(), |mut text, content| {
+                // What follows a hosted call may bring its own blank line.
+                if !text.is_empty() && !content.starts_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(content);
+                text
+            })
     }
 
     /// Run one turn. `own` is its number when the user submitted it here, 0
@@ -644,6 +769,20 @@ impl Agent {
         // Only a backend whose requests stand alone may have one dropped before
         // it answered.
         let interruptible = self.provider.turn_can_move();
+        let scope = CallScope {
+            event_tx,
+            log,
+            ctx: ToolCtx {
+                self_id: self.id.clone(),
+                group: self.group.clone(),
+                registry_dir: self.registry_dir.clone(),
+                config_source: self.config_source.clone(),
+                event_tx: Some(event_tx.clone()),
+                ancestors: self.ancestors.clone(),
+                spawn_limits: crate::swarm::SpawnLimits::from(&self.config.spawn),
+                spawn_exit_when_idle: self.config.spawn.exit_when_idle,
+            },
+        };
         let mut iteration = 0;
         while iteration < max_iterations {
             if self.cancel.is_cancelled() {
@@ -691,7 +830,28 @@ impl Agent {
             let mut cancelled = false;
             let mut moving = false;
 
+            // Calls of a backend that runs its own agent loop. They run while
+            // the stream goes on, one at a time, because a sub-agent's link
+            // holds one open question. `open` borrows the agent, so what they
+            // add to the history is kept in `hosted` until the stream has ended.
+            let mut hosts = false;
+            let mut hosted: Vec<Message> = Vec::new();
+            let mut waiting: VecDeque<HostedCall> = VecDeque::new();
+            let stream_over = CancelToken::default();
+            let mut open = OpenHosted::default();
+
             loop {
+                while !open.is_open() && !self.cancel.is_cancelled() {
+                    let Some(mut call) = waiting.pop_front() else {
+                        break;
+                    };
+                    call.record(&mut hosted, log).await;
+                    if call.reply.is_closed() {
+                        hosted.push(call.result(&ToolOutput::err(NOT_STARTED_TOOL_OUTPUT)));
+                        continue;
+                    }
+                    open.start(self.run_hosted(&scope, call, &stream_over));
+                }
                 // `biased` so a raised cancellation wins over an already-ready
                 // chunk; on cancel the stream is dropped, ending the response
                 // body read.
@@ -701,47 +861,100 @@ impl Agent {
                         cancelled = true;
                         break;
                     }
-                    _ = self.hand_over.offered(own) => {
+                    // The answer is thrown away when the turn moves, and a
+                    // hosted call in it must not be.
+                    _ = self.hand_over.offered(own), if !hosts => {
                         moving = true;
                         break;
+                    }
+                    // Before the stream, so that a call that has finished is
+                    // not taken for one the end of the stream cut off.
+                    (call, output) = open.finished(), if open.is_open() => {
+                        hosted.push(call.result(&output));
+                        // The backend may have lost interest meanwhile.
+                        let _ = call.reply.send(HostedResult {
+                            content: output.content,
+                            is_error: !output.ok,
+                        });
+                        continue;
                     }
                     ev = stream.next() => match ev {
                         Some(ev) => ev,
                         None => break,
                     },
                 };
-                match ev {
-                    ProviderEvent::Thinking { text } => {
-                        if let Some(l) = log {
-                            l.write(LogEvent::Thinking { text: &text }).await.ok();
+                // An open call goes on meanwhile; see `OpenHosted`.
+                let handle = async {
+                    match ev {
+                        ProviderEvent::Thinking { text } => {
+                            if let Some(l) = log {
+                                l.write(LogEvent::Thinking { text: &text }).await.ok();
+                            }
+                            // Accumulate before the send moves `text`. Stored on
+                            // the assistant message and echoed back next request
+                            // (DeepSeek thinking mode requires it).
+                            reasoning.push_str(&text);
+                            let _ = event_tx.send(AgentEvent::Thinking { text }).await;
                         }
-                        // Accumulate before the send moves `text`. Stored on
-                        // the assistant message and echoed back next request
-                        // (DeepSeek thinking mode requires it).
-                        reasoning.push_str(&text);
-                        let _ = event_tx.send(AgentEvent::Thinking { text }).await;
-                    }
-                    ProviderEvent::Text { delta } => {
-                        assistant_text.push_str(&delta);
-                        let _ = event_tx.send(AgentEvent::Text { delta }).await;
-                    }
-                    ProviderEvent::ToolUse { id, name, args } => {
-                        pending_tools.push((id, name, args));
-                    }
-                    ProviderEvent::Error { message } => {
-                        error.get_or_insert_with(|| message.clone());
-                        if let Some(l) = log {
-                            l.write(LogEvent::Error { message: &message }).await.ok();
+                        ProviderEvent::Text { delta } => {
+                            assistant_text.push_str(&delta);
+                            let _ = event_tx.send(AgentEvent::Text { delta }).await;
                         }
-                        let _ = event_tx
-                            .send(AgentEvent::Error {
-                                message: message.clone(),
-                            })
-                            .await;
+                        ProviderEvent::ToolUse { id, name, args } => {
+                            pending_tools.push((id, name, args));
+                        }
+                        ProviderEvent::HostedCall { name, args, reply } => {
+                            hosts = true;
+                            waiting.push_back(HostedCall {
+                                id: format!("hosted-{}", ulid::Ulid::new()),
+                                name,
+                                args: if args.is_null() {
+                                    serde_json::json!({})
+                                } else {
+                                    args
+                                },
+                                reply,
+                                text: std::mem::take(&mut assistant_text),
+                                reasoning: std::mem::take(&mut reasoning),
+                            });
+                        }
+                        ProviderEvent::Error { message } => {
+                            error.get_or_insert_with(|| message.clone());
+                            if let Some(l) = log {
+                                l.write(LogEvent::Error { message: &message }).await.ok();
+                            }
+                            let _ = event_tx
+                                .send(AgentEvent::Error {
+                                    message: message.clone(),
+                                })
+                                .await;
+                        }
+                        ProviderEvent::Done => return true,
                     }
-                    ProviderEvent::Done => break,
+                    false
+                };
+                if open.alongside(handle).await {
+                    break;
                 }
             }
+            // The stream is over, so nobody waits for a hosted call any more. The
+            // open one is told and says how far it got; its answer is dropped.
+            if !cancelled {
+                stream_over.cancel();
+            }
+            if open.is_open() {
+                let (call, output) = open.finished().await;
+                hosted.push(call.result(&output));
+            }
+            for mut call in waiting {
+                call.record(&mut hosted, log).await;
+                hosted.push(call.result(&ToolOutput::err(if cancelled {
+                    CANCELLED_TOOL_OUTPUT
+                } else {
+                    NOT_STARTED_TOOL_OUTPUT
+                })));
+            }
+            drop(open);
             // Release the borrow on `self.provider` (and end the response body
             // read when the drain was cut short by a cancellation).
             drop(stream);
@@ -758,6 +971,7 @@ impl Agent {
                 continue;
             }
             iteration += 1;
+            self.history.append(&mut hosted);
 
             // Record the assistant turn (with the tool calls it made) BEFORE
             // any ToolResult is appended. A tool-only turn has empty text but
@@ -817,19 +1031,8 @@ impl Agent {
                 return Ok(());
             }
 
-            // Tool execution
-            let ctx = ToolCtx {
-                self_id: self.id.clone(),
-                group: self.group.clone(),
-                registry_dir: self.registry_dir.clone(),
-                config_source: self.config_source.clone(),
-                event_tx: Some(event_tx.clone()),
-                ancestors: self.ancestors.clone(),
-                spawn_limits: crate::swarm::SpawnLimits::from(&self.config.spawn),
-                spawn_exit_when_idle: self.config.spawn.exit_when_idle,
-            };
-            // Index-based so a cancellation can hand the calls that were never
-            // executed to `finish_cancelled`.
+            // Tool execution. Index-based so a cancellation can hand the calls
+            // that were never executed to `finish_cancelled`.
             let mut next_tool = 0usize;
             while next_tool < pending_tools.len() {
                 if self.cancel.is_cancelled() {
@@ -846,174 +1049,34 @@ impl Agent {
                 }
                 let (id, name, args) = pending_tools[next_tool].clone();
                 next_tool += 1;
-                // The row says which call is running: the name joins the
-                // elapsed time the parent composes at its beat.
-                crate::ipc::registry::set_turn_state(
-                    &self.registry_dir,
-                    &self.id,
-                    Some(&format!("tool {name}")),
-                )
-                .await;
-                let _ = event_tx
-                    .send(AgentEvent::ToolCall {
-                        name: name.clone(),
-                        args: args.clone(),
-                    })
-                    .await;
-                if let Some(l) = log {
-                    l.write(LogEvent::ToolCall {
-                        name: &name,
-                        args: &args,
-                    })
-                    .await
-                    .ok();
-                }
-
-                // `[permissions]` decides before approval does. A `deny` is
-                // final: it is not offered to the user, and `auto_approve`
-                // is never consulted, because a deny a flag can switch off is
-                // not a deny. An `allow` skips the prompt; `Ask` — which is
-                // what an unconfigured section always returns — falls through
-                // to exactly the approval flow that was here before.
-                let decision = self.permissions.decide(&name, &args);
-                let skip_approval = match decision {
-                    crate::permissions::Decision::Deny(rule) => {
-                        let output = format!("denied by permission rule: {}", rule.raw);
-                        if let Some(l) = log {
-                            l.write(LogEvent::ToolResult {
-                                name: &name,
-                                ok: false,
-                                output: &output,
-                            })
-                            .await
-                            .ok();
-                        }
-                        let _ = event_tx
-                            .send(AgentEvent::ToolResult {
-                                name: name.clone(),
-                                ok: false,
-                                output: output.clone(),
-                            })
-                            .await;
-                        self.history.push(Message::ToolResult {
-                            tool_use_id: id.clone(),
-                            content: output,
-                            is_error: true,
-                        });
-                        continue;
+                let mut asked_before = false;
+                let end = loop {
+                    let end = self
+                        .run_call(
+                            &scope,
+                            &name,
+                            &args,
+                            asked_before,
+                            self.hand_over.offered(own),
+                            std::future::pending(),
+                        )
+                        .await;
+                    if !matches!(end, CallEnd::Moving) {
+                        break end;
                     }
-                    crate::permissions::Decision::Allow(rule) => {
-                        // Which rule skipped the prompt is the first question
-                        // asked when a call runs that was expected to stop.
-                        tracing::debug!(
-                            target: "permissions",
-                            tool = %name,
-                            rule = %rule.raw,
-                            "allowed without approval"
-                        );
-                        true
+                    if self
+                        .try_hand_over(event_tx, log, own, &pending_tools[next_tool - 1..])
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    crate::permissions::Decision::Ask => false,
+                    // The work stays here, so the question is asked again.
+                    asked_before = true;
                 };
-
-                // In a sub-agent neither an allow rule nor auto-approval settles
-                // it. It reads the configuration when it starts, perhaps long
-                // after the main agent did, and a rule added meanwhile, maybe by
-                // a tool, must not take effect in the middle of a session.
-                let ask = self.to_main.is_some()
-                    || !(skip_approval || self.auto_approve.load(Ordering::SeqCst));
-                if ask {
-                    let approved = loop {
-                        let answer = tokio::select! {
-                            biased;
-                            // Dropping the question closes it on the screen.
-                            _ = self.hand_over.offered(own) => None,
-                            approved = request_approval(
-                                self.approval_tx.as_ref(),
-                                name.clone(),
-                                args.clone(),
-                                &self.cancel,
-                            ) => Some(approved),
-                        };
-                        if let Some(approved) = answer {
-                            break approved;
-                        }
-                        if self
-                            .try_hand_over(event_tx, log, own, &pending_tools[next_tool - 1..])
-                            .await?
-                        {
-                            return Ok(());
-                        }
-                        // The work stays here, so the question is asked again.
-                    };
-                    if !approved {
-                        let output = "user denied tool execution";
-                        if let Some(l) = log {
-                            l.write(LogEvent::ToolResult {
-                                name: &name,
-                                ok: false,
-                                output,
-                            })
-                            .await
-                            .ok();
-                        }
-                        let _ = event_tx
-                            .send(AgentEvent::ToolResult {
-                                name: name.clone(),
-                                ok: false,
-                                output: output.into(),
-                            })
-                            .await;
-                        self.history.push(Message::ToolResult {
-                            tool_use_id: id.clone(),
-                            content: output.into(),
-                            is_error: true,
-                        });
-                        continue;
-                    }
-                }
-
-                // `None` means the invocation was abandoned because the user
-                // cancelled while it was running (the tool's own timeout bounds
-                // whatever it already started).
-                let invoked = match self.tools.get(&name) {
-                    Some(tool) => tokio::select! {
-                        biased;
-                        _ = self.cancel.cancelled() => None,
-                        r = tool.invoke(args.clone(), &ctx) => Some(match r {
-                            Ok(out) => out,
-                            Err(e) => {
-                                crate::tools::ToolOutput::err(format!("tool {name} error: {e}"))
-                            }
-                        }),
-                    },
-                    None => Some(crate::tools::ToolOutput::err(format!(
-                        "tool not found: {name}"
-                    ))),
+                let CallEnd::Finished(result) = end else {
+                    let unresolved = pending_tools[next_tool - 1..].to_vec();
+                    return self.finish_cancelled(event_tx, log, &unresolved).await;
                 };
-                let result = match invoked {
-                    Some(r) => r,
-                    None => {
-                        let unresolved = pending_tools[next_tool - 1..].to_vec();
-                        return self.finish_cancelled(event_tx, log, &unresolved).await;
-                    }
-                };
-                if let Some(l) = log {
-                    l.write(LogEvent::ToolResult {
-                        name: &name,
-                        ok: result.ok,
-                        output: &result.content,
-                    })
-                    .await
-                    .ok();
-                }
-                let _ = event_tx
-                    .send(AgentEvent::ToolResult {
-                        name: name.clone(),
-                        ok: result.ok,
-                        output: result.content.clone(),
-                    })
-                    .await;
                 self.history.push(Message::ToolResult {
                     tool_use_id: id,
                     content: result.content,
@@ -1034,6 +1097,151 @@ impl Agent {
             .await;
         let _ = event_tx.send(AgentEvent::Done).await;
         Ok(())
+    }
+
+    /// Take one tool call from its announcement to its result: `[permissions]`,
+    /// approval, the run, and the events and log lines of each. The history is
+    /// the caller's.
+    ///
+    /// `moving` closes an open question, `withdrawn` also abandons a running
+    /// tool. `asked_before` is for a call that ended as [`CallEnd::Moving`] and
+    /// stays here after all: only its question is repeated.
+    async fn run_call(
+        &self,
+        scope: &CallScope<'_>,
+        name: &str,
+        args: &Value,
+        asked_before: bool,
+        moving: impl Future<Output = ()>,
+        withdrawn: impl Future<Output = ()>,
+    ) -> CallEnd {
+        tokio::pin!(withdrawn);
+        let ask = if asked_before {
+            true
+        } else {
+            // The row says which call is running: the name joins the
+            // elapsed time the parent composes at its beat.
+            crate::ipc::registry::set_turn_state(
+                &self.registry_dir,
+                &self.id,
+                Some(&format!("tool {name}")),
+            )
+            .await;
+            let _ = scope
+                .event_tx
+                .send(AgentEvent::ToolCall {
+                    name: name.to_string(),
+                    args: args.clone(),
+                })
+                .await;
+            if let Some(l) = scope.log {
+                l.write(LogEvent::ToolCall { name, args }).await.ok();
+            }
+
+            // `[permissions]` decides before approval does. A `deny` is
+            // final: it is not offered to the user, and `auto_approve`
+            // is never consulted, because a deny a flag can switch off is
+            // not a deny. An `allow` skips the prompt; `Ask` — which is
+            // what an unconfigured section always returns — falls through
+            // to exactly the approval flow that was here before.
+            let skip_approval = match self.permissions.decide(name, args) {
+                crate::permissions::Decision::Deny(rule) => {
+                    let output =
+                        ToolOutput::err(format!("denied by permission rule: {}", rule.raw));
+                    return finish_call(scope, name, output).await;
+                }
+                crate::permissions::Decision::Allow(rule) => {
+                    // Which rule skipped the prompt is the first question
+                    // asked when a call runs that was expected to stop.
+                    tracing::debug!(
+                        target: "permissions",
+                        tool = %name,
+                        rule = %rule.raw,
+                        "allowed without approval"
+                    );
+                    true
+                }
+                crate::permissions::Decision::Ask => false,
+            };
+
+            // In a sub-agent neither an allow rule nor auto-approval settles
+            // it. It reads the configuration when it starts, perhaps long
+            // after the main agent did, and a rule added meanwhile, maybe by
+            // a tool, must not take effect in the middle of a session.
+            self.to_main.is_some() || !(skip_approval || self.auto_approve.load(Ordering::SeqCst))
+        };
+        if ask {
+            let approved = tokio::select! {
+                biased;
+                // Dropping the question closes it on the screen.
+                _ = moving => return CallEnd::Moving,
+                _ = &mut withdrawn => return CallEnd::Withdrawn,
+                approved = request_approval(
+                    self.approval_tx.as_ref(),
+                    name.to_string(),
+                    args.clone(),
+                    &self.cancel,
+                ) => approved,
+            };
+            if !approved {
+                let output = ToolOutput::err("user denied tool execution");
+                return finish_call(scope, name, output).await;
+            }
+        }
+
+        // An invocation abandoned because the user cancelled while it was
+        // running is bounded by the tool's own timeout.
+        let output = match self.tools.get(name) {
+            Some(tool) => tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return CallEnd::Cancelled,
+                _ = &mut withdrawn => return CallEnd::Withdrawn,
+                r = tool.invoke(args.clone(), &scope.ctx) => r.unwrap_or_else(|e| {
+                    ToolOutput::err(format!("tool {name} error: {e}"))
+                }),
+            },
+            None => ToolOutput::err(format!("tool not found: {name}")),
+        };
+        finish_call(scope, name, output).await
+    }
+
+    /// Run a call of a backend that has its own agent loop. It is given up when
+    /// the backend drops the receiver of the answer or `stream_over` is raised.
+    async fn run_hosted(
+        &self,
+        scope: &CallScope<'_>,
+        mut call: HostedCall,
+        stream_over: &CancelToken,
+    ) -> (HostedCall, ToolOutput) {
+        let reply = &mut call.reply;
+        let withdrawn = async {
+            tokio::select! {
+                _ = reply.closed() => {}
+                _ = stream_over.cancelled() => {}
+            }
+        };
+        let end = self
+            .run_call(
+                scope,
+                &call.name,
+                &call.args,
+                false,
+                std::future::pending(),
+                withdrawn,
+            )
+            .await;
+        let given_up = match end {
+            CallEnd::Finished(output) => {
+                // The model goes on in the same turn, perhaps for minutes.
+                crate::ipc::registry::set_turn_state(&self.registry_dir, &self.id, Some("working"))
+                    .await;
+                return (call, output);
+            }
+            CallEnd::Withdrawn => WITHDRAWN_TOOL_OUTPUT,
+            CallEnd::Cancelled | CallEnd::Moving => CANCELLED_TOOL_OUTPUT,
+        };
+        report_result(scope.event_tx, scope.log, &call.name, false, given_up).await;
+        (call, ToolOutput::err(given_up))
     }
 
     /// Move the turn to a sub-agent if the user asked for it. `not_run` are the
@@ -1222,22 +1430,7 @@ impl Agent {
         unresolved: &[(String, String, Value)],
     ) -> Result<()> {
         for (_id, name, _args) in unresolved {
-            if let Some(l) = log {
-                l.write(LogEvent::ToolResult {
-                    name,
-                    ok: false,
-                    output: CANCELLED_TOOL_OUTPUT,
-                })
-                .await
-                .ok();
-            }
-            let _ = event_tx
-                .send(AgentEvent::ToolResult {
-                    name: name.clone(),
-                    ok: false,
-                    output: CANCELLED_TOOL_OUTPUT.into(),
-                })
-                .await;
+            report_result(event_tx, log, name, false, CANCELLED_TOOL_OUTPUT).await;
         }
         self.history.extend(cancel_tool_results(unresolved));
         self.outcome = TurnOutcome::Cancelled;
@@ -1380,6 +1573,33 @@ impl Agent {
             }
         }
     }
+}
+
+/// Log and show the result of a tool call.
+async fn report_result(
+    event_tx: &mpsc::Sender<AgentEvent>,
+    log: Option<&ConversationLog>,
+    name: &str,
+    ok: bool,
+    output: &str,
+) {
+    if let Some(l) = log {
+        l.write(LogEvent::ToolResult { name, ok, output })
+            .await
+            .ok();
+    }
+    let _ = event_tx
+        .send(AgentEvent::ToolResult {
+            name: name.to_string(),
+            ok,
+            output: output.to_string(),
+        })
+        .await;
+}
+
+async fn finish_call(scope: &CallScope<'_>, name: &str, output: ToolOutput) -> CallEnd {
+    report_result(scope.event_tx, scope.log, name, output.ok, &output.content).await;
+    CallEnd::Finished(output)
 }
 
 /// Send an approval request to the REPL input loop and wait for a response.
@@ -1870,6 +2090,9 @@ mod tests {
         Silent,
         /// The request itself fails.
         Refused(&'static str),
+        /// What the test sends, when it sends it: a backend with an agent loop
+        /// of its own, whose turn cannot move.
+        Live(mpsc::UnboundedReceiver<ProviderEvent>),
     }
 
     /// Plays its steps and records the messages of every call.
@@ -1880,11 +2103,13 @@ mod tests {
         called: Arc<Notify>,
         /// The number of calls made before each `reset_conversation`.
         resets: Arc<std::sync::Mutex<Vec<usize>>>,
+        own_loop: bool,
     }
 
     impl StepProvider {
         fn new(steps: Vec<Step>) -> Self {
             Self {
+                own_loop: steps.iter().any(|s| matches!(s, Step::Live(_))),
                 steps: Arc::new(std::sync::Mutex::new(steps.into())),
                 ..Self::default()
             }
@@ -1907,7 +2132,7 @@ mod tests {
             "steps"
         }
         fn turn_can_move(&self) -> bool {
-            true
+            !self.own_loop
         }
         async fn reset_conversation(&self) {
             let calls = self.calls.lock().unwrap().len();
@@ -1926,6 +2151,9 @@ mod tests {
                 Some(Step::Unfinished(events)) => Ok(Box::pin(
                     futures::stream::iter(events).chain(futures::stream::pending()),
                 )),
+                Some(Step::Live(mut rx)) => Ok(Box::pin(futures::stream::poll_fn(move |cx| {
+                    rx.poll_recv(cx)
+                }))),
                 Some(Step::Silent) => std::future::pending().await,
                 Some(Step::Refused(why)) => Err(crate::error::AppError::Other(why.into())),
                 None => Ok(Box::pin(futures::stream::iter([ProviderEvent::Done]))),
@@ -1981,6 +2209,15 @@ mod tests {
     }
 
     fn turn_rig(steps: Vec<Step>, auto_approve: bool) -> TurnRig {
+        turn_rig_with(steps, auto_approve, 256, |_| {})
+    }
+
+    fn turn_rig_with(
+        steps: Vec<Step>,
+        auto_approve: bool,
+        event_capacity: usize,
+        set_up: impl FnOnce(&mut Agent),
+    ) -> TurnRig {
         let provider = StepProvider::new(steps);
         let (mut agent, cancel) = build_test_agent_with_cancel(
             Vec::new(),
@@ -1990,9 +2227,10 @@ mod tests {
         agent.provider = Box::new(provider.clone());
         agent.approval_tx = Some(approval_tx);
         agent.auto_approve = Arc::new(AtomicBool::new(auto_approve));
+        set_up(&mut agent);
         let slot = agent.hand_over.clone();
         let (input, in_rx) = mpsc::channel(8);
-        let (ev_tx, events) = mpsc::channel(256);
+        let (ev_tx, events) = mpsc::channel(event_capacity);
         TurnRig {
             provider,
             cancel,
@@ -2378,6 +2616,495 @@ mod tests {
         rig.turn().await;
         assert!(rig.slot.withdraw().is_some());
         end(pid).await;
+    }
+
+    // --- Calls of a backend that runs its own agent loop ---
+
+    /// A rig whose first turn is played by the test through the sender.
+    async fn hosted_rig(
+        auto_approve: bool,
+        set_up: impl FnOnce(&mut Agent),
+    ) -> (TurnRig, mpsc::UnboundedSender<ProviderEvent>) {
+        let (backend, events) = mpsc::unbounded_channel();
+        let rig = turn_rig_with(vec![Step::Live(events)], auto_approve, 256, set_up);
+        rig.ask("go").await;
+        (rig, backend)
+    }
+
+    fn host(
+        backend: &mpsc::UnboundedSender<ProviderEvent>,
+        name: &str,
+        args: Value,
+    ) -> oneshot::Receiver<HostedResult> {
+        let (reply, answer) = oneshot::channel();
+        backend
+            .send(ProviderEvent::HostedCall {
+                name: name.into(),
+                args,
+                reply,
+            })
+            .unwrap();
+        answer
+    }
+
+    fn host_bash(
+        backend: &mpsc::UnboundedSender<ProviderEvent>,
+        command: &str,
+    ) -> oneshot::Receiver<HostedResult> {
+        host(backend, "bash", serde_json::json!({ "command": command }))
+    }
+
+    async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(20), what)
+            .await
+            .expect("it happens in time")
+    }
+
+    /// What `bash` printed, or the text of a result that is not its own.
+    fn printed(output: &str) -> String {
+        match serde_json::from_str::<Value>(output) {
+            Ok(out) => out["stdout"].as_str().unwrap().trim_end().to_string(),
+            Err(_) => output.to_string(),
+        }
+    }
+
+    fn is_call(e: &AgentEvent) -> bool {
+        matches!(e, AgentEvent::ToolCall { .. })
+    }
+
+    fn outputs(events: &[AgentEvent]) -> Vec<(bool, String)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult { ok, output, .. } => Some((*ok, printed(output))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The turn's part of a valid history, one line per message.
+    fn outline(messages: &[Message]) -> Vec<String> {
+        assert_valid_request(messages);
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::System { .. } => None,
+                Message::User { content } => Some(format!("user {content}")),
+                Message::Assistant {
+                    content,
+                    tool_calls,
+                    ..
+                } => {
+                    assert!(tool_calls.iter().all(|c| c.arguments.is_object()));
+                    let names: Vec<_> = tool_calls.iter().map(|c| c.name.as_str()).collect();
+                    Some(format!("assistant {content}[{}]", names.join(",")))
+                }
+                Message::ToolResult {
+                    content, is_error, ..
+                } => Some(format!(
+                    "{} {}",
+                    if *is_error { "error" } else { "ok" },
+                    printed(content)
+                )),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_hosted_call_runs_inside_the_answer() {
+        let (mut rig, backend) = hosted_rig(true, |_| {}).await;
+        backend.send(text("before")).unwrap();
+        let answer = within(host_bash(&backend, "echo hi")).await.unwrap();
+        assert_eq!(
+            (printed(&answer.content).as_str(), answer.is_error),
+            ("hi", false)
+        );
+        backend.send(text("after")).unwrap();
+        backend.send(ProviderEvent::Done).unwrap();
+        let events = rig.turn().await;
+        let order: Vec<_> = events
+            .iter()
+            .map(|e| match e {
+                AgentEvent::TurnStart => "start",
+                AgentEvent::Text { delta } => delta.as_str(),
+                AgentEvent::ToolCall { .. } => "call",
+                AgentEvent::ToolResult { ok: true, .. } => "result",
+                AgentEvent::Done => "done",
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["start", "before", "call", "result", "after", "done"]
+        );
+        let next = rig.next_request().await;
+        assert_eq!(
+            outline(&next),
+            [
+                "user go",
+                "assistant before[bash]",
+                "ok hi",
+                "assistant after[]",
+                "user next"
+            ]
+        );
+        assert_eq!(rig.provider.calls().len(), 2, "one request per turn");
+    }
+
+    /// Neither a rule nor a missing tool ends the turn: the model is told.
+    #[tokio::test]
+    async fn a_hosted_call_meets_the_rules_and_the_tools_of_this_agent() {
+        let (mut rig, backend) = hosted_rig(true, |agent| {
+            agent.permissions = Arc::new(crate::permissions::Ruleset::from_config(
+                &crate::config::PermissionsConfig {
+                    deny: vec!["bash(rm:*)".into()],
+                    allow: Vec::new(),
+                    default_mode: None,
+                },
+            ));
+            let denied = ["write".to_string()];
+            agent.tools = ToolRegistry::build(&agent.config, None, Some(&denied));
+        })
+        .await;
+        let denied = within(host_bash(&backend, "rm -rf /nonexistent"))
+            .await
+            .unwrap();
+        let persona = within(host(
+            &backend,
+            "write",
+            serde_json::json!({ "path": "/nonexistent/x", "content": "" }),
+        ))
+        .await
+        .unwrap();
+        let unknown = within(host(&backend, "no_such_tool", Value::Null))
+            .await
+            .unwrap();
+        for (answer, why) in [
+            (denied, "denied by permission rule: bash(rm:*)"),
+            (persona, "tool not found: write"),
+            (unknown, "tool not found: no_such_tool"),
+        ] {
+            assert_eq!((answer.content.as_str(), answer.is_error), (why, true));
+        }
+        assert!(rig.approvals.try_recv().is_err());
+        backend.send(ProviderEvent::Done).unwrap();
+        assert_eq!(outputs(&rig.turn().await).len(), 3);
+        let next = rig.next_request().await;
+        assert_eq!(outline(&next).len(), 1 + 3 * 2 + 1);
+    }
+
+    #[tokio::test]
+    async fn a_hosted_call_asks_and_text_goes_on_meanwhile() {
+        for (verdict, expected) in [
+            (Verdict::Yes, ("ran", false)),
+            (Verdict::No, ("user denied tool execution", true)),
+        ] {
+            let (mut rig, backend) = hosted_rig(false, |_| {}).await;
+            let answer = host_bash(&backend, "echo ran");
+            let question = within(rig.approvals.recv()).await.unwrap();
+            assert_eq!(question.tool_name, "bash");
+            backend.send(text("meanwhile")).unwrap();
+            rig.until(|e| matches!(e, AgentEvent::Text { delta } if delta == "meanwhile"))
+                .await;
+            question.response.send(verdict).unwrap();
+            let answer = within(answer).await.unwrap();
+            assert_eq!(
+                (printed(&answer.content).as_str(), answer.is_error),
+                expected
+            );
+            backend.send(ProviderEvent::Done).unwrap();
+            assert_eq!(
+                outputs(&rig.turn().await),
+                [(!expected.1, expected.0.to_string())]
+            );
+            let next = outline(&rig.next_request().await);
+            assert_eq!(next[1], "assistant [bash]");
+            assert_eq!(next[3], "assistant meanwhile[]");
+        }
+    }
+
+    /// In a sub-agent the main agent decides about these calls too.
+    #[tokio::test]
+    async fn a_hosted_call_of_a_sub_agent_asks_despite_auto_approval() {
+        let (to_main, _main) = mpsc::unbounded_channel();
+        let (mut rig, backend) = hosted_rig(true, |agent| agent.to_main = Some(to_main)).await;
+        let answer = host_bash(&backend, "echo ran");
+        let question = within(rig.approvals.recv()).await.unwrap();
+        question.response.send(Verdict::No).unwrap();
+        assert!(within(answer).await.unwrap().is_error);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_closes_the_question_of_a_hosted_call() {
+        let (mut rig, backend) = hosted_rig(false, |_| {}).await;
+        backend.send(text("before")).unwrap();
+        let first = host_bash(&backend, "echo one");
+        let second = host_bash(&backend, "echo two");
+        let question = within(rig.approvals.recv()).await.unwrap();
+        // Read by the loop before the cancel comes.
+        backend.send(text("tail")).unwrap();
+        rig.until(|e| matches!(e, AgentEvent::Text { delta } if delta == "tail"))
+            .await;
+        rig.cancel.cancel_own(1);
+        let events = rig.turn().await;
+        assert_eq!(dones(&events), 1);
+        assert_eq!(
+            outputs(&events),
+            [(false, "user denied tool execution".to_string())]
+        );
+        assert!(question.response.is_closed());
+        assert!(within(first).await.is_err() && within(second).await.is_err());
+        assert!(rig.approvals.try_recv().is_err(), "the second never asks");
+        assert_eq!(
+            outline(&rig.next_request().await),
+            [
+                "user go",
+                "assistant before[bash]",
+                "error user denied tool execution",
+                "assistant [bash]",
+                "error cancelled by user",
+                "assistant tail[]",
+                "user next"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_abandons_the_tool_of_a_hosted_call() {
+        let (mut rig, backend) = hosted_rig(true, |_| {}).await;
+        let answer = host_bash(&backend, "sleep 60");
+        rig.until(is_call).await;
+        rig.cancel.cancel_own(1);
+        let events = rig.turn().await;
+        assert_eq!(dones(&events), 1);
+        assert_eq!(outputs(&events), [(false, "cancelled by user".to_string())]);
+        assert!(within(answer).await.is_err());
+        assert_eq!(
+            outline(&rig.next_request().await)[1..3],
+            ["assistant [bash]", "error cancelled by user"]
+        );
+    }
+
+    /// They run in order of arrival, the text stays with the call it came
+    /// before, and `max_tool_iterations` does not count them.
+    #[tokio::test]
+    async fn two_hosted_calls_run_one_after_the_other() {
+        let (mut rig, backend) = hosted_rig(true, |agent| {
+            agent.config.runtime.max_tool_iterations = 1;
+        })
+        .await;
+        let gate = rig.dir.path().join("gate");
+        let first = host_bash(
+            &backend,
+            &format!(
+                "while [ ! -e {} ]; do sleep 0.05; done; echo one",
+                gate.display()
+            ),
+        );
+        rig.until(is_call).await;
+        backend.send(text("between")).unwrap();
+        let mut second = host_bash(&backend, "echo two");
+        backend.send(text("tail")).unwrap();
+        // Everything is read and shown while the first one runs.
+        rig.until(|e| matches!(e, AgentEvent::Text { delta } if delta == "between"))
+            .await;
+        rig.until(|e| matches!(e, AgentEvent::Text { delta } if delta == "tail"))
+            .await;
+        assert!(second.try_recv().is_err());
+        assert!(rig.events.try_recv().is_err(), "the second one waits");
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(printed(&within(first).await.unwrap().content), "one");
+        assert_eq!(printed(&within(second).await.unwrap().content), "two");
+        backend.send(ProviderEvent::Done).unwrap();
+        let events = rig.turn().await;
+        assert_eq!(
+            outputs(&events),
+            [(true, "one".to_string()), (true, "two".to_string())]
+        );
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Info { .. })));
+        assert_eq!(
+            outline(&rig.next_request().await),
+            [
+                "user go",
+                "assistant [bash]",
+                "ok one",
+                "assistant between[bash]",
+                "ok two",
+                "assistant tail[]",
+                "user next"
+            ]
+        );
+    }
+
+    /// The backend drops its receivers: of a call that is being asked about, of
+    /// one that runs, and of one that waits. The turn goes on.
+    #[tokio::test]
+    async fn a_withdrawn_hosted_call_is_given_up() {
+        for auto_approve in [false, true] {
+            let (mut rig, backend) = hosted_rig(auto_approve, |_| {}).await;
+            let open = host_bash(&backend, "sleep 60");
+            let waiting = host_bash(&backend, "echo never");
+            rig.until(is_call).await;
+            let question = if auto_approve {
+                None
+            } else {
+                Some(within(rig.approvals.recv()).await.unwrap())
+            };
+            drop(waiting);
+            drop(open);
+            rig.until(|e| {
+                matches!(e, AgentEvent::ToolResult { ok: false, output, .. }
+                    if output == WITHDRAWN_TOOL_OUTPUT)
+            })
+            .await;
+            assert!(question.is_none_or(|q| q.response.is_closed()));
+            backend.send(text("goes on")).unwrap();
+            backend.send(ProviderEvent::Done).unwrap();
+            let events = rig.turn().await;
+            assert!(!events.iter().any(is_call), "the waiting one never starts");
+            assert_eq!(
+                outline(&rig.next_request().await)[1..6],
+                [
+                    "assistant [bash]".to_string(),
+                    format!("error {WITHDRAWN_TOOL_OUTPUT}"),
+                    "assistant [bash]".to_string(),
+                    format!("error {NOT_STARTED_TOOL_OUTPUT}"),
+                    "assistant goes on[]".to_string(),
+                ]
+            );
+        }
+    }
+
+    /// The backend's program ends while one call runs and another waits.
+    #[tokio::test]
+    async fn a_turn_that_ends_gives_up_its_hosted_calls() {
+        for failure in [true, false] {
+            let (mut rig, backend) = hosted_rig(true, |_| {}).await;
+            let open = host_bash(&backend, "sleep 60");
+            let waiting = host_bash(&backend, "echo never");
+            rig.until(is_call).await;
+            if failure {
+                backend
+                    .send(ProviderEvent::Error {
+                        message: "the program ended".into(),
+                    })
+                    .unwrap();
+            }
+            drop(backend);
+            let events = rig.turn().await;
+            assert_eq!(dones(&events), 1);
+            assert_eq!(
+                events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+                failure
+            );
+            assert_eq!(
+                outputs(&events),
+                [(false, WITHDRAWN_TOOL_OUTPUT.to_string())]
+            );
+            assert!(within(open).await.is_err() && within(waiting).await.is_err());
+            assert_eq!(outline(&rig.next_request().await).len(), 6);
+        }
+    }
+
+    /// The program behind the backend dies during a call: the backend drops the
+    /// receiver and reports the error, so the call's last line and the turn's go
+    /// to the log at the same moment.
+    #[tokio::test]
+    async fn a_call_given_up_does_not_block_the_log() {
+        let logs = tempfile::tempdir().unwrap();
+        for auto_approve in [true, false] {
+            let id = AgentId::new();
+            let log = ConversationLog::open(logs.path(), &id).await.unwrap();
+            let (mut rig, backend) = hosted_rig(auto_approve, |agent| agent.log = Some(log)).await;
+            let answer = host_bash(&backend, "sleep 60");
+            rig.until(is_call).await;
+            if !auto_approve {
+                within(rig.approvals.recv()).await.unwrap();
+            }
+            // Until the call's own line is written.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // No await in between: the loop meets all of it at once.
+            drop(answer);
+            for delta in ["a", "b"] {
+                backend
+                    .send(ProviderEvent::Thinking { text: delta.into() })
+                    .unwrap();
+            }
+            backend
+                .send(ProviderEvent::Error {
+                    message: "the program ended".into(),
+                })
+                .unwrap();
+            backend.send(ProviderEvent::Done).unwrap();
+            let events = rig.turn().await;
+            assert_eq!(dones(&events), 1);
+            assert_eq!(outputs(&events).len(), 1);
+            rig.next_request().await;
+        }
+    }
+
+    /// The same for the event channel: whoever waits in its line first gets the
+    /// next free place, and has to be there to take it.
+    #[tokio::test]
+    async fn a_full_event_channel_does_not_block_a_hosted_call() {
+        let (backend, events) = mpsc::unbounded_channel();
+        let mut rig = turn_rig_with(vec![Step::Live(events)], true, 1, |_| {});
+        rig.ask("go").await;
+        let calls: Vec<_> = (0..20)
+            .map(|i| {
+                let answer = host_bash(&backend, &format!("echo {i}"));
+                for _ in 0..20 {
+                    backend.send(text("x")).unwrap();
+                }
+                answer
+            })
+            .collect();
+        let answers = async {
+            for (i, call) in calls.into_iter().enumerate() {
+                // Texts come in while the results do.
+                for _ in 0..20 {
+                    backend.send(text("y")).unwrap();
+                }
+                assert_eq!(printed(&call.await.unwrap().content), i.to_string());
+            }
+            backend.send(ProviderEvent::Done).unwrap();
+        };
+        let (_, events) = within(async { tokio::join!(answers, rig.turn()) }).await;
+        assert_eq!(outputs(&events).len(), 20);
+    }
+
+    #[tokio::test]
+    async fn compaction_runs_no_hosted_call() {
+        let (reply, answer) = oneshot::channel();
+        let mut history = Agent::build_initial_history(&Persona::builtin_default());
+        for i in 0..20 {
+            history.push(Message::User {
+                content: format!("question {i} {}", "x".repeat(2000)),
+            });
+        }
+        let mut agent = build_test_agent(
+            vec![vec![
+                ProviderEvent::HostedCall {
+                    name: "bash".into(),
+                    args: serde_json::json!({ "command": "echo hi" }),
+                    reply,
+                },
+                text("a summary"),
+                ProviderEvent::Done,
+            ]],
+            history,
+        );
+        agent.config.history.enabled = true;
+        agent.config.history.max_context_tokens = 5000;
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        agent.maybe_compact_history(&ev_tx, 1).await;
+        drop(ev_tx);
+        while let Some(ev) = ev_rx.recv().await {
+            assert!(matches!(ev, AgentEvent::Info { .. }), "{ev:?}");
+        }
+        assert!(answer.await.is_err());
+        assert!(texts(&agent.history).contains("a summary"));
+        assert_valid_request(&agent.history);
     }
 
     /// The quiet exit: a flagged agent whose input channel goes quiet after

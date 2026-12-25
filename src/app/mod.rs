@@ -338,6 +338,7 @@ pub async fn run(mut config: Config, source: ConfigSource, args: RunArgs) -> Res
         }
     }
 
+    config.start = config::Start::new(stdin_is_tty(), &resolution.persona);
     // Reflect persona-derived model / temperature into Provider settings
     config.apply_persona_overrides(
         resolution.persona.frontmatter.model.as_deref(),
@@ -3886,7 +3887,7 @@ mod tests {
         }
     }
 
-    fn build_state(dir: &Path) -> Arc<ReplState> {
+    pub(super) fn build_state(dir: &Path) -> Arc<ReplState> {
         Arc::new(ReplState {
             id: AgentId::new(),
             ancestors: Vec::new(),

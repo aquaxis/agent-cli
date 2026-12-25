@@ -27,13 +27,20 @@ thinking    = true
 # bin       = "claude"       # executable name (resolved via PATH) or full path
 # model     = "opus"         # --model; omit to use Claude Code's own default
 # mode      = "delegation"   # "delegation" (Claude Code runs its own tools)
-#                            # | "gateway"  (no tools: agent-cli's own cannot
-#                            #               be offered to it either)
+#                            # | "gateway"  (no tools, except those of
+#                            #               agent-cli named in agent_tools)
 # transport = "stream"       # "stream" (token streaming) | "oneshot"
 # session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
 # tools              = ["Bash", "Read"]  # --tools; [] = no tools at all
 # allowed_tools      = ["Bash(git *)"]   # --allowed-tools
 # disallowed_tools   = ["WebFetch"]      # --disallowed-tools
+# agent_tools        = ["send_to", "list_agents", "stop_agent"]
+#                                        # agent-cli's own tools Claude Code may
+#                                        # call; "mcp" = those of [mcp] servers,
+#                                        # "all" = every one, [] = none. This is
+#                                        # the default in the interactive start;
+#                                        # piped input, one-shot, serve, "gateway"
+#                                        # and tools = [] have none by default
 # permission_mode    = "auto"            # --permission-mode
 # turn_timeout_secs  = 900
 # max_budget_usd     = 1.0               # --max-budget-usd
@@ -45,7 +52,8 @@ thinking    = true
 # `codex app-server` child that exchanges JSON in both directions.
 # No API key: it uses whatever authentication Codex itself already has (e.g. a
 # ChatGPT login). Delegation only — codex runs its own tools inside its own
-# sandbox; agent-cli's tools cannot be offered to it.
+# sandbox. The tools of agent-cli named in agent_tools run in agent-cli, outside
+# that sandbox and under [permissions].
 # bin        = "codex"              # executable name (resolved via PATH) or path
 # model      = "gpt-5.1"            # omit to use Codex's own default
 # transport  = "app-server"         # "app-server" (JSON-RPC both ways)
@@ -58,6 +66,13 @@ thinking    = true
 #                                   # | "ephemeral" (sessionless)
 # sandbox           = "workspace-write"  # read-only|workspace-write|danger-full-access
 # add_dir           = []                 # further directories codex may write to
+# agent_tools       = ["send_to", "list_agents", "stop_agent"]
+#                                        # agent-cli's own tools codex may call;
+#                                        # "mcp" = those of [mcp] servers, "all" =
+#                                        # every one, [] = none. This is the
+#                                        # default in the interactive start; piped
+#                                        # input, one-shot and serve have none by
+#                                        # default, "items" and "oneshot" never
 # approval_policy   = "never"            # requests for approval are refused
 # bypass_sandbox_and_approvals = false   # no sandbox and no approvals (dangerous)
 # skip_git_repo_check = true             # false needs "items" or "oneshot"
@@ -262,6 +277,43 @@ pub struct Config {
     pub spawn: SpawnConfig,
     #[serde(default)]
     pub permissions: PermissionsConfig,
+    /// Not from the file, and never written to one.
+    #[serde(skip)]
+    pub start: Start,
+}
+
+/// What the provider has to know of the way this process was started. Whoever
+/// builds a provider for an agent fills it in; the default offers the least.
+#[derive(Debug, Clone, Default)]
+pub struct Start {
+    /// A person sits at the prompt and is asked about the tool calls: the start
+    /// on a terminal and the sub-agents it runs its turns in. False with piped
+    /// input, where the next line would be taken for the answer, and in
+    /// `one-shot`, `serve` and every agent launched by `spawn`, which ask nobody.
+    pub at_prompt: bool,
+    /// The persona's lists.
+    pub allowed_tools: Option<Vec<String>>,
+    pub denied_tools: Option<Vec<String>>,
+}
+
+impl Start {
+    pub fn new(at_prompt: bool, persona: &crate::persona::Persona) -> Self {
+        Self {
+            at_prompt,
+            allowed_tools: persona.frontmatter.allowed_tools.clone(),
+            denied_tools: persona.frontmatter.denied_tools.clone(),
+        }
+    }
+
+    /// The settings of a CLI child backend in this start. Without a person at
+    /// the prompt an `agent_tools` that is not written means `[]`.
+    pub fn cli_entry(&self, entry: Option<&ProviderEntry>) -> ProviderEntry {
+        let mut entry = entry.cloned().unwrap_or_default();
+        if !self.at_prompt {
+            entry.agent_tools.get_or_insert_with(Vec::new);
+        }
+        entry
+    }
 }
 
 /// `[permissions]` — what a tool may be asked to do.
@@ -427,6 +479,17 @@ pub struct ProviderEntry {
     /// claude-cli only: `--disallowed-tools`. `None`/absent => flag omitted.
     #[serde(default)]
     pub disallowed_tools: Option<Vec<String>>,
+    /// CLI child backends only: agent-cli's own tools the program may call, by
+    /// name; `"mcp"` stands for every tool of the `[mcp]` servers, `"all"` for
+    /// every tool. It only narrows: `[tools] enabled`, the persona and `[mcp]`
+    /// decide which tools there are. The calls run in agent-cli, under
+    /// `[permissions]` and its approval. `None`/absent => `send_to`,
+    /// `list_agents` and `stop_agent` in the interactive start, where a person is
+    /// asked about each call. Nothing in every other start ([`Start::at_prompt`]),
+    /// in claude-cli's gateway mode or with `tools = []`, nor in codex-cli's
+    /// `items` and `oneshot`. An empty list offers nothing.
+    #[serde(default)]
+    pub agent_tools: Option<Vec<String>>,
     /// CLI child backends only: limit for the whole turn in seconds. On expiry the
     /// child is killed and the turn ends with an error, leaving the provider
     /// usable for the next turn. `None`/absent => 900.
@@ -2286,6 +2349,7 @@ session            = "ephemeral"
 tools              = ["Bash", "Read"]
 allowed_tools      = ["Bash(git *)"]
 disallowed_tools   = ["WebFetch"]
+agent_tools        = ["send_to", "mcp"]
 permission_mode    = "acceptEdits"
 turn_timeout_secs  = 120
 max_budget_usd     = 0.5
@@ -2302,11 +2366,52 @@ extra_args         = ["--add-dir", "/tmp"]
         assert_eq!(entry.tools.as_ref().unwrap(), &["Bash", "Read"]);
         assert_eq!(entry.allowed_tools.as_ref().unwrap()[0], "Bash(git *)");
         assert_eq!(entry.disallowed_tools.as_ref().unwrap()[0], "WebFetch");
+        assert_eq!(entry.agent_tools.as_ref().unwrap(), &["send_to", "mcp"]);
         assert_eq!(entry.permission_mode.as_deref(), Some("acceptEdits"));
         assert_eq!(entry.turn_timeout_secs, Some(120));
         assert_eq!(entry.max_budget_usd, Some(0.5));
         assert_eq!(entry.system_prompt_mode.as_deref(), Some("replace"));
         assert_eq!(entry.extra_args.as_ref().unwrap()[1], "/tmp");
+    }
+
+    #[test]
+    fn agent_tools_tells_unset_from_empty_and_is_replaced_as_a_whole() {
+        let read = |src: &str| -> Option<Vec<String>> {
+            let cfg: Config = toml::from_str(src).unwrap();
+            cfg.provider.codex_code.unwrap().agent_tools
+        };
+        let head = "[provider]\nkind = \"codex-cli\"\n[provider.codex-cli]\n";
+        assert_eq!(read(head), None);
+        assert_eq!(read(&format!("{head}agent_tools = []")), Some(vec![]));
+
+        let base = toml::from_str(&format!("{head}agent_tools = [\"all\"]")).unwrap();
+        let over = toml::from_str("[provider.codex-cli]\nagent_tools = [\"read\"]").unwrap();
+        let cfg: Config = merge(base, over).try_into().unwrap();
+        let entry = cfg.provider.codex_code.unwrap();
+        assert_eq!(entry.agent_tools.unwrap(), ["read"]);
+    }
+
+    #[test]
+    fn agent_tools_has_a_default_only_with_a_person_at_the_prompt() {
+        let of = |at_prompt, written: Option<Vec<String>>| {
+            let start = Start {
+                at_prompt,
+                ..Start::default()
+            };
+            let entry = ProviderEntry {
+                agent_tools: written,
+                ..ProviderEntry::default()
+            };
+            start.cli_entry(Some(&entry)).agent_tools
+        };
+        let written = Some(vec!["bash".to_string()]);
+        for at_prompt in [true, false] {
+            assert_eq!(of(at_prompt, written.clone()), written);
+            assert_eq!(of(at_prompt, Some(vec![])), Some(vec![]));
+        }
+        assert_eq!(of(true, None), None);
+        assert_eq!(of(false, None), Some(vec![]));
+        assert_eq!(Start::default().cli_entry(None).agent_tools, Some(vec![]));
     }
 
     #[test]

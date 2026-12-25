@@ -67,6 +67,7 @@ src/
 │   ├── mod.rs           ... Provider trait, build()
 │   ├── claude.rs        ... Anthropic Messages (SSE, thinking, tool_use)
 │   ├── claude_code.rs   ... Claude Code CLI as a child process (stream-json in both directions)
+│   ├── hosted.rs        ... agent-cli's own tools for claude-cli / codex-cli: selection, names, wire formats (pure)
 │   ├── codex.rs         ... OpenAI Chat Completions (SSE, function calling; keyless capable)
 │   ├── codex_code.rs    ... Codex CLI as a child process (app-server JSON-RPC; codex exec --json for items / oneshot)
 │   ├── strata alias     ... kind = "strata" → codex provider with Strata defaults (config.rs apply_strata_defaults)
@@ -121,6 +122,7 @@ stdin -> run_input_loop -> mpsc -> Agent loop -> Provider -> ProviderEvent strea
             |                          +-- text_delta -> mpsc -> display task -> stdout
             |                          +-- thinking   -> mpsc -> display task -> stdout
             |                          +-- tool_use   -> approval (3.3) -> ToolRegistry -> ToolOutput
+            |                          +-- hosted call -> the same, while the stream goes on (8.1)
             |                          +-- Done       -> mpsc -> display task -> agent_idle notification -> input loop
             |
             +-- On receiving agent_idle, transitions Pending -> Ready and redraws the next prompt `> `
@@ -483,12 +485,11 @@ puts two things outside agent-cli's control:
 - **Tools.** In the default `delegation` mode Claude Code executes its own
   tools and reports them afterwards, so `ai/claude_code.rs` never converts a
   `tool_use` block into `ProviderEvent::ToolUse` — doing so would make
-  `agent.rs` run the same command a second time. The approval flow of §3.3 is
-  therefore not exercised by this backend. `gateway` mode and `tools = []` pass
+  `agent.rs` run the same command a second time. The approval flow of §3.3 does
+  not apply to them. `gateway` mode and `tools = []` pass
   `--tools "" --strict-mcp-config`, which leaves neither built-in tools nor the
   MCP servers of the user's Claude account and settings; only an `--mcp-config`
-  in `extra_args` still counts. `claude -p` accepts no external tool definitions,
-  so agent-cli's registry cannot be offered either.
+  in `extra_args` and the tools of agent-cli named in `agent_tools` still count.
 - **Process lifetime.** `delegation` + `stream` + `session = "persistent"`
   keeps one resident child for the conversation, fed one JSON line per turn and
   guarded by a per-turn timeout; every other combination spawns one child per
@@ -521,6 +522,35 @@ See [`doc/providers/claude-cli.md`](providers/claude-cli.md).
 `Provider::reset_conversation` is called when the history is cleared, so that
 `/clear` also starts a new conversation in both programs. See
 [`doc/providers/codex-cli.md`](providers/codex-cli.md).
+
+**Tools of agent-cli in both programs (`agent_tools`).** The calls come in over
+the pipes agent-cli already holds. There is no server process, port or socket,
+and no other process can connect.
+
+| | Offered with | Call and answer |
+|---|---|---|
+| `claude-cli` | `--mcp-config` with a server `agent-cli` of the type `sdk`, and the allow rule `mcp__agent-cli__*` | `control_request` with an MCP message on stdout, `control_response` on stdin |
+| `codex-cli` | `dynamicTools` in `thread/start`, namespace `agent_cli` | the server request `item/tool/call` and its answer |
+
+- **Selection.** `ai/hosted.rs` picks the tools that `agent_tools` names from
+  those of the `ToolRegistry`. Without the key the default list applies only in the
+  interactive start, whose sub-agents can pass a question on to the user. A backend passes on only calls of tools it offered;
+  Codex's must also belong to the running thread and turn.
+- **Event.** A call becomes `ProviderEvent::HostedCall { name, args, reply }`.
+  Unlike `ToolUse` it does not end the answer. `process_turn` goes on reading the
+  stream while `run_call`, which both kinds of call share, applies
+  `[permissions]`, asks, runs the tool and logs it. The result goes back through
+  `reply`, exactly once. Hosted calls run one at a time, in the order they came.
+- **Not run.** If the event is ignored, the program gets an error as the answer.
+  If the program withdraws the call or the turn ends, the question closes and a
+  running tool is abandoned.
+- **Time limit.** The clock of the turn stands still while a call is open.
+  `max_tool_iterations` does not count hosted calls.
+- **Conversation.** The tools are fixed when a session or thread starts. Another
+  list starts a new one with the whole conversation, as another system prompt
+  does. The calls and their results are part of agent-cli's own history.
+- **Cancel.** A cancelled `claude-cli` turn takes its child with it, because the
+  rest of its answer would be read as the next turn's.
 
 ### 8.2 Self-update (`update`)
 

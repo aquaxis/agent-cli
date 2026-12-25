@@ -195,6 +195,12 @@ agent-cli list --group team                  # only team members
 agent-cli groups                             # team  2  lead, helper
 ```
 
+With `claude-cli` and `codex-cli`, detached agents need
+`agent_tools = ["send_to", "list_agents", "stop_agent"]` in the section of the
+backend to reach each other through the model; without the key they get no tools of
+agent-cli. The calls then run without a question. See
+[`tools.md`](tools.md#tools-of-agent-cli-in-claude-code-and-codex).
+
 A group is fixed at launch; there is no command to move a running agent between
 groups.
 
@@ -309,7 +315,7 @@ In the REPL, lines starting with `/` are commands; everything else is a normal p
 | `/spawn [name] [provider]` | Create a detached agent peer (see [Detached agents](#detached-agents)) that outlives this session. It is not one of the session's sub-agents, does not count towards `[spawn] max_children` and approves its own tool calls |
 | `/stop <peer>` | Stop a running peer (id or name), including detached agents and sub-agents. A prompt the sub-agent was working on is reported as `[failed]` |
 | `/background`, `/bg` | Nothing to do: on a terminal every prompt already runs in a sub-agent, and with piped input a line is read only when no turn runs. The command says so |
-| `/tools` | List the enabled tools (agent-cli's own registry; not offered to the model under `claude-cli` delegation). In the interactive start these are the tools of the sub-agents: `spawn` is never among them, and the MCP servers are listed by name because each sub-agent connects them itself |
+| `/tools` | List the enabled tools (agent-cli's own; `claude-cli` and `codex-cli` offer only those that `agent_tools` names). In the interactive start these are the tools of the sub-agents: `spawn` is never among them, and the MCP servers are listed by name because each sub-agent connects them itself |
 | `/persona` | Show this agent's persona (role / skills / description / tool restrictions / source path) |
 | `/reload-persona` | Re-resolve and reload the persona file. In the interactive start it waits for the prompts entered before it and then ends the sub-agents; new ones start with the new persona, its tool lists and model included, and get the conversation. With piped input it updates the system prompt only |
 | `/peer <id_or_name>` | Show a peer's persona summary |
@@ -560,15 +566,16 @@ Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websear
 
 The rules and `/auto` of the main agent decide for its sub-agents; see [Approving Tool Calls](#approving-tool-calls).
 
-**Scope.** Approval governs the tools `agent-cli` itself runs. With
-`kind = "claude-cli"` in the default `mode = "delegation"`, the tools are run
-inside Claude Code and reported afterwards, so `auto_approve_tools`,
-`--auto-approve-tools`, `/auto`, and persona allow / deny lists do not gate
-them. Restrict that backend with its own `tools` / `allowed_tools` /
-`disallowed_tools` / `permission_mode` keys instead — see
-[`doc/providers/claude-cli.md`](providers/claude-cli.md). `codex-cli` runs its
-tools inside Codex in the same way; restrict it with `sandbox` / `add_dir` /
-`approval_policy` — see [`doc/providers/codex-cli.md`](providers/codex-cli.md).
+**Scope.** Approval governs the tools `agent-cli` itself runs. With `claude-cli`
+and `codex-cli` these are the ones that `agent_tools` names: when Claude Code or
+Codex calls `send_to`, for example, you are asked as usual. The tools Claude Code
+and Codex have of their own are run inside them and reported afterwards, so
+`auto_approve_tools`, `--auto-approve-tools`, `/auto`, and persona allow / deny
+lists do not gate them. Restrict Claude Code with the `tools` / `allowed_tools` /
+`disallowed_tools` / `permission_mode` keys — see
+[`doc/providers/claude-cli.md`](providers/claude-cli.md) — and Codex with
+`sandbox` / `add_dir` / `approval_policy` — see
+[`doc/providers/codex-cli.md`](providers/codex-cli.md).
 
 ### Suppressing `[thinking]` Output
 
@@ -645,9 +652,21 @@ agent-cli run --provider claude-cli
 ```
 
 In the default `mode = "delegation"` Claude Code runs its own tools inside its
-own process, so agent-cli's tools and its approval prompt are not part of the
-turn; with `mode = "gateway"` it runs without tools. See
-[`doc/providers/claude-cli.md`](providers/claude-cli.md).
+own process, without agent-cli's approval prompt; with `mode = "gateway"` it has
+none. In delegation mode and the interactive start it can also call three tools of
+agent-cli, `send_to`, `list_agents` and `stop_agent`, so that it reaches your other
+agents. Those calls do go through the approval prompt:
+
+```text
+> ask worker how far the tests are
+[tool approval] sub-7f3a-1 send_to {"delivery":"ask","peer":"worker","text":"How far are the tests?"}
+approve? [y/N]:
+```
+
+With piped input, `one-shot`, `serve` and detached agents nothing is offered unless
+you write `agent_tools`. The key also offers more of the tools, or none. It works the same way with
+`codex-cli`. See [`doc/tools.md`](tools.md#tools-of-agent-cli-in-claude-code-and-codex)
+and [`doc/providers/claude-cli.md`](providers/claude-cli.md).
 
 ### 4. Two-process coordination (claude x ollama)
 

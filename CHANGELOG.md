@@ -2,6 +2,24 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.75.0]
+
+### Added
+
+- **Claude Code and Codex can call tools of agent-cli.** With `claude-cli` and `codex-cli` the model can now use `send_to`, `list_agents` and `stop_agent`, and so reach your other agents. This is on by default in the interactive start on a terminal. The new key `agent_tools` in `[provider.claude-cli]` and `[provider.codex-cli]` changes the list: tool names, `"mcp"` for all tools of the `[mcp]` servers, `"all"` for every tool, `[]` for none. It only narrows what `[tools] enabled`, the persona and `[mcp]` provide. **The way back** is `agent_tools = []`: the tools rest on an interface that Codex marks as experimental, and on one of Claude Code that is not fully documented.
+  - **Piped input, `one-shot`, `serve` and detached agents offer nothing unless you write `agent_tools`**, and work as in 0.74.0. A piped script would otherwise lose its next line as the answer to a question, and `serve` and `one-shot` would run the calls without a question. A group of `serve` agents needs the key to reach each other through the model.
+  - agent-cli runs these calls itself, under `[permissions]` and its approval, and shows and logs them like any other tool call. Interactively you are asked at the prompt. If you wrote the key, the next line is the answer with piped input, and `serve` and `one-shot` run what no deny rule stops. The time limit of the turn stands still while a question is open or the tool runs. The tools Claude Code and Codex have of their own stay outside agent-cli's approval, as before.
+  - **These tools run outside Codex's sandbox.** If you name `bash`, `monitor`, `write`, `edit`, `webfetch`, `read`, `glob` or `grep`, a warning at startup says so. With `send_to` a read-only Codex can ask another agent with more rights to act. Interactively you are asked first; a `serve` agent sends without a question, but only if you wrote the key. A deny rule for `send_to` or `agent_tools = []` prevents it.
+  - In the interactive start, too, nothing is offered by default with `mode = "gateway"` or `tools = []` of `claude-cli`. With `mode = "gateway"` and `agent_tools = ["all"]` the model uses only agent-cli's tools. The transports `items` and `oneshot` of `codex-cli` cannot offer any: a list written next to them is an error.
+  - The MCP server name `agent-cli` is now reserved in the `--mcp-config` of `claude-cli`'s `extra_args` wherever tools of agent-cli may be offered. Where an administrator manages the MCP servers of Claude Code, it may refuse to start; the error then names `agent_tools = []`.
+
+### Fixed
+
+- **With piped input, a cancelled `claude-cli` turn no longer leaves the rest of its answer to the next one.** The cancelled turn now ends its Claude Code process, and the next turn starts a new one.
+- **A new Claude Code process gets the whole conversation.** After a lost process or a changed system prompt it got only your earlier prompts, without the replies to them.
+- **With piped input a turn that ended at once could leave agent-cli waiting for ever.** The next line was then never read.
+- **Several messages of one turn are separated by a blank line** with `claude-cli` and `codex-cli`. They ran together.
+
 ## [0.74.0]
 
 ### Changed

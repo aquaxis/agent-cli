@@ -5,6 +5,7 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use crate::config::{Config, ConfigSource};
 use crate::error::{AppError, Result};
@@ -36,6 +37,7 @@ pub mod claude_code;
 pub(crate) mod cli_child;
 pub mod codex;
 pub mod codex_code;
+mod hosted;
 pub mod llamacpp;
 pub mod ollama;
 pub(crate) mod openai_chat;
@@ -114,7 +116,16 @@ pub struct ToolSpec {
     pub schema: serde_json::Value,
 }
 
-#[derive(Debug, Clone)]
+/// What a backend gets back for a [`ProviderEvent::HostedCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedResult {
+    /// The tool's output, or why the call was refused.
+    pub content: String,
+    pub is_error: bool,
+}
+
+/// Not `Clone`: a `HostedCall` carries the only sender of its answer.
+#[derive(Debug)]
 pub enum ProviderEvent {
     Thinking {
         text: String,
@@ -126,6 +137,39 @@ pub enum ProviderEvent {
         id: String,
         name: String,
         args: serde_json::Value,
+    },
+    /// The backend's own agent loop asks for a tool of agent-cli and goes on
+    /// with the same turn once it has the result. Unlike `ToolUse` it does not
+    /// end the answer: the stream stays open.
+    ///
+    /// What a backend can rely on, and what it has to do:
+    /// - `args` is the JSON object the tool's schema describes (`null` counts
+    ///   as `{}`). `name` is the tool's name in agent-cli, not the one the
+    ///   vendor's program uses.
+    /// - Keep the receiver of `reply` and yield the event. The agent loop
+    ///   applies the rules, asks the user if need be, runs the tool and sends
+    ///   exactly one [`HostedResult`]. A refusal, an unknown tool and a tool
+    ///   error arrive as a result with `is_error`.
+    /// - A receiver that ends without a result means **not run**, or given up
+    ///   halfway because the turn is over: the consumer ignores such events
+    ///   (compaction, selftest) or has stopped reading. Answer the vendor's
+    ///   program with an error and do not ask again.
+    /// - The stream is polled all the time, also while the user is being asked
+    ///   and while the tool runs. Go on yielding what arrives, and wait for the
+    ///   receiver next to it, never instead of it. More calls may be yielded
+    ///   meanwhile; they run one at a time in the order they arrived.
+    /// - Time limits are the backend's: a call is open from the moment it is
+    ///   yielded until its receiver resolves, either way. The clock of the turn
+    ///   has to stand still as long as at least one receiver is unresolved.
+    /// - Drop the receiver to withdraw a call: its question is closed, its tool
+    ///   abandoned, and a call still waiting for its turn is not started.
+    /// - Yielding `Done`, or ending the stream, gives up every open call.
+    ///
+    /// A backend that emits this must leave [`Provider::turn_can_move`] false.
+    HostedCall {
+        name: String,
+        args: serde_json::Value,
+        reply: oneshot::Sender<HostedResult>,
     },
     Done,
     Error {
@@ -221,8 +265,8 @@ pub(crate) fn join_system(messages: &[Message]) -> Option<String> {
 
 /// User messages at and after index `sent`, joined with a blank line.
 /// Assistant and tool-result entries are skipped: the CLI backends that use
-/// this (`claude-cli`, `codex-cli`) keep their own session holding them, and
-/// never emit `ToolUse`, so no `ToolResult` can originate there.
+/// this (`claude-cli`, `codex-cli`) keep their own session holding them, the
+/// calls they had agent-cli run (`ProviderEvent::HostedCall`) included.
 pub(crate) fn join_user_since(messages: &[Message], sent: usize) -> String {
     let mut out = String::new();
     for m in messages.iter().skip(sent) {

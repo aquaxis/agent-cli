@@ -58,6 +58,7 @@ pub(super) async fn serve(
         }
     }
 
+    config.start = config::Start::new(is_sub_agent, &resolution.persona);
     config.apply_persona_overrides(
         resolution.persona.frontmatter.model.as_deref(),
         resolution.persona.frontmatter.temperature,
@@ -435,6 +436,7 @@ pub async fn run_oneshot(
         project_persona_path.as_deref(),
     )?;
 
+    config.start = config::Start::new(false, &resolution.persona);
     config.apply_persona_overrides(
         resolution.persona.frontmatter.model.as_deref(),
         resolution.persona.frontmatter.temperature,
