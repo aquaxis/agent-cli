@@ -99,7 +99,6 @@ impl Tool for SpawnTool {
             // fire-and-forget spawn that stands by forever would otherwise
             // leak a process per spawn, and a call can still opt out.
             exit_when_idle: parsed.exit_when_idle.unwrap_or(ctx.spawn_exit_when_idle),
-            await_hand_over: false,
         };
 
         let mut chain = ctx.ancestors.clone();

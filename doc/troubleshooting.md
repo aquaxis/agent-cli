@@ -26,7 +26,7 @@ When using the Anthropic Claude backend, you may see a multi-line message like t
   config     : /home/user/.config/agent-cli/config.toml
   api_key_env: ANTHROPIC_API_KEY (sk-a...nQAA)
   detail     : {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."},...}
-  hint       : Your Anthropic account credit balance is insufficient. Visit https://console.anthropic.com/settings/billing to check/purchase credits, or set a different account's API key in the environment variable referenced by `api_key_env`.
+  hint       : Your Anthropic account credit balance is too low. Check or purchase credits at https://console.anthropic.com/settings/billing, or set a different account's API key in the environment variable pointed to by `api_key_env`.
 ```
 
 - **The direct cause is insufficient account credit** (HTTP 400 + `invalid_request_error` response pattern). API key authentication itself succeeded (an invalid key would return HTTP 401).
@@ -40,7 +40,6 @@ When using the Anthropic Claude backend, you may see a multi-line message like t
 ### Getting `HTTP 429: ...` responses
 
 - Rate limiting. Check whether you're sending a large number of requests in a short time.
-- Increasing `[tools.bash] timeout_ms` can reduce excessive retries during long-running operations.
 
 ### Not sure which config file is being used
 
@@ -69,6 +68,9 @@ Almost always a value coming from the *other* layer.
   occurrence replaces the chain.
 
 ### Getting `toml parse error: duplicate field 'bash' in 'tools'` at startup
+
+Only versions before v0.22.0 stop with this error; later ones load such files
+(see **Update** below).
 
 One configuration key is arriving under **both** of its spellings, and serde
 refuses the table that carries both. Two spellings of one key exist: the legacy
@@ -103,8 +105,8 @@ update` (which does not load it) still runs.
 
 Working as configured — the message names the rule that refused it.
 
-- `/permissions` in the REPL lists the rules in force and the config layers they
-  came from. Rules are read at startup; a change takes a restart.
+- `/permissions` in the REPL lists the config layers and the merged rules; it does
+  not say which file a rule came from. Rules are read at startup; a change takes a restart.
 - A `deny` outranks a matching `allow`, `default_mode`, **and**
   `auto_approve_tools` / `/auto on`. That is deliberate: a deny list a flag can
   switch off is not a deny list. To let the call through, remove or narrow the
@@ -118,10 +120,13 @@ Working as configured — the message names the rule that refused it.
   `_`, so `Bash`, `bash` and `BASH` are the same tool — but a name agent-cli
   does not have (Claude Code's `MultiEdit`, say) matches nothing. That produces
   a startup warning; `/permissions` and `agent-cli doctor` repeat it.
+- **No `*` in the tool name.** `*` and `mcp__*` match no tool, in a `deny` as in
+  an `allow`, and give the same warning. Name each tool, an MCP tool as
+  `mcp__<server>__<tool>`; the name of an MCP tool is not checked.
 - **Check what the tool is gated on.** Each tool has exactly one argument a
   pattern is matched against. `glob` and `grep` are gated on `path`, never on
   their search `pattern`; `webfetch` on the URL's host. `websearch`,
-  `list_agents`, `spawn` and `mcp__*` tools have no gated argument at all, so
+  `list_agents`, `spawn` and the MCP tools have no gated argument at all, so
   only a bare `tool` rule applies — a pattern written against one is reported as
   a warning because it can never match. The table is in
   [`doc/config.md` §12](config.md#12-permissions-allow-and-deny-rules).
@@ -133,7 +138,7 @@ Working as configured — the message names the rule that refused it.
   leaves `!rm` alone; use `[shell] enabled = false` to turn `!` off.
 - **The tools of Claude Code and Codex are out of reach.** With `claude-cli`
   they run inside Claude Code: use that backend's own `permission_mode` /
-  `allowed_tools` / `disallowed_tools`. With `codex-cli` they run inside Codex:
+  `tools` / `allowed_tools` / `disallowed_tools`. With `codex-cli` they run inside Codex:
   use its `sandbox` / `add_dir` / `approval_policy`. The rules do apply to the
   tools of agent-cli that these programs call (`agent_tools`).
 - **A rule is not a sandbox.** Only the leading words of a command are
@@ -155,6 +160,7 @@ per layer, so it should not. If it does:
 
 ### `provider conn : FAIL (...)` in `doctor` output
 
+- `FAIL: …` stands on the line below `[doctor] provider conn   :`.
 - The local server may be down or running on a different port.
 - Verify:
   ```bash
@@ -209,6 +215,7 @@ FAIL: provider error (opencode): HTTP 400 Bad Request
 
 ### Connection refused / `provider conn : FAIL` (local opencode)
 
+- `doctor` prints `FAIL: …` on the line below `[doctor] provider conn   :`.
 - `opencode serve` is not running or is on a different port.
 - Start it, then `curl -s http://127.0.0.1:4096/session` to confirm, and verify
   `base_url`.
@@ -253,6 +260,8 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
 
 ### `Claude Code executable not found` at startup, or `doctor` reports `bin ...: NOT found`
 
+- `agent-cli providers` prints `bin <bin>: NOT found`; `doctor` prints
+  `[doctor] claude binary   : <bin> ... NOT found`.
 - `[provider.claude-cli] bin` (default `claude`) could not be resolved. A value
   containing a path separator is used as-is; anything else is looked up on
   `PATH` and must be executable.
@@ -360,7 +369,7 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
 
 ### Stale sockets / JSON files remaining
 
-- Normally these are cleaned up automatically on process exit. Any of `/quit` / `/exit` / `Ctrl+D` / `Ctrl+C` (SIGINT) / `SIGTERM` triggers `IpcServer` and `RegistryHandle` `Drop` implementations that delete the socket and meta JSON, so leftovers are rare.
+- Normally these are cleaned up automatically on process exit. Any of `/quit` / `/exit` / `Ctrl+D` / `Ctrl+C` (SIGINT) / `SIGTERM` triggers `IpcServer` and `RegistryHandle` `Drop` implementations that delete the socket and meta JSON, so leftovers are rare. This also holds while MCP servers are still connecting, and for `one-shot`.
 - Exception: `SIGKILL` (`kill -9`) or an OS force-kill during a panic may leave remnants.
 - Running `agent-cli list` automatically cleans up stale entries (missing PID or missing socket).
 - Manual cleanup:
@@ -395,8 +404,8 @@ after the one before it ends. The diagnostic ladder, read from the top:
   `tool_call` that has no matching `tool_result`. Cancelling the turn
   (`Esc`, `Ctrl-C`, or `/cancel`) now denies the parked call and unwinds
   the turn, freeing the queue.
-- **Shutting down** — once a shutdown begins, prompts are answered with
-  `[error] agent is stopping` instead of being acked into a dying queue.
+- **Shutting down** — once a shutdown begins, prompts are refused with
+  `agent is stopping; message not accepted` instead of being acked into a dying queue.
 - **Skipped by a stale cancellation** — the peer's log shows a
   `peer_prompt` record followed by
   `Error: prompt received while stopping; not processed` with no
@@ -407,7 +416,8 @@ after the one before it ends. The diagnostic ladder, read from the top:
   and only a manually typed prompt cleared it. Since this fix the skip
   gate is the session's genuine stopping state, so a cancelled turn
   cannot strand the queue — if you still see skips, the session really is
-  stopping (check the front-door `[error] agent is stopping` answer).
+  stopping (check the front-door `agent is stopping; message not
+  accepted` answer).
 - **Parked behind a full idle-notification channel** — the peer's log shows
   a `peer_prompt` record and nothing after it: no new turn, no skip, no
   error, and the sender saw the delivery succeed. The culprit was
@@ -508,12 +518,12 @@ for OSC 52, the prerequisites below.
 ### Next prompt doesn't appear after a response / response mixes with previous prompt
 
 - T-505 implemented prompt synchronization (`PromptState::Pending → Ready`), which ensures the next prompt is not drawn until the response completes (`AgentEvent::Done`).
-- If symptoms persist, verify that the mechanism that always emits `Done` even on `provider.complete_stream` failure (in `agent.rs`) is working. On errors, the sequence is: error message → `Done` → new prompt.
+- If symptoms persist, verify that the mechanism that always emits `Done` even on `provider.complete_stream` failure (in `agent/turn.rs`) is working. On errors, the sequence is: error message → `Done` → new prompt.
 
 ### Approval `y` being consumed as the next user input (old bug)
 
-- T-506 replaced direct `std::io::stdin` reads with the approval channel (`mpsc::Sender<ApprovalRequest>` + `oneshot::Sender<bool>`). This bug no longer occurs in the current version.
-- The approval screen shows `[tool approval] <tool> <args>` and `approve? [y/N]:`. Only `y` / `yes` is accepted as approval; anything else (blank input, other words) counts as denial.
+- T-506 replaced direct `std::io::stdin` reads with the approval channel (`mpsc::Sender<ApprovalRequest>` + `oneshot::Sender<Verdict>`). This bug no longer occurs in the current version.
+- The approval screen shows `[tool approval] <tool> <args>` and `approve? [y/N]:`. Only `y` / `yes` is accepted as approval; any other word counts as denial. A blank line is a denial with piped input; in the interactive start it does nothing, and the question stays.
 
 ### Tired of approving every time
 
@@ -522,7 +532,7 @@ for OSC 52, the prerequisites below.
 
 ### Screen filled with `[thinking]` output (especially with `glm-5.3-flash:cloud`)
 
-Long-reasoning models like `glm-5.3-flash:cloud` emit large amounts of thinking tokens before the response body. agent-cli renders these as `[thinking] <text>` lines, which can fill the terminal and make the actual response hard to see.
+Long-reasoning models like `glm-5.3-flash:cloud` emit large amounts of thinking tokens before the response body. With piped input agent-cli renders these as `[thinking] <text>` lines (the interactive start shows none), which can fill the output and make the actual response hard to see.
 
 Workaround: change `[ui] show_thinking` in `~/.config/agent-cli/config.toml` and restart `agent-cli`.
 
@@ -532,18 +542,18 @@ Workaround: change `[ui] show_thinking` in `~/.config/agent-cli/config.toml` and
 | `"collapsed"` (default) | Truncate each delta to "first 80 chars + `...`" on one line | You want to see that thinking happened but don't need details |
 | `"expanded"` | Full text (previous behavior) | Debugging or you want the full reasoning trace |
 
-Changes require `agent-cli` restart (runtime toggling is not supported). See [`doc/config.md` §8](config.md#8-ui-display-mode) for implementation details, and `src/app/indicator.rs::display_event` / `src/config.rs::ShowThinkingMode` for the code.
+Changes require `agent-cli` restart (runtime toggling is not supported). See [`doc/config.md` §8](config.md#8-ui-display-mode) for implementation details, and `src/app/indicator.rs::display_event` / `src/config/sections.rs::ShowThinkingMode` for the code.
 
 ### When `[info] max tool-use iterations reached` appears
 
 | Item | Description |
 |------|-------------|
-| Type | `AgentEvent::Info` (informational; not an error) |
+| Type | `AgentEvent::Info`; in the interactive start the prompt counts as failed |
 | Trigger | The AI cycles through `tool_use → tool result → tool_use → ...` for a single user input and reaches the `[runtime] max_tool_iterations` cap (default 24) |
-| What happens next | The turn ends with `Done`; the next user prompt `> ` is redrawn |
-| Impact | Not written to error logs or monitoring alerts (`[info]` channel, not `[error]`). Conversation history is preserved |
+| What happens next | With piped input the turn ends with `Done` and the next line is read. In the interactive start the prompt ends as `[failed]` with `max tool-use iterations reached`, and what the model had written follows. `one-shot` prints it as an error on stderr and exits 1 |
+| Impact | With piped input it is an `[info]` line, not an `[error]`. In the interactive start it is reported as `[failed]` and written to the conversation log as an error. The conversation is preserved |
 
-Meaning: The AI kept calling tools iteratively without reaching a conclusion. This is a guard mechanism (`agent.rs::process_turn` applies `self.config.runtime.max_tool_iterations.max(1)`) to prevent infinite loops.
+Meaning: The AI kept calling tools iteratively without reaching a conclusion. This is a guard mechanism (`agent/turn.rs::process_turn` applies `self.config.runtime.max_tool_iterations.max(1)`) to prevent infinite loops.
 
 User-side workarounds (in recommended order):
 
@@ -553,23 +563,26 @@ User-side workarounds (in recommended order):
 4. **Reset the conversation**: Run `/clear` to wipe history and retry with a fresh instruction.
 5. **Raise `[runtime] max_tool_iterations`**: Edit the config file to increase the cap (default 24, min 1, max `u32::MAX = 4,294,967,295`). For multi-step orchestrators, try 32/48; for long autonomous runs, 64-256. Changes take effect on `agent-cli` restart. See [`doc/config.md`](config.md) section `[runtime]` for details.
 
+### When an answer is cut off or refused
+
+- **`the answer was cut off …`** — the answer reached the output limit or filled the context window. Raise `max_tokens`, use `/clear`, or ask for less at once. The prompt counts as failed, and what the model had written is shown. If the answer has complete tool calls, they run and the prompt goes on; a call cut in half does not run.
+- **`refusal: …`** / **`content_filter: …`** — the service declined the request, and no tool call of the answer runs. Use `/clear`, then put it differently; the service may go on refusing while the prompt is in the conversation.
+
 ### Cancelling a running turn
 
-Press `Esc` (or `Ctrl+C`) while the agent is streaming a response or running a tool: `[info] cancelled by user` is printed and the prompt comes back immediately. At the **tool-approval prompt** press `Esc`, which denies the pending tool and stops the turn — `Ctrl+C` keeps its ordinary exit meaning there and quits agent-cli on an empty line. `/cancel` sends the same signal, which is the way to stop a turn that a peer prompt started while your prompt is idle. If a `!` command runs beside the turn, the first `Esc` (or `/cancel`) stops that command and the next one the turn.
+Press `Esc` (or `Ctrl+C`), or enter `/cancel`, while a sub-agent works on your prompt. The order in which prompts are cancelled and the messages are in "Cancelling while a sub-agent works" below. At the **tool-approval prompt** `Esc` or `Ctrl+C` denies the tool and cancels the prompt of the sub-agent that asked. If a `!` command is running, the first `Esc` stops that command and the next one cancels a prompt. With piped input there are no keys; there `/cancel` stops a turn that a peer prompt started.
 
 What cancelling does — and does not — do:
 
 | Item | Behaviour |
 |------|-----------|
-| The prompt | Returns at once; it never waits for the model or the tool. The next prompt is accepted straight away |
+| The prompt | Stays free; it never waits for the model or the tool. The next prompt is accepted straight away |
 | Remaining output | The cancelled turn's remaining output is discarded, so it cannot print over the new prompt |
 | Queued lines | Dropped, with a notice giving the count (`[info] 2 queued lines dropped (still in the input history)`). `↑` brings each back |
 | Conversation history | Preserved. The partial answer stays, and any tool call left without a result is recorded as `cancelled by user`, so the next prompt is a valid request (no provider `HTTP 400`) |
-| A process the tool already spawned | **Not killed.** A `bash` command that was already running keeps running until it finishes or hits the tool's own `timeout_ms` (`[tools.bash] timeout_ms`). Its output is discarded |
-| Approval prompt | `Esc` there denies the pending tool and cancels the turn. `Ctrl+C` keeps its usual meaning (clear the line; exit on an empty line) |
+| A process the tool already spawned | Ended: a running `bash` or `monitor` command gets `SIGTERM` with everything it started, and `SIGKILL` 0.3 s later. What it has changed stays; its output is discarded. For what is not found see [`bash`](tools.md#bash) |
+| Approval prompt | `Esc` or `Ctrl+C` there denies the tool and cancels the prompt of the sub-agent that asked |
 | An idle prompt | Unchanged: `Esc` leaves history browsing or clears the line, and `Ctrl+C` on an empty line exits |
-
-If a long shell command must be stoppable, give it a shorter `timeout_ms` in the tool call, or lower `[tools.bash] timeout_ms`.
 
 ### How do I see what a sub-agent is doing / its status row is missing
 
@@ -616,33 +629,21 @@ The failed prompt is not retried; the next prompt works as usual.
 
 ### Cancelling while a sub-agent works
 
-In the two-level start `Esc` (as well as `Ctrl+C` and `/cancel`) first drops your waiting prompts, then cancels your latest running one; each further press cancels the next. At the approval prompt `Esc` denies the tool and cancels the prompt of the sub-agent that asked. `[info] cancelling <sub-agent>` is printed at once; the prompt is reported `[info] <sub-agent>: cancelled by user · …` when it has stopped. A sub-agent that does not stop within 10 s is reported cancelled anyway and its process is ended (`[info] <sub-agent> did not stop within 10 s; ending its process. What it was doing may have taken effect`); it then has 2 s to end before it is killed. Cancelling does not retry the prompt. See [Cancelling](usage.md#cancelling) in [`doc/usage.md`](usage.md).
+In the two-level start `Esc` (as well as `Ctrl+C` and `/cancel`) first drops your waiting prompts, then cancels your latest running one; each further press cancels the next. At the approval prompt `Esc` or `Ctrl+C` denies the tool and cancels the prompt of the sub-agent that asked. `[info] cancelling <sub-agent>` is printed at once; the prompt is reported `[info] <sub-agent>: cancelled by user · …` when it has stopped. A sub-agent that does not stop within 10 s is reported cancelled anyway and its process is ended (`[info] <sub-agent> did not stop within 10 s; ending its process. What it was doing may have taken effect`); it then has 2 s to end before it is killed. Cancelling does not retry the prompt. See [Cancelling](usage.md#cancelling) in [`doc/usage.md`](usage.md).
 
 Details:
 
 - A waiting `/clear` or `/reload-persona` is dropped with the prompts; the lines stay in the input history. `↑` brings each back.
 - `/cancel` with nothing running or waiting says `[info] nothing to cancel`.
-- A command `bash` or `monitor` already started is not stopped and may take effect; see "Cancelling a running turn" below.
+- A command `bash` or `monitor` runs is ended, but what it did until then stays; see "Cancelling a running turn" above.
 
 ### `/background` does not move the turn
 
-| Message | Meaning |
-|---------|---------|
-| `nothing to hand over: no turn is running` | Only a running turn can be moved; a `!` command cannot |
-| `the running turn was started by another agent …` | That agent waits for the answer from this session |
-| `[background] no sub-agent: …` | The sub-agent did not start (for example, it did not register within 5 s). The turn is not affected |
-| `… did not take the work (…); the turn goes on here` | The sub-agent refused the hand-over or could not be reached. It is stopped |
-| `… did not confirm the work (…); stopping it first` | It is unknown whether the sub-agent has the work, so it is ended before the turn goes on. This can take up to half a minute; `Esc` cancels the turn meanwhile |
-
-A tool that is running is never interrupted: the move waits until it has finished. The conversation of the sub-agent is in its own log, `<log_dir>/<agent-id>/<timestamp>.jsonl` (`[runtime] log_dir`, default `~/.local/share/agent-cli/logs`).
-
-### A turn moved with `/background` never reports back
-
-If the sub-agent fails or is ended before it reports, the session that started it is not told: the status row disappears and no result arrives. Look in the sub-agent's conversation log (path above; the agent id is in the `moved to the sub-agent …` line) for what happened, then enter the request again.
+In the interactive start there is nothing to move. The only answer is `[background] prompts already run in sub-agents; the prompt is free`. Enter the next prompt; it runs beside the others. With piped input, or on a terminal without raw mode, a line is read only when no turn runs; the answer there is `[background] nothing to hand over: no turn is running`.
 
 ### The spinner / elapsed time is missing, or looks wrong
 
-While a turn runs, an interactive REPL shows the line being executed and, beneath it, a spinner with the elapsed time, ending as `✔ <elapsed>` (`✗ <elapsed>` after an error).
+The interactive start draws no spinner; it shows a row for each working sub-agent (see "How do I see what a sub-agent is doing / its status row is missing" above). The spinner appears only on a terminal that cannot be switched to raw mode. While a turn runs there, the REPL shows the line being executed and, beneath it, a spinner with the elapsed time, ending as `✔ <elapsed>` (`✗ <elapsed>` after an error).
 
 | Symptom | Cause / remedy |
 |------|------|
@@ -651,8 +652,7 @@ While a turn runs, an interactive REPL shows the line being executed and, beneat
 | `[tool-call]` lines look truncated | Also expected while the indicator is on: the call is cut to one terminal row with `…` so the spinner stays directly beneath it. Set `[ui] show_progress = false` to get the full arguments back |
 | The spinner or `✔` shows as `?` / boxes | The terminal font has no braille or check-mark glyphs. The layout is unaffected; set `[ui] show_progress = false` if the substitutes are distracting |
 | A stray row is left behind after resizing | Resizing mid-turn can leave one row of a previously drawn indicator on screen. It is cosmetic and disappears with the next full turn |
-| Dragging to select text does nothing | Mouse reporting is on so the wheel scrollback and the clickable reasoning block work. Hold **Shift** while dragging (the usual terminal override), or set `[ui] mouse_scroll = false` — see "The mouse wheel does not scroll, or the mouse behaves oddly" below. With the wheel scrollback off, reporting is limited to a running turn, and `[ui] show_thinking = "hidden"` / `[ui] show_progress = false` then leave it off entirely |
-| Clicking the reasoning block does not expand it | The click must land on the block itself (the spinner row or the reasoning rows below it). If the terminal does not answer cursor-position queries, the click is taken at face value instead, so it may toggle from anywhere |
+| Dragging to select text does nothing | Mouse reporting is on so the wheel scrollback works. Hold **Shift** while dragging (the usual terminal override), or set `[ui] mouse_scroll = false` — see "The mouse wheel does not scroll, or the mouse behaves oddly" below |
 | A tool result ends in `… +N more lines` | Expected while the indicator is on: the on-screen copy is cut to five rows so it cannot push the spinner off the screen. The model still receives the whole result, and the full text is in the conversation log (`[runtime] log_dir`). `[ui] show_progress = false` prints it in full |
 | Reasoning disappears when the turn ends | Expected: the block belongs to the running turn. The full reasoning is written to the conversation log; set `[ui] show_progress = false` to get the old inline `[thinking]` output in the scrollback instead |
 
@@ -663,7 +663,7 @@ A child hands a result back with `send_to` and `delivery="report"` (see [`doc/to
 | Symptom | Cause / remedy |
 |------|------|
 | The parent shows `[info] peer report from … : N characters` and nothing else | Working as intended: a report is added to the conversation and costs no turn. Ask the parent about it and the answer uses it |
-| The report arrived while the parent was running another turn | Nothing is lost: peer messages are queued in arrival order and processed when the current turn ends — a report is then added to the conversation, a prompt opens the next turn. Cancelling the turn does not discard what is queued behind it |
+| The report arrived while the parent was running another turn | Nothing is lost: the report is added to the conversation before the turn's next request to the model, or after the turn; with `claude-cli` and `codex-cli` always after it, and in an interactive start it reaches the model with the next prompt. A prompt opens the next turn. Cancelling the turn does not discard what is queued behind it |
 | The parent answered the report instead of only recording it | It was sent as a prompt. Either `delivery` was omitted (the default is `"prompt"`), or the peer is an older agent-cli — in that case the tool result says `does not support report delivery`, and the text was delivered as a prompt so that it still arrived |
 | `unknown delivery "…"` | Use `"prompt"`, `"report"` or `"ask"`. The difference is whether the peer spends a turn, so an unrecognised value is refused rather than guessed |
 | A child never reported | Nothing makes a child report automatically — the parent's prompt has to ask for it. Check with `agent-cli list` that the child is still running, and remember it processes one message at a time, so it will not report until its current task ends |
@@ -699,8 +699,6 @@ An agent manages its own peers with the `spawn`, `list_agents` and `stop_agent` 
 | `[shell] timed out after 120000 ms` | The command outran `[shell] timeout_ms` and the whole job was killed. Raise the setting, or run long jobs in another terminal |
 | The model does not seem to know the output | `[shell] context = false` keeps commands to yourself. With it on, the output is added to the conversation and is used from the **next** question onwards; `/clear` discards it like any other message |
 | The model got only part of a long output | `[shell] max_output_kb` bounds the copy the model receives, keeping the end of the output. The screen still showed everything, and the full text is in the conversation log |
-| `[shell] a command is still running (Esc stops it)` | Only one `!` command runs at a time. The line stays typed: press `Enter` again once the first has ended, or stop that one with `Esc` |
-| A prompt submitted during a turn does not start when the turn ends | A `!` command started during the turn is still running. Queued lines wait for it; `Esc` stops it |
 | A command survived after agent-cli was killed | `Esc`, the timeout, `/quit`, `Ctrl+D` and a `SIGTERM` shutdown all stop the job. A `SIGKILL`, or closing the terminal window outright, leaves no chance to clean up |
 
 ### The mouse wheel does not scroll, or the mouse behaves oddly
@@ -767,6 +765,7 @@ The REPL colour-codes its output (see [`doc/usage.md`](usage.md), "Colours on Sc
 
 ### `tool_result ERR: spawn error: ...`
 
+- The line reads `[tool-result <mark>] bash: spawn error: ...`.
 - `bash` was not found or is not executable. `agent-cli doctor` also detects this in its bash check.
 - This application only supports Linux.
 
@@ -777,24 +776,24 @@ For detailed troubleshooting, see [`doc/personas.md`](personas.md) section 11 "T
 ### `persona file not found: ...` at startup
 
 - The path specified via `--persona` or `[runtime] persona_file` does not exist.
-- The default path (`<agents_dir>/<name>.md`) silently falls back to the built-in default if the file is missing.
+- The default path (`<agents_dir>/<name>.md`) silently falls back to the project-local `.agent-cli/persona.md` and then to the built-in default if the file is missing.
 
 ### `role` is required error
 
-- The YAML frontmatter at the top of the persona file is missing `role: ...` or has an empty value.
+- The YAML frontmatter at the top of the persona file has an empty `role`: ``persona error: `role` is required in persona frontmatter``. If the key is missing, the message is ``persona error: invalid YAML frontmatter: missing field `role` ``.
 - See the example in `example/agents/coder.md`.
 
 ### `/reload-persona` doesn't seem to take effect
 
 - Did you edit the persona file? Check the path with `/persona`'s `source` line.
 - The system prompt changes in the next response after reload.
-- Note that `allowed_tools` / `denied_tools` / `model` / `temperature` changes currently require a restart; only the system prompt is updated immediately.
+- In the interactive start the sub-agents end and new ones take over the whole file, `allowed_tools` / `denied_tools` / `model` / `temperature` included. With piped input only the system prompt is updated; the rest requires a restart.
 
 ## Config File Issues
 
 ### `error: config file not found: ...`
 
-- An explicit path specified via `--config` or `AGENT_CLI_CONFIG` must exist; it will not be auto-generated.
+- Every explicit path specified via `--config` or `AGENT_CLI_CONFIG` must exist; it will not be auto-generated.
 - A project-local `./.agent-cli/config.toml` is used only when it already exists; it is never auto-generated (its absence falls through to the default path).
 - The default path (`~/.config/agent-cli/config.toml`) is auto-generated on first run.
 
@@ -851,7 +850,7 @@ For detailed troubleshooting, see [`doc/personas.md`](personas.md) section 11 "T
 
 `agent-cli mcp list` and `agent-cli doctor` show each configured server's status;
 start there. MCP is a **client** feature: agent-cli connects to servers declared
-in `[[mcp.servers]]` over **stdio**. See [`doc/config.md`](config.md) `[mcp]`.
+in `[[mcp.servers]]` over **stdio** or **HTTP**. See [`doc/config.md`](config.md) `[mcp]`.
 
 ### An MCP server is skipped at startup / shows ERROR
 

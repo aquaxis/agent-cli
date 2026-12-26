@@ -10,14 +10,14 @@ agent-cli [--config <path>] <subcommand>
 
 | Option | Description |
 |--------|-------------|
-| `--config <path>` | Config file to use. The `AGENT_CLI_CONFIG` environment variable is also accepted. When neither is set, a project-local `./.agent-cli/config.toml` (if it exists) takes precedence over the default `~/.config/agent-cli/config.toml`. See [`doc/config.md`](config.md) §1 |
+| `--config <path>` | Config file to use. The `AGENT_CLI_CONFIG` environment variable is also accepted. When neither is set, `~/.config/agent-cli/config.toml` is read and a project-local `./.agent-cli/config.toml` (if it exists) is laid over it key by key. `--config` can be repeated. See [`doc/config.md`](config.md) §1 |
 
 ### Subcommands
 
 | Form | Purpose |
 |------|---------|
 | `agent-cli run [...]` | Start the REPL (default). On a terminal, sub-agents answer the prompts; see [Main agent and sub-agents](#main-agent-and-sub-agents) |
-| `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, no IPC server, no registry entry (`--quiet` prints only the answer text) |
+| `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, no IPC server. It has a registry entry while it runs, but `list` does not show it and other agents cannot send to it. `--quiet` prints only the answer text; only errors, and warnings about an answer that was cut off, go to stderr. Exits 1 after an error, at the iteration limit, or if the last answer was cut off or refused (what there is of it is printed), 130 after `SIGINT`, 143 after `SIGTERM`. Tool calls run without a question; only a `[permissions]` deny rule stops them |
 | `agent-cli spawn [...]` | Create a **detached** agent that does not depend on this process: it runs headless in its own session, self-registers as a peer, and outlives the launcher. Accepts the same options as `run`. See [Detached agents](#detached-agents) |
 | `agent-cli stop <peer>` | Stop a running peer (id or name) by requesting a graceful shutdown; falls back to `SIGTERM` if the socket is unreachable |
 | `agent-cli serve [...]` | Run headless (register + serve peers over IPC, no REPL). This is the target `spawn` launches; running it directly gives a foreground headless agent |
@@ -26,7 +26,7 @@ agent-cli [--config <path>] <subcommand>
 | `agent-cli send <peer> <text>` | Send a prompt to a peer and exit (does not wait for a response) |
 | `agent-cli ask <peer> <text> [--timeout <secs>]` | Send a prompt to a peer, wait for its AI response, print it, and exit (default timeout 120 seconds) |
 | `agent-cli providers` | Show available backend status |
-| `agent-cli doctor` | Sanity-check config / API keys / connectivity / registry / bash |
+| `agent-cli doctor` | Sanity-check config, permissions, clipboard route, MCP servers, API key or CLI binary, registry and log directories, `bash`, and the connection to the provider, which it tries with a short request |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild agent-cli from `main` (or `--ref`) via `cargo`. See [Updating](#updating) |
 | `agent-cli selftest [--provider <name>]` | Run smoke test |
 | `agent-cli config show` | Print current configuration |
@@ -82,7 +82,8 @@ agent-cli stop worker                    # ask it to shut down cleanly
 From inside a REPL the same is available as `/spawn [name] [provider]` and
 `/stop <peer>`. Such an agent is not one of the [sub-agents](#main-agent-and-sub-agents)
 that answer your prompts: it approves its own tool calls and keeps running when
-you leave.
+you leave. It ends by itself once it has done the work it was given; `agent-cli
+spawn` without `--exit-when-idle` starts one that stays.
 
 ### Distributing work to child agents
 
@@ -128,8 +129,9 @@ The last clause matters: without it the agent tends to collect with
 parent's log is one `peer_context` entry per result and **no answer between
 them**; ask for the summary once they have arrived.
 
-Reports pile up rather than wake the parent: they are read on its next turn,
-normally your next prompt. For an unattended run, have each child send its
+Reports pile up rather than wake the parent: an idle one reads them on its next
+turn, normally your next prompt. A working one sees them before its next request to
+the model; in an interactive start they always wait for your next prompt. For an unattended run, have each child send its
 report and then a one-line doorbell prompt (`delivery="prompt"`, the text
 saying just `report sent`) — the doorbell's forced turn finds the report
 already in the parent's conversation and the parent acts on it immediately.
@@ -312,7 +314,7 @@ In the REPL, lines starting with `/` are commands; everything else is a normal p
 |---------|---------|
 | `/list` | List peers (id, name, provider, model, role) |
 | `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer. A peer that does not take the message is reported as `[error] <id> refused: …`; a sub-agent of an interactive session refuses everything but its main agent's prompts |
-| `/spawn [name] [provider]` | Create a detached agent peer (see [Detached agents](#detached-agents)) that outlives this session. It is not one of the session's sub-agents, does not count towards `[spawn] max_children` and approves its own tool calls |
+| `/spawn [name] [provider]` | Create a detached agent peer (see [Detached agents](#detached-agents)) that outlives this session and ends by itself once its work is done. It is not one of the session's sub-agents, does not count towards `[spawn] max_children` and approves its own tool calls |
 | `/stop <peer>` | Stop a running peer (id or name), including detached agents and sub-agents. A prompt the sub-agent was working on is reported as `[failed]` |
 | `/background`, `/bg` | Nothing to do: on a terminal every prompt already runs in a sub-agent, and with piped input a line is read only when no turn runs. The command says so |
 | `/tools` | List the enabled tools (agent-cli's own; `claude-cli` and `codex-cli` offer only those that `agent_tools` names). In the interactive start these are the tools of the sub-agents: `spawn` is never among them, and the MCP servers are listed by name because each sub-agent connects them itself |
@@ -323,7 +325,7 @@ In the REPL, lines starting with `/` are commands; everything else is a normal p
 | `/clear`, `/reset` | Forget the conversation; the persona is kept. See [Resetting Conversation History](#resetting-conversation-history-clear) |
 | `/cancel` | Same as `Esc` while sub-agents work: drop the waiting prompts and cancel the latest running one |
 | `/auto [on\|off\|status]` | Toggle tool-approval skip at runtime, for running sub-agents too. No argument or `status` shows the current value. Does **not** override a `[permissions]` deny rule |
-| `/permissions` | Show the `[permissions]` rules in force, which config layer each came from, the effective `default_mode`, and any warnings |
+| `/permissions` | Show the config files in force, the merged `[permissions]` rules, the effective `default_mode`, and any warnings |
 | `/commands` | List custom slash commands with their first line and file path |
 | `/reload-commands` | Re-scan the custom commands directory without restarting |
 | `/help` | Show command list |
@@ -417,7 +419,7 @@ approve? [y/N]:
 
 The line you are typing stays. `[info] cancelling <sub-agent>` is printed at once, and the prompt is reported as cancelled when the sub-agent has stopped. If that takes longer than 10 seconds, it is reported as cancelled and the sub-agent's process is ended. After a cancel the sub-agent is used again, except with `claude-cli`, `codex-cli` and a local `opencode` server, where a new one takes its place.
 
-A command that `bash` or `monitor` has already started, or that Codex runs with `codex-cli`, is not stopped by any of this: it can go on after the cancel and still change files.
+A command that `bash` or `monitor` runs is ended with everything it started; what it has changed by then stays. A command that Codex runs with `codex-cli` is not stopped by any of this: it can go on after the cancel and still change files.
 
 #### Side Effects to Know
 
@@ -451,7 +453,7 @@ On an interactive terminal the output is colour-coded, so the parts you wrote, t
 | `[tool approval]`, `approve? [y/N]:` | yellow, bold |
 | The command hint above the prompt | dark yellow |
 | `/history` entries | dim |
-| `agent-cli ready` banner | magenta, bold |
+| The startup logo | magenta, bold |
 | The startup rows under it (`id`, `name`, `provider`, …) | not coloured |
 
 Only the ANSI 16 colours are used and only as foreground colours, so your terminal's own palette decides the exact shades and the scheme works on light and dark backgrounds alike.
@@ -496,7 +498,7 @@ Turn the mouse wheel up and the session log scrolls behind the prompt: the promp
 Press the left mouse button over the session log and drag: the range is highlighted as you go, and on release it is copied to the clipboard. It works in the live view and while you are scrolled back, and a line reads out as the line it is — not as the rows your terminal happened to wrap it into.
 
 - **What you get is plain text.** Colours are stripped, the wrapping is undone, and nothing but the characters you dragged over reaches the clipboard. A selection spanning several lines pastes as several lines. What is copied is exactly what was highlighted when you released.
-- **A short line tells you what happened**: `[clip] copied 3 lines (214 bytes) to the clipboard via osc52`. A click that selects nothing says so and copies nothing.
+- **A short line tells you what happened**: `[clip] copied 3 lines (214 bytes) to the clipboard via osc52`. A click that selects nothing prints nothing and copies nothing.
 - **How it reaches the clipboard.** By default agent-cli writes it to your terminal with the OSC 52 escape sequence, so it lands on the clipboard of the machine you are *looking at* — which is what you want over SSH or from inside a container. Inside tmux both the bare and the passthrough-wrapped form are written, because tmux forwards each under a different setting (`set-clipboard on`, `allow-passthrough on`); under the stock defaults neither is forwarded. `agent-cli doctor` reports both.
 - **If your terminal ignores OSC 52**, set `[ui] copy_command` to a clipboard command and the text is piped to it instead: `copy_command = "wl-copy"`, or `"xclip -selection clipboard"`. See [`doc/troubleshooting.md`](troubleshooting.md).
 - **Limits.** The escape sequence has a size ceiling, so a selection over ~74 KB is refused rather than half-copied; a `copy_command` has no such limit. Only what the transcript still holds can be selected (`[ui] scrollback_lines`), and the prompt line itself is not part of the log.
@@ -554,7 +556,7 @@ Focus: $ARGUMENTS
 
 ### Skipping Tool Approval
 
-Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websearch, webfetch) request y/N approval by default. There are three ways to skip approval (any combination works):
+Every tool call, MCP tools included, requests y/N approval by default. There are three ways to skip approval (any combination works):
 
 | Method | Example | When it takes effect |
 |--------|---------|---------------------|
@@ -606,6 +608,7 @@ Unknown values (e.g. `"verbose"`) fall back to `"collapsed"`. Changes take effec
 | `[info] <sub-agent> has ended; …` | An idle sub-agent ended, by `/stop` for example. Nothing is lost: the next one gets the conversation |
 | `[info] approval request withdrawn` | The call that was asked about is no longer wanted |
 | `[info] peer prompt received from …` | Another agent sent a prompt; a sub-agent takes it |
+| `[info] <sub-agent>: [provider.…] …: the answer was cut off …` | An answer reached a limit; its complete tool calls run and the prompt goes on |
 
 With piped input the agent of the process reports for itself, for example:
 
@@ -613,9 +616,9 @@ With piped input the agent of the process reports for itself, for example:
 |---------|---------|
 | `[info] system prompt updated` | `/reload-persona` replaced the system prompt |
 | `[info] conversation history cleared (N message(s) removed; persona retained)` | `/clear` / `/reset` |
-| `[info] max tool-use iterations reached` | The tool_use iteration count reached `[runtime] max_tool_iterations` (default 24). In the interactive start this ends the prompt as `[failed]` |
+| `[info] max tool-use iterations reached` | The tool_use iteration count reached `[runtime] max_tool_iterations` (default 24). In the interactive start this ends the prompt as `[failed]`. `one-shot` prints it as an error on stderr and exits 1. |
 
-`max tool-use iterations reached` is a guard mechanism that activates when the AI keeps cycling through `tool_use → tool result → tool_use → ...` without reaching a conclusion (`agent.rs::process_turn` applies `self.config.runtime.max_tool_iterations.max(1)`). The cap is configurable (default 24, min 1, max `u32::MAX`). For meaning and workarounds, see `doc/troubleshooting.md` "When `[info] max tool-use iterations reached` appears"; for tuning the value, see `doc/config.md` section `[runtime]`.
+`max tool-use iterations reached` is a guard mechanism that activates when the AI keeps cycling through `tool_use → tool result → tool_use → ...` without reaching a conclusion (`agent/turn.rs::process_turn` applies `self.config.runtime.max_tool_iterations.max(1)`). The cap is configurable (default 24, min 1, max `u32::MAX`). For meaning and workarounds, see `doc/troubleshooting.md` "When `[info] max tool-use iterations reached` appears"; for tuning the value, see `doc/config.md` section `[runtime]`.
 
 ## Use Cases
 
@@ -688,8 +691,8 @@ From terminal A:
 
 ```text
 > /list
-agent-01HX...    alice    claude    claude-opus-5-5    general assistant
-agent-01HY...    bob      ollama    glm-5.3-flash:cloud      general assistant
+agent-01HX...    alice    claude    claude-opus-5-5    General-purpose assistant
+agent-01HY...    bob      ollama    glm-5.3-flash:cloud      General-purpose assistant
 
 > /send bob "Give me a one-line review from B's perspective"
 delivered to agent-01HY...
@@ -705,7 +708,7 @@ reported to agent-01HY... (added to its conversation; it runs no turn and sends 
 
 > /send alice --ask "what did the review conclude?"
 [send] asked agent-01HX... (waiting for the reply, up to 120s)
-[peer reply] the review concluded that the fix is sufficient
+[peer reply] agent-01HX...: the review concluded that the fix is sufficient
 ```
 
 `--ask` waits on its own task, so your prompt keeps accepting keys while the answer is on its way; if the peer stops first the failure says so (`peer <peer> stopped before replying (...)`), and the 120 s bound matches the tool's.

@@ -22,7 +22,7 @@ use crate::id::AgentId;
 use crate::ipc::TurnOutcome;
 
 /// Raised with every change an end of another version would misunderstand.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// From the main agent to its sub-agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +56,8 @@ pub enum ToMain {
         tool: String,
         args: Value,
     },
+    /// An answer was cut off, and the job goes on with the calls in it.
+    CutOff { message: String },
     /// The last message of a job. `text` is what the model wrote, whatever the
     /// outcome.
     Done {
@@ -190,6 +192,9 @@ mod tests {
                 job: 1,
                 tool: "bash".into(),
                 args: json!({"command": "ls\n", "n": [1, 2.5, null]}),
+            },
+            ToMain::CutOff {
+                message: "at the limit".into(),
             },
             done(TurnOutcome::Answered),
             done(TurnOutcome::Failed {

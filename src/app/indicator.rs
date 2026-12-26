@@ -253,6 +253,7 @@ pub(super) fn event_ends_at_line_start(
         AgentEvent::ToolCall { .. }
         | AgentEvent::ToolResult { .. }
         | AgentEvent::Info { .. }
+        | AgentEvent::CutOff { .. }
         | AgentEvent::Done
         | AgentEvent::Error { .. } => true,
     }
@@ -876,7 +877,7 @@ pub(super) fn display_event(
                 &format!("\n{}", style_rows(&state.theme, Role::Failure, &line)),
             );
         }
-        AgentEvent::Info { message } => {
+        AgentEvent::Info { message } | AgentEvent::CutOff { message } => {
             let line = format!("[info] {message}");
             stream_eprintln(rm, &style_rows(&state.theme, Role::Info, &line));
         }

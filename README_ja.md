@@ -16,7 +16,7 @@
 - ペルソナファイル（YAML フロントマター + Markdown 本文）でロール、スキル、ツールの許可/拒否リスト、モデル、temperature を定義します。
 - ツール呼び出し単位の権限ルール — `config.toml` の `[permissions]` に `tool(pattern)` 形式の `deny` / `allow` を書けるので、「git は可、`rm -rf ~` は不可」を y/N プロンプトに毎回答える代わりに設定として残せます。`deny` は `--auto-approve-tools` や `/auto on` より優先されるため、ヘッドレスな `serve` エージェントに対しても効く唯一のゲートになります。有効なルールは `/permissions` で確認できます。これはミスに対するガードレールであって、サンドボックスではありません。
 - 設定ファイルの階層化 — `~/.config/agent-cli/config.toml` を土台として `./.agent-cli/config.toml` がキー単位で上書きするので、プロジェクト側のファイルは設定を置き換えるのではなく絞り込みます。`--config` は複数指定可能でチェーン全体を置き換え、デタッチしたエージェントは全層を引き継ぎます。
-- 組み込みツール: `bash` / `read` / `write` / `send_to` / `edit` / `glob` / `grep` / `monitor` / `websearch` / `webfetch`。承認モードは実行中に `/auto on` で切り替えられます。
+- 組み込みツール: `bash` / `read` / `write` / `send_to` / `edit` / `glob` / `grep` / `monitor` / `websearch` / `webfetch` / `list_agents` / `stop_agent`、および明示的に有効化した場合のみの `spawn`。承認モードは実行中に `/auto on` で切り替えられます。
 - カスタムスラッシュコマンド — `.agent-cli/commands/` に Markdown ファイルを置くだけで `/<name>` として使えます。`$ARGUMENTS` / `$1`…`$N` / `@file` の展開と、前方一致による自動実行に対応します。
 - プロンプトの行編集 — `↑` / `↓` での履歴参照、`Ctrl+A` / `Ctrl+E`、`Esc` でのクリア、`/` コマンド入力中の候補表示（プロンプトの 1 行上）、`Tab` によるコマンド補完。
 - `Esc` による実行中プロンプトの停止 — 待機中のプロンプトを破棄し、最後に入力した実行中のプロンプトを取り消します。もう一度押すと次のプロンプトを取り消します。入力中の行は残り、会話もそのまま続けられます。
@@ -27,7 +27,7 @@
 - マウスホイールでのスクロールバック — ホイールを回すと、**プロンプト行はその位置に表示したまま**これまでのログを上下にスクロールします。入力中の文字とカーソルはそのまま残り、編集も続けられます。サブエージェントの作業中も同じくスクロールできます。スクロール中の最下行は**文字と背景を反転させた `Message below`（下にメッセージがあります）** を表示し、その間に届いた回答は元の表示に戻ったときに表示されます。最下部まで戻すか `Esc` で元の表示に戻ります。`Esc` での復帰時にはプロンプトが必ず再表示されます。キーボードの操作は変更していません（`↑` / `↓` は従来どおり入力履歴の移動です）。`[ui] mouse_scroll` と `[ui] scrollback_lines` で制御できます。
 - マウスでの選択とコピー — **ログ上をドラッグ**すると選択範囲がその場でハイライトされ、ボタンを離すとクリップボードにコピーされます。色は取り除かれ、端末による折り返しも元に戻るため、折り返された 1 行は 1 行のまま貼り付けられます。ライブ表示でもスクロールバック中でも、**サブエージェントの作業中でも**使えます。コピーされるのは離した時点でハイライトされていた範囲です。転送には OSC 52 を使うので、SSH 越しでも「いま見ている端末」のクリップボードに入ります。`[ui] copy_command` を設定すれば `wl-copy` / `xclip` などへパイプでき、`[ui] mouse_select = false` で無効化できます。
 - 配色付きの表示 — プロンプトとツール名はシアン、引数はグレー、ツール結果は暗めの黄、回答の見出しと起動バナーはマゼンタ、失敗とエラーは赤、承認プロンプトは黄で表示します。スクロール中の最下行に表示される `Message below` マーカーのみ、文字と背景を反転させる反転表示を使います。回答本文は最も長く読む部分なので着色しません。色は端末に接続されたストリームにのみ出力し、`NO_COLOR` を尊重します。`[ui] color` で常時有効化・無効化もできます。
-- スクリプトから利用可能 — `agent-cli run` に質問をパイプで流し込む、あるいは稼働中のエージェントに `agent-cli ask <peer> <text>` で問い合わせて応答だけを標準出力で受け取れます。`agent-cli one-shot "<prompt>"` は 1 つのプロンプトに答えて終了します（REPL なし、ピア登録なし）。スクリプトは 1 回の起動で必ず 1 つの回答を得られます（`--quiet` で回答本文のみを出力）。
+- スクリプトから利用可能 — `agent-cli run` に質問をパイプで流し込む、あるいは稼働中のエージェントに `agent-cli ask <peer> <text>` で問い合わせて応答だけを標準出力で受け取れます。`agent-cli one-shot "<prompt>"` は 1 つのプロンプトに答えて終了します（REPL なし、他のエージェントからは利用不可）。スクリプトは 1 回の起動で必ず 1 つの回答を得られます（`--quiet` で回答本文のみを出力。エラーは標準エラー出力）。
 - 回答と通知はプロンプトの上に表示され、プロンプトは入力中の内容とともに再描画されます。
 - 確実なシャットダウン — `/quit`、`/exit`、`Ctrl+D`、`Ctrl+C`、`SIGTERM` のいずれでも終了し、IPC ソケットとレジストリのメタデータを自動的に後始末します。実行中の作業がなければ約 1 秒以内です。作業中のサブエージェントには停止のために 1 秒の猶予があり、その後は強制的に終了されます。
 - `agent-cli doctor` による自己診断と、`agent-cli selftest` による 5 段階のスモークテスト（Provider OK / bash ツール / IPC / 子プロセス登録 / 子プロセスの AI 応答）。
@@ -41,14 +41,14 @@
 
 | kind | API | デフォルトモデル |
 |------|-----|--------------|
-| claude | Anthropic Claude (Messages, SSE) | `claude-opus-5-5` |
+| claude | Anthropic Claude (Messages, SSE) | `claude-opus-4-7` |
 | claude-cli | ローカルの Claude Code CLI を子プロセスとして駆動（API キー不要） | Claude Code 自身のデフォルト |
-| codex | OpenAI Chat Completions (SSE) | `gpt-5.6-terra` |
+| codex | OpenAI Chat Completions (SSE) | `gpt-4.1` |
 | codex-cli | ローカルの Codex CLI を子プロセスとして駆動（API キー不要） | Codex 自身のデフォルト |
 | strata | OpenAI Chat Completions (SSE、キーレスのローカルエンジン) | `strata` |
-| ollama | Ollama `/api/chat` (NDJSON) | `glm-5.3-flash:cloud` |
-| opencode | OpenCode — デュアルモード（下記参照） | `claude-sonnet-5-5` |
-| opencode-go | OpenCode Go クラウド（自動設定ショートカット） | `minimax-m3.1-flash` |
+| ollama | Ollama `/api/chat` (NDJSON) | `glm-5.1:cloud` |
+| opencode | OpenCode — デュアルモード（下記参照） | `claude-sonnet-4-5` |
+| opencode-go | OpenCode Go クラウド（自動設定ショートカット） | `qwen3.8-max` |
 | llama.cpp | OpenAI 互換 `/v1/chat/completions` (SSE) | `default` |
 
 `opencode` は API キーの有無でモードを選択します:
@@ -68,7 +68,7 @@
 **`opencode-go`** は、Go 固有のデフォルト値が自動設定される OpenCode の便利なエイリアスです。
 `kind = "opencode-go"` と `api_key_env` だけを設定すれば、`base_url`
 （`https://opencode.ai/zen/go/v1`）、`api`（`"openai"`）、`model`
-（`minimax-m3.1-flash`）が自動的に埋められます。Go エンドポイントはオープンウェイトの
+（`qwen3.8-max`）が自動的に埋められます。Go エンドポイントはオープンウェイトの
 モデルのみを提供します（`claude-*` は `.../zen/v1` 側）。提供中の ID は
 `GET {base_url}/models` で確認できます。`[provider.opencode]`
 で個別に上書きすることもできます。下記の設定例を参照してください。
@@ -152,7 +152,7 @@ sandbox   = "workspace-write"  # Codex 自身のデフォルトは read-only
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
 | ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（トークン差分。`items` はメッセージ単位、`oneshot` は非対応） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
 | ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行。`agent_tools` のツールは agent-cli が実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行（`agent_tools` のツールは agent-cli が実行） | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
-| 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✗ | ✗ |
+| 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✓ クラウド（モデル依存）/ ✗ ローカル | ✗ |
 
 `opencode-go` の機能は `opencode`（クラウドモード）と同じです。設定のショートカットであり、別のバックエンドではありません。
 
@@ -231,12 +231,14 @@ agent-cli ask bob "現在の設計上のリスクをまとめて"
 
 設定ファイルは TOML です。解決順序:
 
-1. `--config <path>`（明示指定）
+1. `--config <path>`（明示指定、複数指定可）
 2. `AGENT_CLI_CONFIG` 環境変数
 3. プロジェクトローカル `./.agent-cli/config.toml`（存在する場合のみ使用）
 4. デフォルト `~/.config/agent-cli/config.toml`
 
-明示指定したパスは存在している必要があります（自動生成しません）。カレントディレクトリに `.agent-cli/config.toml` があれば自動的に使用されます（自動生成はされず、親ディレクトリは辿らずカレントディレクトリのみを確認します）。デフォルトパスは初回起動時に適切なテンプレートを自動生成します。全セクションにコメントを付けた雛形として [`example/config.example.toml`](example/config.example.toml) も利用できます。
+1 または 2 を指定すると、ほかはすべて置き換えられます。どちらもなければ 4 を土台とし、3 をキー単位で上書きします。
+
+明示指定したパスは存在している必要があります（自動生成しません）。カレントディレクトリに `.agent-cli/config.toml` があれば自動的に使用されます（自動生成はされず、親ディレクトリは辿らずカレントディレクトリのみを確認します）。デフォルトパスは初回起動時に適切なテンプレートを自動生成します。全セクションにコメントを付けた雛形として [`example/config.example.toml`](example/config.example.toml) も利用できます。この雛形は組み込みの既定値と異なり、`auto_approve_tools` と `spawn` ツールを有効にしているため、ツールは確認なしで実行されます。
 
 `[provider] kind` でアクティブなバックエンドを選択します。埋める必要があるのはそのバックエンドの `[provider.*]` テーブルだけですが、複数のテーブルを 1 つのファイルに残しておき、`kind`（または `--provider`）で切り替えることもできます。
 
@@ -253,6 +255,7 @@ api_key_env  = "ANTHROPIC_API_KEY"  # シークレットを保持する環境変
 model        = "claude-opus-5-5"
 base_url     = "https://api.anthropic.com"   # 通常はそのまま
 thinking     = true                          # 思考ブロックを有効化
+# max_tokens   = 32000                        # 1 回の回答の最大出力トークン数
 # prompt_cache = true                         # オプトイン: Anthropic プロンプトキャッシュ
 ```
 
@@ -379,7 +382,7 @@ keep_recent_turns  = 6
 | `agent-cli spawn [...]` | 起動元より長く生きるデタッチドなヘッドレスピアを作成（`run` と同じオプション） |
 | `agent-cli stop <peer>` | 稼働中のピア（id または名前）を停止。IPC 経由の穏当なシャットダウン、失敗時は `SIGTERM` にフォールバック |
 | `agent-cli serve [...]` | ヘッドレス実行（登録 + ピアへの応答のみ、REPL なし）。`spawn` が起動する対象 |
-| `agent-cli one-shot <prompt>` | 1 つのプロンプトを最後まで実行し、回答を表示して終了。REPL なし、ピア登録なし（`--quiet` で回答のみ） |
+| `agent-cli one-shot <prompt>` | 1 つのプロンプトを最後まで実行し、回答を表示して終了。REPL なし、他のエージェントからは利用不可（`--quiet` で回答のみ） |
 | `agent-cli list [--group <id>]` | 稼働中のピアを一覧表示（`GROUP` 列付き。`--group` で 1 グループに絞り込み） |
 | `agent-cli groups` | 稼働中のグループを検出して一覧表示（メンバー数付き） |
 | `agent-cli send <peer> <text>` | ピアにワンショットのプロンプトを送信（応答は待ちません） |
@@ -399,7 +402,7 @@ keep_recent_turns  = 6
 |---------|---------|
 | `/list` | 稼働中のピアを一覧表示 |
 | `/send [--report&#124;--ask] <peer> <text>` | ピアに送信: プロンプト（既定）、ターンなしで会話に追加されるレポート、回答を待つ ask。ピアが拒否した場合はその旨を表示 |
-| `/spawn [name] [provider]` | このセッションより長く生きるデタッチドなピアを作成。ツールを自動承認し、このセッションのサブエージェントには含まれない |
+| `/spawn [name] [provider]` | このセッションより長く生きるデタッチドなピアを作成。作業が終わると自動的に終了する。ツールを自動承認し、このセッションのサブエージェントには含まれない |
 | `/stop <peer>` | 稼働中のピア（id または名前）を停止。デタッチドエージェントとサブエージェントも対象 |
 | `/background`, `/bg` | 現在は不要: プロンプトはすでにサブエージェントで実行される |
 | `/tools` | 有効なツールと、各サブエージェントが接続する MCP サーバーを一覧表示 |
@@ -410,7 +413,7 @@ keep_recent_turns  = 6
 | `/clear`, `/reset` | 先に入力したプロンプトの完了後に会話を消去し、サブエージェントを終了（ペルソナは保持） |
 | `/cancel` | 待機中のプロンプトを破棄し、最後に入力した実行中のプロンプトを取り消す（`Esc` と同じ） |
 | `/auto [on\|off\|status]` | 実行中にツール承認スキップを切り替え。作業中のサブエージェントにも適用 |
-| `/permissions` | 有効な `[permissions]` ルール、各ルールの設定レイヤー、実効 `default_mode`、警告を表示 |
+| `/permissions` | 有効な設定ファイル、統合後の `[permissions]` ルール、実効 `default_mode`、警告を表示 |
 | `/commands` | カスタムスラッシュコマンドを一覧表示（名前 / 先頭行 / ファイルパス） |
 | `/reload-commands` | カスタムコマンドのディレクトリを再スキャン |
 | `/help` | ヘルプを表示 |
@@ -445,7 +448,7 @@ keep_recent_turns  = 6
   上書きすることがあります。`[spawn] max_children = 1` にすると、プロンプトは
   1 つずつ順に実行されます。また、サブエージェントが増えるとモデルの呼び出しと
   MCP 接続も増えます。
-- `bash` が開始したコマンドは、取り消した後も動き続けることがあります。
+- 取り消すと、`bash` が実行中のコマンドも終了します。それまでの変更は元に戻りません。
 - セッションを終了すると、サブエージェントも終了します。
 
 パイプ入力、`one-shot`、`serve`、`spawn` で作成したエージェントはサブエージェントを
@@ -541,7 +544,7 @@ agent-cli mcp list   # 各サーバーへ接続してツールを一覧表示
 
 ### ツール承認のスキップ
 
-ツール呼び出し（bash, read, write, send_to, monitor, edit, glob, grep, websearch, webfetch）はデフォルトで y/N の承認を求めます。承認をスキップする方法は 3 つあります:
+ツール呼び出しは、MCP のツールも含めてすべて、デフォルトで y/N の承認を求めます。承認をスキップする方法は 3 つあります:
 
 | 方法 | 例 |
 |--------|---------|
@@ -549,7 +552,7 @@ agent-cli mcp list   # 各サーバーへ接続してツールを一覧表示
 | CLI フラグ | `agent-cli run --auto-approve-tools` |
 | REPL コマンド | `/auto on`（`/auto off` で承認モードに戻る、`/auto status` で現在値を表示） |
 
-承認モードでは、各ツール要求が `[tool approval] <tool> <args>` と `approve? [y/N]:` を表示します。対話式の起動では、ツール名の前に要求元のサブエージェントの名前が付きます。受理されるのは `y` / `yes` のみで、それ以外は拒否として扱われます。入力中の文字が回答として扱われないよう、確認はキー入力が 700 ミリ秒途切れてから表示されます。要求に含まれる制御文字や不可視文字は `\u{…}` と表示されます。
+承認モードでは、各ツール要求が `[tool approval] <tool> <args>` と `approve? [y/N]:` を表示します。対話式の起動では、ツール名の前に要求元のサブエージェントの名前が付きます。受理されるのは `y` / `yes` のみで、それ以外は拒否として扱われます（対話式の起動では、空行の `Enter` は何もしません）。入力中の文字が回答として扱われないよう、確認はキー入力が 700 ミリ秒途切れてから表示されます。要求に含まれる制御文字や不可視文字は `\u{…}` と表示されます。
 
 これは `agent-cli` 自身が実行するツールに対する仕組みで、Claude Code や Codex が
 呼び出した場合（`agent_tools`）にも適用されます。この 2 つのプログラムが持つツールは
@@ -631,7 +634,7 @@ show_thinking = "hidden"     # 完全に抑制
 
 このメッセージは、AI が毎ラウンド `tool_use` 要求を出し続け、最終的なテキスト回答を生成しないままターンごとの反復上限に達したときに表示されます。暴走ループに対するガードです。
 
-- 対話式の起動では、そのプロンプトが `[failed]` として、`max tool-use iterations reached` とそれまでにモデルが書いた内容とともに報告されます。パイプ入力では `[info]` 行として表示されます。
+- 対話式の起動では、そのプロンプトが `[failed]` として、`max tool-use iterations reached` とそれまでにモデルが書いた内容とともに報告されます。パイプ入力では `[info]` 行として表示されます。`one-shot` では標準エラー出力にエラーを表示し、終了コード 1 で終了します。
 - 会話は保持されるので、次のプロンプトで作業を続けられます。
 - **設定で変更できる？** はい。`~/.config/agent-cli/config.toml` の `[runtime] max_tool_iterations` を編集して `agent-cli` を再起動してください（デフォルト `24`）。
 - **「無制限」にできる？** 厳密に不可（暴走による課金 / GPU / 標準出力を防ぐため、真の無制限モードは意図的に提供していません）。型は `u32` なので実用上の最大は `u32::MAX = 4,294,967,295`（実質的に無制限）です。

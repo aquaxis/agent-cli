@@ -48,11 +48,13 @@ kind = "opencode"
 base_url    = "https://opencode.ai/zen/go/v1"
 api         = "openai"
 api_key_env = "OPENCODE_API_KEY"
-model       = "minimax-m3.1-flash"
+model       = "qwen3.8-max"
 ```
 
 You can still override individual defaults by setting them explicitly in
-`[provider.opencode]`. Using `kind = "opencode-go"` also works with
+`[provider.opencode]`. The local values of the generated config file
+(`base_url = "http://127.0.0.1:4096"`, `model = "claude-sonnet-4-5"`) do not count
+as set here, since neither works with the Go endpoint. Using `kind = "opencode-go"` also works with
 `--provider opencode-go` on the command line.
 
 **The Go catalogue is open-weight models only.** No `claude-*` id is served on
@@ -136,13 +138,31 @@ OpenAI-compatible "go" endpoint: same but `api = "openai"` (or omit) →
 endpoint actually serves (check `{base_url}/models`); an unknown model returns
 a `ModelError`.
 
+With `api = "anthropic"`, `max_tokens` in `[provider.opencode]` is the most output
+tokens of one answer (default 32000; 4096 for Claude models before 3.7). Set it if
+the model allows less. With `api = "openai"` the key is not sent.
+
+An answer that was cut off at a limit is reported with a message that begins with
+`[provider.opencode] max_tokens:` (`api = "anthropic"`) or
+`[provider.opencode] length:` (`api = "openai"`). The message is not part of the
+answer. The prompt then counts as failed, and `one-shot` exits 1. A tool call cut in
+half is not run; complete ones run, and the turn goes on. An answer that the
+service refuses or withholds is an error (`refusal:` or `content_filter:`), and none
+of its tool calls run.
+
+With `api = "anthropic"` a configured `temperature` is not sent to Claude 4.7 and
+later, which refuse it; a warning in the log output says so.
+
+agent-cli does not ask for thinking on this wire. If a model thinks by itself, its
+thinking blocks are sent back with its tool calls while the turn runs tools.
+
 ## Supported Features
 
 | Feature | Support | Notes |
 |---------|---------|-------|
 | Streaming | ✓ | Cloud: SSE. Local: synchronous reply surfaced as an event stream |
-| Tool use | ✓ cloud / ✗ local | Cloud forwards tool specs (OpenAI format). Local v1 does not forward tool specs (OpenCode session-API tool schema unconfirmed) |
-| Thinking | ✗ | Neither mode streams a separate reasoning channel |
+| Tool use | ✓ cloud / ✗ local | Cloud forwards tool specs in the format of `api`. Local v1 does not forward tool specs (OpenCode session-API tool schema unconfirmed) |
+| Thinking | ✓ cloud (model-dependent) / ✗ local | Cloud: for models that send `reasoning_content`, or thinking blocks with `api = "anthropic"` |
 | Persistent session | ✓ (opt-in, local only) | `persistent_session = true`; see below |
 
 ## Persistent Session (opt-in, local mode only)
@@ -159,7 +179,8 @@ agent-cli instead creates one session, caches its `session_id`, and on each
 turn sends only the **new** user/tool turns (the server retains prior context).
 The session is recreated when the conversation history is cleared (`/clear`) or
 the system prompt changes; a stale-session server error (404/400/410) triggers
-one transparent recreate + resend. Ignored in cloud mode. See
+one transparent recreate + resend. A new session is given the whole conversation
+agent-cli holds, so nothing is lost with the old one. Ignored in cloud mode. See
 [`doc/config.md`](../config.md) §11.2.
 
 ## Verification

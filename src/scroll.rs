@@ -5,7 +5,7 @@
 //! agent-cli prints into the terminal's own scrollback and never redraws what
 //! it has written, so scrolling the log while the prompt stays put needs the
 //! application to keep its own copy of its output. Every REPL message already
-//! passes through the four `raw_*` writers in `app.rs`; they tee into the
+//! passes through the four `raw_*` writers in `app/output.rs`; they tee into the
 //! [`Transcript`] installed here, and nothing else in the tree has to know it
 //! exists.
 //!

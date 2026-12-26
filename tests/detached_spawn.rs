@@ -683,74 +683,117 @@ fn an_exit_when_idle_peer_leaves_by_itself_after_its_work() {
     );
 }
 
-/// A sub-agent started for a hand-over (`/background`) has nobody to stop it
-/// when its parent disappears before giving it the work: it ends by itself.
-/// Once it has work it goes on without the parent.
+/// `agent-cli` with a home, a runtime directory and a working directory of its
+/// own, so that no configuration but the test's own is found.
+fn isolated(home: &Path, args: &[&str]) -> std::process::Output {
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    Command::new(bin())
+        .args(args)
+        .current_dir(work)
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("AGENT_CLI_CONFIG")
+        .env_remove("OPENCODE_API_KEY")
+        .output()
+        .expect("run agent-cli")
+}
+
+/// A deny rule in a file that is not found would be missing without a word.
 #[test]
-fn a_sub_agent_waiting_for_a_hand_over_ends_with_its_parent() {
+fn a_named_config_file_that_is_missing_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
-    let (cfg_path, registry_dir) = write_config(tmp.path());
-    let out = Command::new(bin())
-        .arg("--config")
-        .arg(&cfg_path)
-        .args(["spawn", "--name", "ho-parent"])
-        .output()
-        .expect("run spawn");
-    assert!(out.status.success(), "spawn failed");
-    let parent = find_entry(&registry_dir, "ho-parent").expect("registered");
-    let pid_of = |entry: &serde_json::Value| entry.get("pid").and_then(|p| p.as_u64()).unwrap();
-    let parent_id = parent.get("id").and_then(|i| i.as_str()).unwrap();
+    let (present, _) = write_config(tmp.path());
+    let missing = tmp.path().join("missing.toml");
+    let (present, missing) = (present.to_str().unwrap(), missing.to_str().unwrap());
+    let args = ["--config", present, "--config", missing, "config", "show"];
+    let out = isolated(tmp.path(), &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains(missing), "{err}");
+    let alone = isolated(tmp.path(), &["--config", present, "config", "show"]);
+    assert!(alone.status.success());
+}
 
-    let start = |name: &str| {
-        let child = Command::new(bin())
-            .arg("--config")
-            .arg(&cfg_path)
-            .args(["--await-hand-over", "serve", "--name", name])
-            .env("AGENT_CLI_ANCESTORS", parent_id)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("run serve");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while find_entry(&registry_dir, name).is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        (child, find_entry(&registry_dir, name).expect("registered"))
+/// The files of the default chain were not named by anyone: without the one of
+/// the user a project file is enough, for a detached agent as well.
+#[test]
+fn a_detached_child_starts_without_a_user_level_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (written, registry_dir) = write_config(tmp.path());
+    let project = tmp.path().join("work/.agent-cli");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::rename(written, project.join("config.toml")).unwrap();
+
+    let out = isolated(tmp.path(), &["spawn", "--name", "project-child"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let entry = find_entry(&registry_dir, "project-child").expect("registered");
+    let pid = entry["pid"].as_u64().unwrap();
+    let stopped = isolated(tmp.path(), &["stop", "project-child"]);
+    assert!(stopped.status.success());
+    wait_until_gone(pid);
+    // What is absent is still shown as such.
+    let shown = isolated(tmp.path(), &["config", "path"]);
+    assert_eq!(String::from_utf8_lossy(&shown.stdout).lines().count(), 2);
+}
+
+#[test]
+fn the_configured_opencode_backends_are_listed_as_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let list = |section: &str| {
+        let path = tmp.path().join("c.toml");
+        std::fs::write(&path, format!("[provider]\nkind = \"ollama\"\n{section}")).unwrap();
+        let path = path.to_str().unwrap();
+        let out = isolated(tmp.path(), &["--config", path, "providers"]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        ["opencode", "opencode-go"].map(|kind| {
+            let line = text
+                .lines()
+                .find(|l| l.split_whitespace().nth(1) == Some(kind))
+                .unwrap();
+            line.split_whitespace()
+                .skip(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
     };
-    let (mut waiting, _) = start("ho-waiting");
-    let (mut working, entry) = start("ho-working");
-
-    let socket = entry.get("socket").and_then(|s| s.as_str()).unwrap();
-    let payload = format!(
-        r#"{{"kind":"prompt","from":"{parent_id}","from_name":"ho-parent","text":"go on","reply_to":null}}"#
+    assert_eq!(list(""), ["no config", "no config"]);
+    assert_eq!(
+        list("[provider.opencode]\nmodel = \"m\"\n"),
+        ["local server", "env OPENCODE_API_KEY: NOT set"]
     );
-    let out = Command::new("bash")
-        .arg("-lc")
-        .arg(format!(
-            "printf '%s\\n' '{payload}' | timeout 10 nc -U -q1 {socket}"
-        ))
-        .output()
-        .expect("send over the socket");
-    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""kind":"ack""#));
+    assert_eq!(
+        list("[provider.opencode]\nmodel = \"m\"\napi_key_env = \"SOME_KEY_X\"\n"),
+        ["env SOME_KEY_X: NOT set", "env SOME_KEY_X: NOT set"]
+    );
+}
 
-    std::thread::sleep(Duration::from_millis(1200));
-    let waited = waiting.try_wait().unwrap().is_none();
-    unsafe {
-        libc::kill(pid_of(&parent) as libc::pid_t, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while waiting.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let ended = waiting.try_wait().unwrap().is_some();
-    let kept_on = working.try_wait().unwrap().is_none();
-    for child in [&mut waiting, &mut working] {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    wait_until_gone(pid_of(&parent));
-    assert!(waited, "it waits as long as its parent runs");
-    assert!(ended, "it ends when its parent is gone");
-    assert!(kept_on, "work, once given, is finished without the parent");
+#[test]
+fn the_exit_status_of_a_failing_program_is_named_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let program = tmp.path().join("claude");
+    std::fs::write(&program, "#!/bin/sh\nexit 3\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = tmp.path().join("c.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[provider]\nkind = \"claude-cli\"\n[provider.claude-cli]\nbin = {program:?}\n\
+             [runtime]\nlog_dir = {:?}\n",
+            tmp.path().join("log")
+        ),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let out = isolated(tmp.path(), &["--config", config, "doctor"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("FAIL (exit status: 3 at "), "{text}");
+    let out = isolated(tmp.path(), &["--config", config, "one-shot", "hi"]);
+    let text = [out.stdout, out.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("exit status: 3"), "{text}");
+    assert!(!text.contains("exit exit"), "{text}");
 }

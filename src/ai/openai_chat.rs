@@ -1,18 +1,25 @@
 //! OpenAI Chat Completions wire helpers shared by the OpenAI-compatible
-//! backends (`codex`/`strata`, `opencode` cloud, `llama.cpp`): the plain
+//! backends (`codex`/`strata`, `opencode` cloud, `llama.cpp`): the
 //! message mapping and the streaming (`[DONE]`-terminated SSE) frame parser.
 
 use serde_json::{json, Value};
 
+use crate::ai::pairing::paired;
 use crate::ai::stream::FrameOutcome;
-use crate::ai::{Message, ProviderEvent};
+use crate::ai::{length_notice, Message, ProviderEvent};
 
-/// Plain OpenAI chat-completions message mapping. Assistant tool calls are
-/// not serialized here (latent — not reachable from the shipped config);
-/// opencode's cloud path has its own full mapping.
+/// Chat-completions message mapping without the reasoning of earlier answers.
 pub(crate) fn to_plain_openai_messages(messages: &[Message]) -> Vec<Value> {
+    to_openai_messages(messages, false)
+}
+
+/// Chat-completions message mapping. With `reasoning`, an assistant message
+/// carries its `reasoning_content`: DeepSeek thinking mode answers HTTP 400
+/// "The `reasoning_content` in the thinking mode must be passed back to the
+/// API." without it.
+pub(crate) fn to_openai_messages(messages: &[Message], reasoning: bool) -> Vec<Value> {
     let mut out = Vec::new();
-    for m in messages {
+    for m in paired(messages) {
         match m {
             Message::System { content } => {
                 out.push(json!({"role": "system", "content": content}));
@@ -20,8 +27,41 @@ pub(crate) fn to_plain_openai_messages(messages: &[Message]) -> Vec<Value> {
             Message::User { content } => {
                 out.push(json!({"role": "user", "content": content}));
             }
-            Message::Assistant { content, .. } => {
-                out.push(json!({"role": "assistant", "content": content}));
+            Message::Assistant {
+                content,
+                tool_calls,
+                reasoning_content,
+            } => {
+                let thought = reasoning_content.filter(|_| reasoning);
+                if content.is_empty() && tool_calls.is_empty() && thought.is_none() {
+                    continue;
+                }
+                let mut msg = json!({"role": "assistant"});
+                if let Some(r) = thought {
+                    msg["reasoning_content"] = json!(r);
+                }
+                // Null content is accepted alongside tool_calls; a tool-only
+                // turn has no prose.
+                msg["content"] = if content.is_empty() {
+                    Value::Null
+                } else {
+                    json!(content)
+                };
+                if !tool_calls.is_empty() {
+                    let calls = tool_calls.iter().map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                // OpenAI requires `arguments` as a JSON string.
+                                "arguments": tc.arguments.to_string(),
+                            }
+                        })
+                    });
+                    msg["tool_calls"] = calls.collect();
+                }
+                out.push(msg);
             }
             Message::ToolResult {
                 tool_use_id,
@@ -39,17 +79,142 @@ pub(crate) fn to_plain_openai_messages(messages: &[Message]) -> Vec<Value> {
     out
 }
 
+/// A tool call whose pieces are still arriving.
+#[derive(Default)]
+struct PartialCall {
+    index: Option<u64>,
+    id: String,
+    name: String,
+    /// JSON text.
+    arguments: String,
+}
+
+impl PartialCall {
+    fn is_half(&self) -> bool {
+        !self.arguments.trim().is_empty()
+            && serde_json::from_str::<serde::de::IgnoredAny>(&self.arguments).is_err()
+    }
+}
+
 /// Intermediate state for OpenAI Chat Completions stream parsing.
 #[derive(Default)]
 pub(crate) struct OpenAiParseState {
-    /// Currently assembling tool_call: (id, name, partial JSON args).
-    pub current_tool: Option<(String, String, String)>,
+    /// The configured kind, for the notices.
+    kind: &'static str,
+    calls: Vec<PartialCall>,
+    /// What the model says instead of an answer it refuses to give.
+    refusal: String,
+    /// The end of the answer has been reported; some servers repeat it.
+    ended: bool,
 }
 
-fn flush_tool(state: &mut OpenAiParseState) -> Option<ProviderEvent> {
-    let (id, name, args) = state.current_tool.take()?;
-    let v: Value = serde_json::from_str(&args).unwrap_or(Value::Object(Default::default()));
-    Some(ProviderEvent::ToolUse { id, name, args: v })
+impl OpenAiParseState {
+    pub(crate) fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            ..Default::default()
+        }
+    }
+
+    /// Take in one element of `delta.tool_calls`. Its `index` says which call it
+    /// belongs to. A new id under a known index, or a head without an index,
+    /// opens another call: not every server counts.
+    fn take_in(&mut self, piece: &Value) {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
+        let function = piece.get("function");
+        let index = piece.get("index").and_then(Value::as_u64);
+        let id = text(piece.get("id"));
+        let name = text(function.and_then(|f| f.get("name")));
+        let arguments = text(function.and_then(|f| f.get("arguments")));
+
+        let known = match index {
+            Some(_) => self.calls.iter().rposition(|c| c.index == index),
+            None => self.calls.len().checked_sub(1),
+        };
+        let continues = known.filter(|&at| {
+            let call = &self.calls[at];
+            if id.is_empty() {
+                index.is_some() || name.is_empty() || call.name.is_empty()
+            } else {
+                call.id.is_empty() || call.id == id
+            }
+        });
+        let at = continues.unwrap_or_else(|| {
+            self.calls.push(PartialCall {
+                index,
+                ..Default::default()
+            });
+            self.calls.len() - 1
+        });
+        let call = &mut self.calls[at];
+        if call.id.is_empty() {
+            call.id = id;
+        }
+        if call.name.is_empty() {
+            call.name = name;
+        }
+        call.arguments.push_str(&arguments);
+    }
+
+    /// The error for an answer that was refused or withheld, if it was. None of
+    /// its calls may run.
+    fn refused(&mut self, reason: &str) -> Option<ProviderEvent> {
+        let refusal = std::mem::take(&mut self.refusal);
+        let why = if !refusal.is_empty() {
+            format!("refusal: {refusal}")
+        } else if reason == "content_filter" {
+            "content_filter: the service withheld the answer or the rest of it".to_string()
+        } else {
+            return None;
+        };
+        self.calls.clear();
+        self.ended = true;
+        Some(ProviderEvent::Error {
+            message: format!("[provider.{}] {why}", self.kind),
+        })
+    }
+
+    /// The answer ended at a limit: hand over the complete calls and the notice.
+    /// The limit cuts what was written last, so of the calls without arguments
+    /// only the last one is in doubt.
+    fn cut_off(&mut self) -> Vec<ProviderEvent> {
+        let mut message = length_notice(self.kind);
+        let bare = |c: &PartialCall| c.arguments.trim().is_empty();
+        let last = self.calls.pop_if(|c| bare(c));
+        let (half, whole) = std::mem::take(&mut self.calls)
+            .into_iter()
+            .partition::<Vec<_>, _>(PartialCall::is_half);
+        self.calls = whole;
+        for call in half.iter().chain(&last) {
+            message.push_str(&format!(
+                "; its tool call ({}) is incomplete and was not run",
+                call.name
+            ));
+        }
+        let mut events: Vec<_> = self.flush().collect();
+        events.push(ProviderEvent::CutOff { message });
+        events
+    }
+
+    /// The calls collected so far, in the order of their index. A call the
+    /// server gave no id gets one, because its result has to name it.
+    fn flush(&mut self) -> impl Iterator<Item = ProviderEvent> {
+        let mut calls = std::mem::take(&mut self.calls);
+        calls.sort_by_key(|c| c.index);
+        calls
+            .into_iter()
+            .filter(|c| !c.name.is_empty())
+            .map(|c| ProviderEvent::ToolUse {
+                id: if c.id.is_empty() {
+                    format!("call_{}", ulid::Ulid::new())
+                } else {
+                    c.id
+                },
+                name: c.name,
+                args: serde_json::from_str(&c.arguments)
+                    .unwrap_or(Value::Object(Default::default())),
+            })
+    }
 }
 
 /// Pure parser for one chat-completions SSE frame: text deltas, incrementally
@@ -65,9 +230,7 @@ pub(crate) fn handle_openai_frame(
 ) -> FrameOutcome {
     let mut events = Vec::new();
     if frame.trim() == "[DONE]" {
-        if let Some(ev) = flush_tool(state) {
-            events.push(ev);
-        }
+        events.extend(state.flush());
         events.push(ProviderEvent::Done);
         return FrameOutcome { events, done: true };
     }
@@ -102,48 +265,24 @@ pub(crate) fn handle_openai_frame(
             });
         }
     }
+    if let Some(text) = delta["refusal"].as_str() {
+        state.refusal.push_str(text);
+    }
     if let Some(arr) = delta.get("tool_calls").and_then(|c| c.as_array()) {
-        for tc in arr {
-            let id = tc.get("id").and_then(|s| s.as_str()).map(|s| s.to_string());
-            let func = tc.get("function").cloned().unwrap_or(Value::Null);
-            let name = func
-                .get("name")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
-            let args_part = func.get("arguments").and_then(|s| s.as_str()).unwrap_or("");
-            match (id, name) {
-                (Some(id), Some(name)) => {
-                    state.current_tool = Some((id, name, args_part.to_string()));
-                }
-                (None, None) => {
-                    if let Some((_, _, partial)) = state.current_tool.as_mut() {
-                        partial.push_str(args_part);
-                    }
-                }
-                (Some(id), None) => {
-                    if let Some((existing, _, partial)) = state.current_tool.as_mut() {
-                        if existing.is_empty() {
-                            *existing = id;
-                        }
-                        partial.push_str(args_part);
-                    }
-                }
-                (None, Some(name)) => {
-                    if let Some((_, existing_name, partial)) = state.current_tool.as_mut() {
-                        if existing_name.is_empty() {
-                            *existing_name = name;
-                        }
-                        partial.push_str(args_part);
-                    }
-                }
-            }
+        for piece in arr {
+            state.take_in(piece);
         }
     }
     if let Some(reason) = choice.get("finish_reason").and_then(|s| s.as_str()) {
-        if reason == "tool_calls" {
-            if let Some(ev) = flush_tool(state) {
-                events.push(ev);
+        if !state.ended {
+            events.extend(state.refused(reason));
+        }
+        match reason {
+            "tool_calls" => events.extend(state.flush()),
+            "length" if !std::mem::replace(&mut state.ended, true) => {
+                events.extend(state.cut_off());
             }
+            _ => {}
         }
     }
     FrameOutcome {

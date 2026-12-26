@@ -16,7 +16,7 @@
 - Persona files (YAML frontmatter + Markdown body) define role, skills, tool allow / deny lists, model, and temperature.
 - Per-call permission rules — `[permissions]` in `config.toml` holds `deny` / `allow` lists of `tool(pattern)` rules, so "git is fine, `rm -rf ~` never" can be written down instead of being answered one y/N prompt at a time. A `deny` outranks `--auto-approve-tools` and `/auto on`, which makes it the gate that works for a headless `serve` agent. Inspect the rules in force with `/permissions`. They are a guardrail against mistakes, not a sandbox.
 - Layered configuration — `~/.config/agent-cli/config.toml` is the base and `./.agent-cli/config.toml` overlays it key by key, so a project file narrows your settings instead of replacing them. `--config` is repeatable and replaces the chain; a detached agent inherits every layer.
-- Built-in tools: `bash` / `read` / `write` / `send_to` / `edit` / `glob` / `grep` / `monitor` / `websearch` / `webfetch`. Approval mode can be flipped at runtime with `/auto on`.
+- Built-in tools: `bash` / `read` / `write` / `send_to` / `edit` / `glob` / `grep` / `monitor` / `websearch` / `webfetch` / `list_agents` / `stop_agent`, and `spawn` as an opt-in. Approval mode can be flipped at runtime with `/auto on`.
 - Custom slash commands — drop a Markdown file into `.agent-cli/commands/` and it becomes `/<name>`, with `$ARGUMENTS` / `$1`…`$N` / `@file` expansion and prefix auto-execution.
 - Line editing at the prompt — `↑` / `↓` history browsing, `Ctrl+A` / `Ctrl+E`, `Esc` to clear, live command candidates shown above the prompt, and `Tab` completion for `/` commands.
 - Stop a running prompt with `Esc` — it drops the prompts that wait and cancels the one entered last; once more cancels the next. The line you are typing stays, and the conversation goes on.
@@ -27,7 +27,7 @@
 - Mouse-wheel scrollback — turning the wheel scrolls the session log while the **prompt line stays where it is**, still showing what you typed and still editable, also while sub-agents work; while you are scrolled back, the bottom line reads `Message below` in reverse video (inverted text and background), and answers that arrive wait until you return. Scroll back to the bottom or press `Esc` to return to the live view; `Esc` re-displays the prompt in every state. The keyboard is unchanged: `↑` / `↓` stay on the input history. `[ui] mouse_scroll` and `[ui] scrollback_lines` control it.
 - Select and copy with the mouse — **drag over the log** and the range is highlighted as you go; releasing copies it to the clipboard as plain text, with the colours stripped and the terminal's wrapping undone, so a wrapped line pastes as one line. It works in the live view, while scrolled back, and **while sub-agents work**; what is copied is exactly the range highlighted at release. The text travels by OSC 52, so it reaches the clipboard of the machine you are looking at even over SSH; `[ui] copy_command` pipes it to `wl-copy` / `xclip` instead, and `[ui] mouse_select` turns it off.
 - Colour-coded output — the prompt and tool names in cyan, arguments in grey, tool results in dark yellow, the answer line and the startup banner in magenta, failures and errors in red, the approval prompt in yellow, and the scroll marker (`Message below`, while the log is scrolled back) in reverse video. The answer body itself is left uncoloured. Colour is written only to streams that are terminals, honours `NO_COLOR`, and can be forced or disabled with `[ui] color`.
-- Scriptable — pipe a question straight into `agent-cli run`, or query a running agent with `agent-cli ask <peer> <text>` and get just the answer on stdout. `agent-cli one-shot "<prompt>"` answers one prompt and exits — no REPL, no peer registration — so scripts get exactly one answer per invocation (`--quiet` prints only the answer text).
+- Scriptable — pipe a question straight into `agent-cli run`, or query a running agent with `agent-cli ask <peer> <text>` and get just the answer on stdout. `agent-cli one-shot "<prompt>"` answers one prompt and exits — no REPL, not reachable for other agents — so scripts get exactly one answer per invocation (`--quiet` prints only the answer text, and errors on stderr).
 - Answers and notices are printed above the prompt, which is redrawn with what you had typed.
 - Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, or `SIGTERM` exits and cleans up the IPC socket and registry metadata automatically, within about a second when nothing runs. Working sub-agents get one second to stop and are then ended.
 - Self-diagnostics with `agent-cli doctor` and a 5-stage smoke test with `agent-cli selftest` (Provider OK / bash tool / IPC / subprocess registration / subprocess AI response).
@@ -41,14 +41,14 @@
 
 | kind | API | Default model |
 |------|-----|--------------|
-| claude | Anthropic Claude (Messages, SSE) | `claude-opus-5-5` |
+| claude | Anthropic Claude (Messages, SSE) | `claude-opus-4-7` |
 | claude-cli | Local Claude Code CLI as a child process (no API key) | Claude Code's own |
-| codex | OpenAI Chat Completions (SSE) | `gpt-5.6-terra` |
+| codex | OpenAI Chat Completions (SSE) | `gpt-4.1` |
 | codex-cli | Local Codex CLI as a child process (no API key) | Codex's own default |
 | strata | OpenAI Chat Completions (SSE, keyless local engine) | `strata` |
-| ollama | Ollama `/api/chat` (NDJSON) | `glm-5.3-flash:cloud` |
-| opencode | OpenCode — dual mode (see below) | `claude-sonnet-5-5` |
-| opencode-go | OpenCode Go cloud (auto-configured shortcut) | `minimax-m3.1-flash` |
+| ollama | Ollama `/api/chat` (NDJSON) | `glm-5.1:cloud` |
+| opencode | OpenCode — dual mode (see below) | `claude-sonnet-4-5` |
+| opencode-go | OpenCode Go cloud (auto-configured shortcut) | `qwen3.8-max` |
 | llama.cpp | OpenAI-compatible `/v1/chat/completions` (SSE) | `default` |
 
 `opencode` selects its mode by API-key presence:
@@ -69,7 +69,7 @@
 **`opencode-go`** is a convenience alias for OpenCode with Go-specific defaults
 already filled in. Set `kind = "opencode-go"` and `api_key_env` only — the
 `base_url` (`https://opencode.ai/zen/go/v1`), `api` (`"openai"`), and
-`model` (`minimax-m3.1-flash`) are auto-populated. The Go endpoint serves open-weight
+`model` (`qwen3.8-max`) are auto-populated. The Go endpoint serves open-weight
 models only (`claude-*` is on `.../zen/v1`); list what it serves with
 `GET {base_url}/models`. You can still override any field in
 `[provider.opencode]`. See the configuration example below.
@@ -153,7 +153,7 @@ The mandatory verification targets are `claude` and `ollama` (with model `glm-5.
 |------------|--------|-------------|-------|------------|--------|----------|-----------|
 | Streaming  | ✓ | ✓ (`transport = "stream"`) | ✓ | ✓ (token deltas; `items` whole messages; not `oneshot`) | ✓ | ✓ (cloud SSE; local buffered) | ✓ |
 | Tool use   | ✓ | ✓ delegation mode — run **inside** Claude Code; those in `agent_tools` by agent-cli | ✓ (function calling) | ✓ delegation — run **inside** Codex; those in `agent_tools` by agent-cli | ✓ (model-dependent) | ✓ cloud / ✗ local (v1) | ✓ (server-build dependent) |
-| Thinking   | ✓ (`thinking_delta`) | ✓ (`transport = "stream"`) | ✗ | ✗ | ✓ (model-dependent, `message.thinking`) | ✗ | ✗ |
+| Thinking   | ✓ (`thinking_delta`) | ✓ (`transport = "stream"`) | ✗ | ✗ | ✓ (model-dependent, `message.thinking`) | ✓ cloud (model-dependent) / ✗ local | ✗ |
 
 `opencode-go` has the same capabilities as `opencode` (cloud mode); it is a config shortcut, not a separate backend.
 
@@ -232,12 +232,14 @@ See [`doc/usage.md`](doc/usage.md) "Non-interactive / Scripted Use" for the rule
 
 Config files are TOML. Resolution order:
 
-1. `--config <path>` (explicit)
+1. `--config <path>` (explicit, repeatable)
 2. `AGENT_CLI_CONFIG` environment variable
 3. Project-local `./.agent-cli/config.toml` (used only when it already exists)
 4. Default `~/.config/agent-cli/config.toml`
 
-Explicit paths must exist (no auto-creation). A project-local `.agent-cli/config.toml` in the current directory is picked up automatically when present (never auto-created; only the current directory is checked, not parents). The default path auto-generates a sensible template on first run, and [`example/config.example.toml`](example/config.example.toml) is a fully commented starting point covering every section.
+1 or 2 replaces the others. Without them, 4 is the base and 3 is laid over it key by key.
+
+Explicit paths must exist (no auto-creation). A project-local `.agent-cli/config.toml` in the current directory is picked up automatically when present (never auto-created; only the current directory is checked, not parents). The default path auto-generates a sensible template on first run, and [`example/config.example.toml`](example/config.example.toml) is a fully commented starting point covering every section. Unlike the built-in defaults, it switches on `auto_approve_tools` and the `spawn` tool: tools then run without a question.
 
 `[provider] kind` selects the active backend; only that backend's `[provider.*]` table needs to be filled in, but you can keep several tables in one file and switch with `kind` (or `--provider`).
 
@@ -254,6 +256,7 @@ api_key_env  = "ANTHROPIC_API_KEY"  # name of the env var that holds the secret
 model        = "claude-opus-5-5"
 base_url     = "https://api.anthropic.com"   # usually leave as-is
 thinking     = true                          # enable thinking blocks
+# max_tokens   = 32000                        # most output tokens of one answer
 # prompt_cache = true                         # opt-in Anthropic prompt caching
 ```
 
@@ -380,7 +383,7 @@ See [`doc/config.md`](doc/config.md) for the full reference and [`doc/troublesho
 | `agent-cli spawn [...]` | Create a detached headless peer that outlives the launcher (same options as `run`) |
 | `agent-cli stop <peer>` | Stop a running peer (id or name); graceful IPC shutdown, `SIGTERM` fallback |
 | `agent-cli serve [...]` | Run headless (register + serve peers, no REPL) — the target `spawn` launches |
-| `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, no peer registration (`--quiet` prints only the answer) |
+| `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, not reachable for other agents (`--quiet` prints only the answer) |
 | `agent-cli list [--group <id>]` | List running peers (with a `GROUP` column; `--group` filters to one group) |
 | `agent-cli groups` | Detect and list the groups currently running, with member counts |
 | `agent-cli send <peer> <text>` | Send a one-shot prompt to a peer (no response) |
@@ -400,7 +403,7 @@ REPL commands inside `agent-cli run`:
 |---------|---------|
 | `/list` | List running peers |
 | `/send [--report&#124;--ask] <peer> <text>` | Send to a peer: a prompt (default), a report added to its conversation with no turn, or an ask that waits for the answer. A refusal by the peer is shown |
-| `/spawn [name] [provider]` | Create a detached peer that outlives this session and approves its own tool calls; not one of the session's sub-agents |
+| `/spawn [name] [provider]` | Create a detached peer that outlives this session, ends once its work is done and approves its own tool calls; not one of the session's sub-agents |
 | `/stop <peer>` | Stop a running peer (id or name), detached agents and sub-agents included |
 | `/background`, `/bg` | Nothing to do: prompts already run in sub-agents |
 | `/tools` | List the enabled tools, and the MCP servers each sub-agent connects |
@@ -411,7 +414,7 @@ REPL commands inside `agent-cli run`:
 | `/clear`, `/reset` | Once the earlier prompts are done, forget the conversation and end the sub-agents (the persona is kept) |
 | `/cancel` | Drop the waiting prompts and cancel the latest running one (same as `Esc`) |
 | `/auto [on\|off\|status]` | Toggle tool-approval skip at runtime, for running sub-agents too |
-| `/permissions` | Show the `[permissions]` rules in force, which config layer each came from, the effective `default_mode`, and any warnings |
+| `/permissions` | Show the config files in force, the merged `[permissions]` rules, the effective `default_mode`, and any warnings |
 | `/commands` | List custom slash commands (name, first line, file path) |
 | `/reload-commands` | Re-scan the custom commands directory |
 | `/help` | Show help |
@@ -444,7 +447,7 @@ The test failed because …
 - Sub-agents work in the same directory. Two at the same time can overwrite each
   other's edits; `[spawn] max_children = 1` makes prompts run one after another.
   Several sub-agents also mean more model calls and MCP connections.
-- A command `bash` has started can go on after a cancel.
+- A cancel ends a command `bash` runs, but what it has changed stays.
 - When you leave, the sub-agents end too.
 
 Piped input, `one-shot`, `serve` and agents made with `spawn` work without
@@ -539,7 +542,7 @@ startup. See [`doc/config.md`](doc/config.md) "[mcp]" and
 
 ### Skipping tool approval
 
-Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websearch, webfetch) request a y/N approval by default. There are three ways to skip approval:
+Every tool call, MCP tools included, requests a y/N approval by default. There are three ways to skip approval:
 
 | Method | Example |
 |--------|---------|
@@ -547,7 +550,7 @@ Tool invocations (bash, read, write, send_to, monitor, edit, glob, grep, websear
 | CLI flag | `agent-cli run --auto-approve-tools` |
 | REPL command | `/auto on` (`/auto off` returns to approval mode, `/auto status` shows the current value) |
 
-In approval mode, each tool request shows `[tool approval] <tool> <args>` and `approve? [y/N]:`; in the interactive start the name of the sub-agent that asks stands before the tool. Only `y` / `yes` is accepted; anything else counts as denial. A question opens only after 700 ms without a key, so that it does not catch what you are typing. Control and invisible characters in a request are shown as `\u{…}`.
+In approval mode, each tool request shows `[tool approval] <tool> <args>` and `approve? [y/N]:`; in the interactive start the name of the sub-agent that asks stands before the tool. Only `y` / `yes` is accepted; anything else counts as denial, except that `Enter` on an empty line does nothing in the interactive start. A question opens only after 700 ms without a key, so that it does not catch what you are typing. Control and invisible characters in a request are shown as `\u{…}`.
 
 This governs the tools `agent-cli` runs itself, also when Claude Code or Codex
 calls them (`agent_tools`). The own tools of these two programs run inside them,
@@ -629,7 +632,7 @@ Changes take effect on next `agent-cli` start. See [`doc/config.md`](doc/config.
 
 This message appears when the AI keeps emitting `tool_use` requests round after round and reaches the per-turn iteration cap without producing a final text answer. It is a guard against runaway loops.
 
-- In the interactive start the prompt is reported as `[failed]` with `max tool-use iterations reached` and what the model had written. With piped input it is an `[info]` line.
+- In the interactive start the prompt is reported as `[failed]` with `max tool-use iterations reached` and what the model had written. With piped input it is an `[info]` line. `one-shot` prints an error on stderr and exits 1.
 - The conversation is preserved, so the next prompt can continue the work.
 - **Can it be changed via config?** Yes. Edit `[runtime] max_tool_iterations` in `~/.config/agent-cli/config.toml` and restart `agent-cli` (default `24`).
 - **Can it be set to "unlimited"?** Strictly no (a true uncapped mode is intentionally not provided to prevent runaway billing / GPU / stdout). The type is `u32`, so the practical maximum is `u32::MAX = 4,294,967,295` — effectively unlimited for any real workflow.

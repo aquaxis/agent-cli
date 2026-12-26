@@ -24,6 +24,10 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::config::ShellConfig;
 
+mod job;
+
+pub(crate) use job::{commands_ended, exit, ToolJob};
+
 /// Marker prefixed to the model's copy of the output when the beginning of it
 /// had to be dropped.
 const TRUNCATED_MARK: &str = "…[earlier output truncated]";
@@ -296,17 +300,7 @@ async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Its own process group, so cancelling can signal the whole job. `bash -lc`
-    // usually forks for the command rather than exec'ing it, and signalling
-    // only the shell would leave the real work orphaned and running.
-    unsafe {
-        cmd.pre_exec(|| {
-            // Failure here is not fatal: the group simply stays the REPL's, and
-            // the direct child is still signalled below.
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    own_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -362,19 +356,57 @@ async fn run_command(
     let _ = tx.send(ShellLine::End(status)).await;
 }
 
+/// Give the command its own process group, so that ending it can signal the
+/// whole job. `bash -lc` usually forks for the command rather than exec'ing it,
+/// and signalling only the shell would leave the real work orphaned and running.
+fn own_group(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            // Failure here is not fatal: the group simply stays agent-cli's, and
+            // `terminate` looks for the job's processes one by one.
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+}
+
+/// `command` as the model's tools run it, with its output piped. [`ToolJob`]
+/// starts it and sees to its end.
+///
+/// It stays in the group of agent-cli, so that a signal to that group ends it
+/// too: `Ctrl-C` at a terminal, or `timeout` and the like around agent-cli.
+fn tool_command(command: &str) -> Command {
+    let mut cmd = Command::new("bash");
+    cmd.arg("-lc")
+        .arg(command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 /// SIGTERM the whole job, then SIGKILL what is left a moment later, so a
 /// cancelled command cannot outlive the prompt it was typed at.
 ///
 /// The signal goes to the process *group* (`kill(-pgid)`): the shell forks for
 /// the command it was given, so signalling the shell alone would leave the real
-/// work running with no parent.
+/// work running with no parent. A job without a group of its own is signalled
+/// process by process instead; what has lost its parent by then is missed.
 async fn terminate(child: &mut tokio::process::Child) {
     let pid = child.id().map(|p| p as libc::pid_t);
+    let own_group = unsafe { libc::getpgrp() };
+    let shares_group = |pid: libc::pid_t| unsafe { libc::getpgid(pid) } == own_group;
+    let started = match pid {
+        Some(pid) if shares_group(pid) => job::descendants(pid),
+        _ => Vec::new(),
+    };
     if let Some(pid) = pid {
         unsafe {
             libc::kill(-pid, libc::SIGTERM);
             libc::kill(pid, libc::SIGTERM);
         }
+    }
+    for process in &started {
+        process.signal(libc::SIGTERM);
     }
     if tokio::time::timeout(Duration::from_millis(300), child.wait())
         .await
@@ -387,6 +419,9 @@ async fn terminate(child: &mut tokio::process::Child) {
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
+    }
+    for process in &started {
+        process.signal(libc::SIGKILL);
     }
 }
 
@@ -510,6 +545,31 @@ mod tests {
             max_output_kb,
             context: true,
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_without_a_group_of_its_own_is_ended_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        // The first one ignores the request to end.
+        let script = format!(
+            "(trap '' TERM; sleep 1; sleep 1; touch {0}) & bash -c 'sleep 1.5; touch {0}'; true",
+            late.display()
+        );
+        let mut child = Command::new("bash").args(["-c", &script]).spawn().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        terminate(&mut child).await;
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert!(!late.exists(), "went on running");
+    }
+
+    #[tokio::test]
+    async fn a_tool_command_stays_in_the_group_of_agent_cli() {
+        let mut child = tool_command("sleep 5").spawn().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let group = unsafe { libc::getpgid(child.id().unwrap() as libc::pid_t) };
+        terminate(&mut child).await;
+        assert_eq!(group, unsafe { libc::getpgrp() });
     }
 
     async fn drain(run: &mut ShellRun) -> (Vec<String>, ShellStatus) {

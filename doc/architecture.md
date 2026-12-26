@@ -1,6 +1,6 @@
 # Architecture Overview (`architecture.md`)
 
-This is a summary of `AI_PRJ_DESIGN.md`. Read it as a map for implementation.
+This is a summary of the design. Read it as a map for implementation.
 
 ## 1. Big Picture
 
@@ -31,86 +31,141 @@ Registry directory:
 
 ```text
 src/
-├── main.rs              ... CLI entry point / subcommand dispatch / definitive exit via std::process::exit
-├── cli.rs               ... clap argument definitions
+├── main.rs                 ... CLI entry point / subcommand dispatch / definitive exit via shell::exit
+├── cli.rs                  ... clap argument definitions
 ├── app/
-│   ├── mod.rs           ... `run` REPL body / run_input_loop (raw + line mode) / PromptState / prompt + candidate rendering / display task / wait_for_termination_signal
-│   ├── team.rs          ... the interactive main agent: assignment / approvals / notices / status rows
-│   ├── record.rs        ... the Team's conversation record, and what it passes on
-│   ├── sub_agent.rs     ... `serve --sub-agent`: the sub-agent's side of its link
-│   ├── slash.rs         ... slash-command dispatch / Tab completion and suggestions / peer commands / /help's two-level lines
-│   ├── submit.rs        ... a submitted line: classification / line queue / own-turn numbering / turn progress / cancel order
-│   ├── background.rs    ... `/background`: refusal rules / launching the sub-agent / the loop's side of the hand-over
-│   ├── indicator.rs     ... StatusIndicator (spinner + elapsed row) / display_event / tool-line shortening
-│   ├── zone.rs          ... the turn zone (scroll region the running turn writes into) / clock-block hit tests
-│   └── overlay.rs       ... ScrollOverlay (wheel scrollback on the alternate screen) / pinned bottom block / body slice
-├── editor.rs            ... input buffer and history cursor (InputState) / display-width math
-├── theme.rs             ... colour palette: Role -> ANSI 16 colour + attributes / paint / ColorMode / Theme
-├── scroll.rs            ... session transcript (ring buffer) / SGR-aware wrap / scroll viewport arithmetic
-├── select.rs            ... mouse selection of the log: range arithmetic / highlight / text extraction
-├── clip.rs              ... clipboard delivery: OSC 52 (base64, tmux passthrough) or `[ui] copy_command`
-├── permissions.rs       ... `[permissions]` rules: parse / match a call's gated argument / Decision
-├── swarm.rs             ... how far an agent may go in creating agents: SpawnLimits / spawn_allowance
-├── shell.rs             ... `!<command>`: line classification / ShellRun (spawn, stream, timeout, cancel) / context message
-├── custom_commands.rs   ... `.md` custom slash command discovery / `@file` + `$ARGUMENTS` expansion
-├── agent.rs             ... single agent conversation loop / ApprovalRequest / request_approval
-├── hand_over.rs         ... moving a running turn: HandOverSlot / SpareAgent / the sub-agent's prompt / the parent's note
-├── commands.rs          ... spawn/stop/list/groups/send/ask/providers/doctor/selftest/config/mcp_list
-├── update.rs            ... `update` self-update (GitHub lookup + cargo install)
-├── config.rs            ... config file loading / resolution order
-├── id.rs                ... AgentId
-├── history.rs           ... opt-in history-window mgmt (estimate_tokens/old_span/render_transcript)
-├── persona.rs           ... persona (YAML + body)
-├── log.rs               ... conversation log
-├── error.rs             ... AppError
+│   ├── mod.rs              ... `run`, the interactive start: Session / Running / ReplState / connect_tools / run_team
+│   ├── session.rs          ... what an interactive and a headless start share: Identity / signals (Termination) / connect_mcp / forwarding of peer messages
+│   ├── runners.rs          ... `serve` (run_headless, drain at the end) and `one-shot` (run_oneshot, exit_on_signal)
+│   ├── banner.rs           ... the startup logo and the session's data
+│   ├── input_loop.rs       ... run_input_loop: raw or line mode / PromptState / RawModeGuard
+│   ├── raw_loop.rs         ... the raw-mode loop: run_input_loop_raw / RawLoop, its `select!` arms
+│   ├── raw_loop/
+│   │   └── events.rs       ... terminal events of the raw loop: keys, wheel, mouse selection
+│   ├── line_loop.rs        ... the line loop for piped input and a terminal without raw mode
+│   ├── pump.rs             ... the input pump: the one thread that reads the terminal's events
+│   ├── keys.rs             ... what a key means: handle_key / approval_verdict
+│   ├── history.rs          ... the input history: its file and the lines in memory
+│   ├── prompt.rs           ... PromptRenderer: prompt block, cursor and candidate rows / text of an approval request
+│   ├── paint.rs            ... drawing the prompt block on the live or the scrolled screen
+│   ├── output.rs           ... the print seam: the `raw_*` writers and the `stream_*` pair
+│   ├── display.rs          ... the display task: prints the agent's events, drives the indicator / suppression_decision
+│   ├── team.rs             ... the interactive main agent: assignment / approvals / notices / status rows
+│   ├── record.rs           ... the Team's conversation record, and what it passes on
+│   ├── sub_agent.rs        ... `serve --sub-agent`: the sub-agent's side of its link
+│   ├── slash.rs            ... slash-command dispatch / Tab completion and suggestions / peer commands
+│   ├── slash/
+│   │   └── help.rs         ... `/help`, with the lines of the two-level start
+│   ├── submit.rs           ... a submitted line: classification / line queue / own-turn numbering / turn progress / cancel order
+│   ├── indicator.rs        ... StatusIndicator (spinner + elapsed row) / display_event / tool-line shortening
+│   ├── zone.rs             ... the turn zone (scroll region the running turn writes into) / clock-block hit tests
+│   └── overlay.rs          ... ScrollOverlay (wheel scrollback on the alternate screen) / pinned bottom block / body slice
+├── editor.rs               ... input buffer and history cursor (InputState) / display-width math
+├── theme.rs                ... colour palette: Role -> ANSI 16 colour + attributes / paint / ColorMode / Theme
+├── scroll.rs               ... session transcript (ring buffer) / SGR-aware wrap / scroll viewport arithmetic
+├── select.rs               ... mouse selection of the log: range arithmetic / highlight / text extraction
+├── clip.rs                 ... clipboard delivery: OSC 52 (base64, tmux passthrough) or `[ui] copy_command`
+├── permissions.rs          ... `[permissions]` rules: parse / match a call's gated argument / Decision
+├── swarm.rs                ... how far an agent may go in creating agents: SpawnLimits / spawn_allowance
+├── shell.rs                ... `!<command>`: line classification / ShellRun (spawn, stream, timeout, cancel) / context message
+├── shell/
+│   └── job.rs              ... ToolJob: a tool command with everything it started, and its end
+├── custom_commands.rs      ... `.md` custom slash command discovery / `@file` + `$ARGUMENTS` expansion
+├── agent.rs                ... the agent task: Agent and the loop over its inputs
+├── agent/
+│   ├── event.rs            ... AgentInput / AgentEvent / peer_context_text
+│   ├── turn.rs             ... process_turn: requests to the provider and the tool calls they lead to / finish_cancelled
+│   ├── answer.rs           ... reading one answer of the provider
+│   ├── call.rs             ... run_call: one tool call with `[permissions]`, approval, run and result / cancel_tool_results
+│   ├── approval.rs         ... ApprovalRequest / Verdict / request_approval
+│   ├── cancel.rs           ... CancelToken
+│   ├── compaction.rs       ... maybe_compact_history (`[history]`)
+│   └── hosted.rs           ... calls that Claude Code or Codex make while their answer goes on
+├── commands.rs             ... providers / config / mcp list
+├── commands/
+│   ├── launch.rs           ... starting other processes: spawn_detached / start_sub_agent
+│   ├── peers.rs            ... list / groups / send / ask / stop
+│   ├── doctor.rs           ... `doctor` and its checks
+│   └── selftest.rs         ... `selftest` and its five stages
+├── update.rs               ... `update` self-update (GitHub lookup + cargo install)
+├── config.rs               ... Config / what the start adds to it: overrides, provider aliases, paths
+├── config/
+│   ├── sections.rs         ... the sections of the file with their defaults
+│   ├── layers.rs           ... ConfigSource, the chain of files / merge / legacy spellings
+│   └── load.rs             ... load / DEFAULT_CONFIG, the generated file
+├── id.rs                   ... AgentId
+├── history.rs              ... opt-in history-window mgmt (estimate_tokens/old_span/render_transcript)
+├── persona.rs              ... persona (YAML + body)
+├── log.rs                  ... conversation log
+├── error.rs                ... AppError
 ├── ai/
-│   ├── mod.rs           ... Provider trait, build()
-│   ├── claude.rs        ... Anthropic Messages (SSE, thinking, tool_use)
-│   ├── claude_code.rs   ... Claude Code CLI as a child process (stream-json in both directions)
-│   ├── hosted.rs        ... agent-cli's own tools for claude-cli / codex-cli: selection, names, wire formats (pure)
-│   ├── codex.rs         ... OpenAI Chat Completions (SSE, function calling; keyless capable)
-│   ├── codex_code.rs    ... Codex CLI as a child process (app-server JSON-RPC; codex exec --json for items / oneshot)
-│   ├── strata alias     ... kind = "strata" → codex provider with Strata defaults (config.rs apply_strata_defaults)
-│   ├── ollama.rs        ... Ollama /api/chat (NDJSON, tool_calls)
-│   ├── opencode.rs      ... OpenCode local session API / Zen cloud (OpenAI- or Anthropic-compatible via `api`)
-│   ├── llamacpp.rs      ... llama.cpp /v1/chat/completions (OpenAI-compatible)
-│   ├── tool_bridge.rs   ... tool definition format conversion
-│   └── stream.rs        ... SSE frame assembly
+│   ├── mod.rs              ... Provider trait, build()
+│   ├── claude.rs           ... Anthropic Messages (SSE, thinking, tool_use)
+│   ├── claude/
+│   │   └── tool_loop.rs    ... the thinking blocks of the running turn, sent back with its tool calls
+│   ├── claude_code.rs      ... Claude Code CLI as a child process (stream-json in both directions): the provider, its session
+│   ├── claude_code/
+│   │   ├── settings.rs     ... `[provider.claude-cli]` and the arguments of `claude`
+│   │   ├── child.rs        ... the child: start, stdin, end
+│   │   ├── exchange.rs     ... reading a turn, with the calls of agent-cli's tools in it
+│   │   └── lines.rs        ... stdout lines -> ProviderEvent
+│   ├── hosted.rs           ... agent-cli's own tools for claude-cli / codex-cli: selection, names, wire formats (pure)
+│   ├── cli_child.rs        ... what claude-cli and codex-cli share: executable lookup, enum keys, stderr tail, turn clock
+│   ├── codex.rs            ... OpenAI Chat Completions (SSE, function calling; keyless capable); also `kind = "strata"`
+│   ├── codex_code.rs       ... Codex CLI as a child process: the provider
+│   ├── codex_code/
+│   │   ├── settings.rs     ... `[provider.codex-cli]`: read, checked, transport chosen
+│   │   ├── link.rs         ... the resident app-server child and the hold on it
+│   │   ├── rpc.rs          ... JSON-RPC messages of the app-server
+│   │   ├── turn.rs         ... one turn on the app-server
+│   │   ├── exec.rs         ... `codex exec --json` for `items` / `oneshot`
+│   │   └── spacing.rs      ... line ends between the messages of a turn
+│   ├── pairing.rs          ... tool calls and their results go out in pairs: unmatched halves are left out
+│   ├── openai_chat.rs      ... Chat Completions helpers: messages, stream parser (codex / strata, opencode cloud, llama.cpp)
+│   ├── ollama.rs           ... Ollama /api/chat (NDJSON, tool_calls)
+│   ├── opencode.rs         ... OpenCode local session API / Zen cloud (OpenAI- or Anthropic-compatible via `api`)
+│   ├── llamacpp.rs         ... llama.cpp /v1/chat/completions (OpenAI-compatible)
+│   ├── tool_bridge.rs      ... tool definition format conversion
+│   └── stream.rs           ... SSE frame assembly
 ├── tools/
-│   ├── mod.rs           ... Tool trait, ToolRegistry
-│   ├── bash.rs          ... bash command execution
-│   ├── read.rs          ... line-numbered file read
-│   ├── write.rs         ... file write
-│   ├── edit.rs          ... exact string replacement
-│   ├── glob.rs          ... glob pattern file search
-│   ├── grep.rs          ... regex content search
-│   ├── monitor.rs       ... long-running command monitor
-│   ├── spawn.rs         ... detached peer creation (opt-in, not enabled by default; an interactive start never offers it)
-│   ├── list_agents.rs   ... the agents this one created (own subtree only)
-│   ├── stop_agent.rs    ... stop an agent this one created (own subtree only)
-│   ├── websearch.rs     ... web search (config-driven)
-│   ├── webfetch.rs      ... URL fetch + HTML-to-text
-│   └── send_to.rs       ... peer prompt delivery
-├── tests/
-│   └── sub_agent.rs     ... integration: a process in sub-agent mode over a real socket pair
+│   ├── mod.rs              ... Tool trait, ToolRegistry
+│   ├── bash.rs             ... bash command execution
+│   ├── read.rs             ... line-numbered file read
+│   ├── write.rs            ... file write
+│   ├── edit.rs             ... exact string replacement
+│   ├── glob.rs             ... glob pattern file search
+│   ├── grep.rs             ... regex content search
+│   ├── monitor.rs          ... long-running command monitor
+│   ├── spawn.rs            ... detached peer creation (opt-in, not enabled by default; an interactive start never offers it)
+│   ├── list_agents.rs      ... the agents this one created (own subtree only)
+│   ├── stop_agent.rs       ... stop an agent this one created (own subtree only)
+│   ├── websearch.rs        ... web search (config-driven)
+│   ├── webfetch.rs         ... URL fetch + HTML-to-text
+│   └── send_to.rs          ... peer prompt delivery
 ├── ipc/
-│   ├── mod.rs           ... IpcMessage (Prompt / PromptReply / Ack / Error / Ping / Pong / Context / Shutdown) / TurnOutcome
-│   ├── server.rs        ... UnixListener (0600) / Drop performs accept abort + socket deletion / the refusal a sub-agent answers with
-│   ├── client.rs        ... UnixStream
-│   ├── registry.rs      ... <agent-id>.{sock,json} scan / Drop performs automatic cleanup
-│   ├── link.rs          ... the sub-agent link: ToSub / ToMain messages over a socket pair as stdin, JSON-lines framing
+│   ├── mod.rs              ... IpcMessage (Prompt / PromptReply / Ack / Error / Ping / Pong / Context / Shutdown) / TurnOutcome
+│   ├── server.rs           ... UnixListener (0600) / Drop performs accept abort + socket deletion / the refusal a sub-agent answers with
+│   ├── client.rs           ... UnixStream
+│   ├── registry.rs         ... <agent-id>.{sock,json} scan / Drop performs automatic cleanup
+│   └── link.rs             ... the sub-agent link: ToSub / ToMain messages over a socket pair as stdin, JSON-lines framing
 └── mcp/
-    ├── mod.rs           ... MCP client: McpTool, connect_all / attach, probe_all
-    ├── client.rs        ... McpClient + McpTransport seam; StdioTransport (subprocess JSON-RPC)
-    ├── http.rs          ... HttpTransport: Streamable HTTP (POST + JSON/SSE reply, session id)
-    └── proto.rs         ... pure JSON-RPC + tools/list & tools/call & SSE/header shaping (unit-tested)
+    ├── mod.rs              ... MCP client: McpTool, connect_all / attach, probe_all
+    ├── client.rs           ... McpClient + McpTransport seam; StdioTransport (subprocess JSON-RPC)
+    ├── http.rs             ... HttpTransport: Streamable HTTP (POST + JSON/SSE reply, session id)
+    └── proto.rs            ... pure JSON-RPC + tools/list & tools/call & SSE/header shaping (unit-tested)
+tests/
+├── detached_spawn.rs       ... integration: detached agents, from `spawn` to their end
+└── sub_agent.rs            ... integration: a process in sub-agent mode over a real socket pair
 ```
+
+Unit tests stand at the end of the file they test; the long ones are in a `tests.rs` of
+their own: in `agent/`, `ai/claude_code/`, `ai/codex_code/`, `app/`, `app/slash/`, `app/team/`, `commands/`, `config/`. `ai/wire_tests.rs` tests the HTTP backends against a stub server.
 
 Key types:
 
 - `Agent.auto_approve: Arc<AtomicBool>` -- toggled at runtime with `/auto on|off`
 - `Agent.approval_tx: Option<mpsc::Sender<ApprovalRequest>>` -- approval request path to the input loop
-- `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<bool>) }` -- the piped loop's state; `ReplState.team: Option<Arc<TeamView>>` says the interactive (raw-mode) start runs the two-level form instead (`app/team.rs`)
+- `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<Verdict>), Shell }` -- the state of the input loop; `Shell` occurs only in the raw-mode loop; `ReplState.team: Option<Arc<TeamView>>` says the interactive (raw-mode) start runs the two-level form instead (`app/team.rs`)
 
 ## 3. Core Data Flows
 
@@ -128,32 +183,32 @@ stdin -> run_input_loop -> mpsc -> Agent loop -> Provider -> ProviderEvent strea
             +-- On receiving agent_idle, transitions Pending -> Ready and redraws the next prompt `> `
 ```
 
-- `run_input_loop` holds `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<bool>) }` and multiplexes 4 channels (shutdown / idle / approval / stdin) via `tokio::select!`. In the two-level start (`ReplState.team` is set) no turn ever runs in this process, so the loop never holds `Pending`: every line is handed to the **Team** (`app/team.rs`), and §3.4 describes where a prompt goes.
-- It has two front ends. With a TTY it runs `run_input_loop_raw`: crossterm raw mode, key events handled by `handle_key`, edit buffer and history cursor in `editor.rs`, prompt redrawn with the command candidates on the row above it, and `Tab` completion resolved against the same candidate list (`command_completion`). Otherwise (pipe, redirect, tests) it runs `run_input_loop_line` over `BufReader::lines()`. Both feed the same `AgentInput` channel, so tool use, approval, and custom commands behave identically in either mode.
+- `run_input_loop` (`app/input_loop.rs`) keeps `enum PromptState { Ready, Pending, AwaitingApproval(oneshot::Sender<Verdict>), Shell }` and multiplexes 4 channels (shutdown / idle / approval / stdin) via `tokio::select!`. In the two-level start (`ReplState.team` is set) no turn ever runs in this process, so the loop never holds `Pending`: every line is handed to the **Team** (`app/team.rs`), and §3.4 describes where a prompt goes.
+- It has two front ends. With a TTY it runs `run_input_loop_raw` (`app/raw_loop.rs`): crossterm raw mode, key events handled by `handle_key` (`app/keys.rs`), edit buffer and history cursor in `editor.rs`, prompt redrawn with the command candidates on the row above it, and `Tab` completion resolved against the same candidate list (`command_completion`). Otherwise (pipe, redirect, tests) it runs `run_input_loop_line` (`app/line_loop.rs`) over `BufReader::lines()`. Both feed the same `AgentInput` channel, so tool use, approval, and custom commands behave identically in either mode.
 - Piped input runs the single-agent form described in the rest of this section. After sending user input it transitions to `Pending` and suppresses stdin reads until `Done` is received (via `mpsc::<()>` from `display_task`). This prevents interleaving of streaming output and input echo, and it is also why piped input reaches EOF only after the in-flight turn has finished.
 - Input starting with `/` is dispatched by `handle_repl_command`: built-in commands first, then an exact custom-command match, then a unique prefix match (auto-executed and reported as `[auto] /<typed> → /<resolved>`); several matches list the candidates. A resolved custom command is expanded by `custom_commands::expand_template` and entered into the same `AgentInput::UserPrompt` path as a typed prompt.
 - When `[history] enabled = true`, `process_turn` calls `maybe_compact_history` **before** the provider call: if estimated tokens (≈ chars/4) exceed `max_context_tokens`, the old span is summarized by a no-tool provider call into one system message, then oldest messages are dropped if still over budget. Best-effort (failure → drop-only, never fails the turn); disabled by default → full history replayed verbatim. See §8 and `doc/config.md` §11.3.
-- Tool execution iterates up to `[runtime] max_tool_iterations` (default 24, minimum 1, maximum `u32::MAX`). See `self.config.runtime.max_tool_iterations.max(1)` in `agent.rs::process_turn`. This is a guard mechanism to prevent infinite loops. When `auto_approve_tools=false` (default), y/N confirmation is obtained via the approval channel described in 3.3.
-- On reaching the limit: If the AI continues returning `tool_use` after exhausting the configured number of iterations, the loop exits and issues `AgentEvent::Info { message: "max tool-use iterations reached" }` followed by `AgentEvent::Done` in this order. Notification goes through the Info channel rather than the Error channel (since it means "not converged" rather than "abnormal"). The REPL treats it the same as a normal `Done` and redraws the next input prompt. For meaning, mitigation, and recommended ranges, see `doc/troubleshooting.md` / `doc/config.md`.
+- Tool execution iterates up to `[runtime] max_tool_iterations` (default 24, minimum 1, maximum `u32::MAX`). See `self.config.runtime.max_tool_iterations.max(1)` in `agent/turn.rs::process_turn`. This is a guard mechanism to prevent infinite loops. When `auto_approve_tools=false` (default), y/N confirmation is obtained via the approval channel described in 3.3.
+- On reaching the limit: If the AI continues returning `tool_use` after exhausting the configured number of iterations, the loop exits and issues `AgentEvent::Info { message: "max tool-use iterations reached" }` followed by `AgentEvent::Done` in this order. Notification goes through the Info channel rather than the Error channel (since it means "not converged" rather than "abnormal"). The REPL treats it the same as a normal `Done` and redraws the next input prompt. `one-shot` prints it as an error on stderr and exits 1. For meaning, mitigation, and recommended ranges, see `doc/troubleshooting.md` / `doc/config.md`.
 - `Done` is always issued not only on normal response completion but also when `provider.complete_stream` fails, ensuring the input loop never gets stuck in Pending state.
-- **Cancellation (`Esc` during a turn)**: `Esc` / `Ctrl-C` while `Pending` (and `Esc` at the approval prompt, which also denies the pending tool) cancels every turn the user has submitted so far, then prints `[info] cancelled by user` and flips straight back to `Ready` — the prompt never waits for the agent. The user's turns are numbered from 1 in the order they are submitted; the input loop, the agent and the display task each count the same sequence, and a peer's turn has number 0. `CancelToken` (in `agent.rs`) holds a mark, "own turns up to n are cancelled", so an `Esc` between submitting a line and its turn starting still counts: such a turn emits `TurnStart` and ends before the provider is asked. `process_turn` also observes the token at the top of each tool iteration, while it waits for the response headers, in a `biased` `tokio::select!` against `stream.next()` (so the response body read is dropped mid-stream), and a `select!` against `tool.invoke()` (an already-running tool is abandoned, bounded by its own timeout, not killed). It then calls `finish_cancelled`, which appends `cancel_tool_results` — one `cancelled by user` `ToolResult` per tool call left without one, so the assistant message's `tool_calls` stay balanced and the next request is still valid — and emits `Info` + exactly one `Done`. `display_task` drops every event of an own turn at or below the mark and sends no idle notification for it, so a cancelled turn can neither print over a later one nor release it. A cancelled peer turn has no number; for it a shared `Arc<AtomicUsize>` suppression counter and the pure `suppression_decision(is_terminal, outstanding)` drop the events up to and including its terminal one. `/cancel` raises the same token (useful for a turn started by a peer prompt); the token's plain flag is reset at the start of every turn, so a cancellation raised while idle never leaks forward, and the mark never covers a turn submitted after it.
+- **Cancellation (`Esc` during a turn)**: `Esc` / `Ctrl-C` while `Pending` (and `Esc` at the approval prompt, which also denies the pending tool) cancels every turn the user has submitted so far, then prints `[info] cancelled by user` and flips straight back to `Ready` — the prompt never waits for the agent. The user's turns are numbered from 1 in the order they are submitted; the input loop, the agent and the display task each count the same sequence, and a peer's turn has number 0. `CancelToken` (in `agent/cancel.rs`) holds a mark, "own turns up to n are cancelled", so an `Esc` between submitting a line and its turn starting still counts: such a turn emits `TurnStart` and ends before the provider is asked. `process_turn` also observes the token at the top of each tool iteration, while it waits for the response headers, in a `biased` `tokio::select!` against `stream.next()` (so the response body read is dropped mid-stream), and a `select!` against `tool.invoke()` (a running tool is abandoned; dropping the `ToolJob` of `bash` and `monitor` ends the command, and the turn waits for that). It then calls `finish_cancelled`, which appends `cancel_tool_results` — one `cancelled by user` `ToolResult` per tool call left without one, so the assistant message's `tool_calls` stay balanced and the next request is still valid — and emits `Info` + exactly one `Done`. `display_task` drops every event of an own turn at or below the mark and sends no idle notification for it, so a cancelled turn can neither print over a later one nor release it. A cancelled peer turn has no number; for it a shared `Arc<AtomicUsize>` suppression counter and the pure `suppression_decision(is_terminal, outstanding)` drop the events up to and including its terminal one. `/cancel` raises the same token (useful for a turn started by a peer prompt); the token's plain flag is reset at the start of every turn, so a cancellation raised while idle never leaks forward, and the mark never covers a turn submitted after it.
 - **Turn progress indicator**: `process_turn` opens every turn with `AgentEvent::TurnStart`, which prints nothing and exists solely to mark the boundary. `display_task` is a `tokio::select!` over the event channel and a 100 ms `interval`; the tick advances a `StatusIndicator` (in `app/indicator.rs`) that owns the bottom row of the output — a spinner plus the elapsed time since `TurnStart`, redrawn in place under the line describing what is running (`MoveToColumn(0)` + `Clear(FromCursorDown)`, so the erase is exact). The row is cut to `terminal_width - 1` columns so it can never wrap, and while the indicator is enabled (`DisplayState::compact_output`) the neighbouring output is kept short too: `[tool-call]` is cut to one row and `[tool-result]` to `TOOL_RESULT_ROWS` (5) wrapped rows plus a `… +N more lines` marker (`compact_tool_result`), screen-only — the model and the conversation log still get the whole result. It is painted only from column 0 of a fresh row — `event_ends_at_line_start` decides that per event, so a half-written row of streamed text is never disturbed — and it is cleared before any other output is written. On the terminal event it collapses to one permanent `✔ <elapsed>` (`✗` after an error); a cancelled turn's suppressed events call `abandon_run`, leaving no mark. The indicator is shared with the input loop as an `Arc<Mutex<..>>` so the loop can `suspend()` it (can clear the row) before printing `[info] cancelled by user`, the approval prompt, or on shutdown, and `resume()` it when the approval answer returns the REPL to `Pending`; the lock is only ever held across synchronous writes. It is enabled only when stdin and stderr are both TTYs and `[ui] show_progress` is true, and is a complete no-op otherwise (`serve` mode never constructs one).
 - **Live `thinking` view**: while the indicator is on (and `[ui] show_thinking` is not `hidden`), `AgentEvent::Thinking` is no longer printed inline — `display_event` skips it and the display task feeds it to the indicator, which buffers the turn's reasoning and renders its tail beneath the spinner. `editor::wrap_display` folds the text to `terminal_width - 3` columns, the last `THINKING_ROWS` (10) rows are shown with a `… +N more` marker, and the whole block is bounded by `terminal_height - 5` so expanding can never push the conversation off the screen. Because the block is now several rows tall, `clear` moves up `painted_rows - 1` before erasing. Clicking it toggles the tail view against the full one. Who owns mouse reporting depends on `[ui] mouse_scroll`: with the wheel scrollback live (the default) the input loop enables reporting for the whole raw-mode session and the indicator's own switch is disabled (`owns_mouse`, see below), so text selection needs Shift throughout; with `mouse_scroll = false` the indicator enables reporting in `start()` and releases it in `finish()` / `abandon_run()`, so Shift is only needed while a turn is actually running. `RawModeGuard`'s `Drop` disables it either way, as a safety net. The input loop reads `CtEvent::Mouse`, resolves the block's rows with one cursor query routed through the pump (see below) — the display task is the last writer during a turn, so the cursor stands on the block's final row — and tests the click with the pure `click_hits_indicator`.
-- **Input pump (v0.25.0)**: crossterm funnels every `event::poll`/`read` through one global reader whose timed `poll` gives up on a lock miss and whose `read()` blocks without a timeout. A `spawn_blocking` poll task per loop iteration, the drain on the loop thread, and a synchronous `cursor::position()` on the same thread made several consumers race against one reader: under heavy output the delivered keystrokes lagged at the poll-timeout beat and could stop arriving entirely when a blocking read parked behind another consumer's, and the shared parser desynchronized enough for mouse-report fragments to surface as typed text. `run_input_pump` owns every reader call on one named thread (`input-pump`): it polls, drains everything available (the former per-iteration drain's batch discipline), forwards events to the loop over a bounded channel, and answers cursor-position queries from the same thread (the loop-side query channel is bounded by `PUMP_QUERY_TIMEOUT`, whose expiry falls back to the same `Err` handling a direct error had). The loop receives instead of polling, coalescing queued events with `try_recv` so a wheel burst repaints once; the handling body, its ordering guarantees and all its pure-function test seams are unchanged.
+- **Input pump (v0.25.0)**: crossterm funnels every `event::poll`/`read` through one global reader whose timed `poll` gives up on a lock miss and whose `read()` blocks without a timeout. A `spawn_blocking` poll task per loop iteration, the drain on the loop thread, and a synchronous `cursor::position()` on the same thread made several consumers race against one reader: under heavy output the delivered keystrokes lagged at the poll-timeout beat and could stop arriving entirely when a blocking read parked behind another consumer's, and the shared parser desynchronized enough for mouse-report fragments to surface as typed text. `run_input_pump` (`app/pump.rs`) owns every reader call on one named thread (`input-pump`): it polls, drains everything available (the former per-iteration drain's batch discipline), forwards events to the loop over a bounded channel, and answers cursor-position queries from the same thread (the loop-side query channel is bounded by `PUMP_QUERY_TIMEOUT`, whose expiry falls back to the same `Err` handling a direct error had). The loop receives instead of polling, coalescing queued events with `try_recv` so a wheel burst repaints once; the handling body, its ordering guarantees and all its pure-function test seams are unchanged.
 - **Colour scheme**: `theme.rs` holds the whole palette as a mapping from a `Role` (what a piece of text *is* — `PromptSymbol`, `ToolName`, `ToolArgs`, `Progress`, `Success`, `Confirm`, …) to an ANSI 16 foreground colour and its attributes, plus the pure `paint(role, text)` that wraps a string in the SGR sequence and closes it with a reset. `ColorMode { Auto, Always, Never }` comes from `[ui] color`, and the pure `resolve(mode, is_tty, NO_COLOR, TERM)` is evaluated **once per stream at startup** into a `Copy` `Theme { stdout, stderr }`, which is carried on `ReplState`, `DisplayState` and `StatusIndicator`. `Theme::out` / `Theme::err` return `Cow::Borrowed` unchanged when that stream has no colour, so a plain session is byte-identical to an uncoloured build and `run_headless` simply uses `Theme::plain()`. Two invariants make it safe next to the display maths: **paint last** — `str_display_width`, `truncate_display` and `wrap_display` (in `editor.rs`) count every character, so styling is applied only after a line has been measured, cut and wrapped, and `PromptRenderer` keeps computing its cursor column from the *plain* prompt and buffer — and **one sequence per row**: multi-row output (`style_rows`, the indicator's block) is styled row by row, so a colour never spans a line break that may later be erased and redrawn. The `[tool-call]` line is the one composite: `style_tool_call_line` splits the finished line on its second space, colouring `[tool-call] <name>` and the arguments separately. Answer text (`AgentEvent::Text`) is deliberately never styled.
-- **Reported results (`IpcMessage::Context`)**: a peer message can be delivered as a *report* instead of a prompt. `Prompt` makes the receiver run `process_turn` — with no `reply_to` that is a provider call whose answer has no recipient, so N children reporting in cost the parent N wasted turns. `Context { from, from_name, text }` (the same field names `Prompt` uses) is mapped by the IPC readers in **both** loops — `run` and `run_headless`, since a child may have children of its own — onto the `AgentInput::Context` the `!` shell path already uses: the agent appends one `Message::User`, writes `LogEvent::PeerContext`, and does nothing else. The text is built by the pure `agent::peer_context_text`, which gives it the same `[peer report from <name> (<id>)]` header shape a peer prompt has, so a model receiving several can tell them apart. The only event emitted is one `AgentEvent::Info` naming the sender and the size — a result that produced nothing on screen would be indistinguishable from a lost one, while printing several thousand-character reports would bury the session. No `TurnStart`, no `Done`, no idle notification, so the progress indicator never starts and the REPL is never released from anything. `send_to` chooses with `delivery` (`"prompt"` | `"report"` | `"ask"`, resolved ahead of the deprecated `wait_reply` alias). Adding a variant leaves the other seven messages' encoding untouched; an agent-cli that predates it answers `Error { "parse error: unknown variant ..." }` and stays up, which the tool uses as the signal to resend the text as a prompt and say so, rather than failing the sender's turn. Arrivals during a running turn are never lost: the IPC readers run alongside every turn and push both kinds onto the same serial input queue, so a report landing mid-turn waits in arrival order and is appended when the queue reaches it after the turn, a queued peer prompt survives a cancellation and still runs after it (the wedge and exit-when-idle tests pin both), and a prompt arriving right behind a report opens its forced turn with the report already in the conversation — the doorbell a child sends (`delivery="prompt"` right after its report; `doc/tools.md`) when the parent must act at once.
-- **Agent trees (`spawn` / `list_agents` / `stop_agent`)**: a peer's `RegistryEntry` carries `ancestors` — the chain of agents that created it, root first — so `parent()` is its last element and `depth()` its length. The whole chain is kept rather than just the parent because an agent in the middle can exit: `list_entries` prunes its file, and its children would otherwise become unattributable. `descendants_of` is therefore a filter (`is_descendant_of` / `distance_from`) rather than a walk, and orphaned grandchildren stay in the tree that created them. The chain reaches a new peer through the environment — `spawn_detached` sets `AGENT_CLI_ANCESTORS` on the child's command, never on its argument vector, so every existing subcommand's behaviour is untouched — and the child reads it once at startup (`ancestors_from_env`) and writes it into the entry it registers. The field is `#[serde(default, skip_serializing_if = "Vec::is_empty")]`, so registry files written before it existed load as roots and an agent a human started serialises exactly as it always did. `swarm.rs` holds the policy as one pure function, `spawn_allowance(live_children, depth, limits)`: `[spawn] max_children` (live direct children, counted from the registry at call time, so an exited child has already freed its slot) and `max_depth`, with depth answered first because no amount of stopping children changes it. It is called by the **`spawn` tool** before anything is created — `agent-cli spawn` and `/spawn` are deliberately unbounded — and a refusal is a `ToolOutput::err` naming the limit, its value and the count. `stop_agent` resolves the target like `agent-cli stop` does, then requires it to be in the caller's subtree (`stop_permission`, pure) before delegating to `commands::stop_peer`, so there is one implementation of stopping and an agent can only undo what it did.
+- **Reported results (`IpcMessage::Context`)**: a peer message can be delivered as a *report* instead of a prompt. `Prompt` makes the receiver run `process_turn` — with no `reply_to` that is a provider call whose answer has no recipient, so N children reporting in cost the parent N wasted turns. `Context { from, from_name, text }` (the same field names `Prompt` uses) is mapped by the IPC readers in **both** loops — `run` and `run_headless`, since a child may have children of its own — onto the `AgentInput::Context` the `!` shell path already uses: the agent appends one `Message::User`, writes `LogEvent::PeerContext`, and does nothing else. The text is built by the pure `agent::peer_context_text`, which gives it the same `[peer report from <name> (<id>)]` header shape a peer prompt has, so a model receiving several can tell them apart. The only event emitted is one `AgentEvent::Info` naming the sender and the size — a result that produced nothing on screen would be indistinguishable from a lost one, while printing several thousand-character reports would bury the session. No `TurnStart`, no `Done`, no idle notification, so the progress indicator never starts and the REPL is never released from anything. `send_to` chooses with `delivery` (`"prompt"` | `"report"` | `"ask"`, resolved ahead of the deprecated `wait_reply` alias). Adding a variant leaves the other seven messages' encoding untouched; an agent-cli that predates it answers `Error { "parse error: unknown variant ..." }` and stays up, which the tool uses as the signal to resend the text as a prompt and say so, rather than failing the sender's turn. Arrivals during a running turn are never lost: the IPC readers run alongside every turn and push both kinds onto the same serial input queue. `process_turn` takes the reports that have arrived out of the queue before each further request, when every tool call has its result; one behind a waiting `/clear` stays, and what comes later is appended after the turn. In the two-level start the reports go to the main agent, which passes them on with the next prompt. A queued peer prompt survives a cancellation and still runs after it (the wedge and exit-when-idle tests pin both), and a prompt arriving right behind a report opens its forced turn with the report already in the conversation — the doorbell a child sends (`delivery="prompt"` right after its report; `doc/tools.md`) when the parent must act at once.
+- **Agent trees (`spawn` / `list_agents` / `stop_agent`)**: a peer's `RegistryEntry` carries `ancestors` — the chain of agents that created it, root first — so `parent()` is its last element and `depth()` its length. The whole chain is kept rather than just the parent because an agent in the middle can exit: `list_entries` prunes its file, and its children would otherwise become unattributable. `descendants_of` is therefore a filter (`is_descendant_of` / `distance_from`) rather than a walk, and orphaned grandchildren stay in the tree that created them. The chain reaches a new peer through the environment — `spawn_detached` sets `AGENT_CLI_ANCESTORS` on the child's command, never on its argument vector, so every existing subcommand's behaviour is untouched — and the child reads it once at startup (`ancestors_from_env`) and writes it into the entry it registers. The field is `#[serde(default, skip_serializing_if = "Vec::is_empty")]`, so registry files written before it existed load as roots and an agent a human started serialises exactly as it always did. `swarm.rs` holds the policy as one pure function, `spawn_allowance(live_children, depth, limits)`: `[spawn] max_children` (live direct children, counted from the registry at call time, so an exited child has already freed its slot) and `max_depth`, with depth answered first because no amount of stopping children changes it. It is called by the **`spawn` tool** before anything is created — `agent-cli spawn` and `/spawn` are deliberately unbounded — and a refusal is a `ToolOutput::err` naming the limit, its value and the count. `stop_agent` resolves the target like `agent-cli stop` does, then requires it to be in the caller's subtree (`stop_permission`, pure) before delegating to `commands::request_stop`, which `agent-cli stop` uses too, so there is one implementation of stopping and an agent can only undo what it did.
 - **Lines submitted during a turn (`app/submit.rs`)**: `classify_submission` sorts a line into run-now (built-ins, `!`, anything that only prints), queue (prompts, custom commands, `/clear`, `/reset`, `/reload-persona`) or cancel. Queued lines wait in a `LineQueue` local to the input loop; when the prompt becomes `Ready` the loop submits from it, through the same path as a typed line, until a turn starts or it is empty. A turn a peer started holds the queue too. Work that waits for another process (`/send`, `/spawn`, `/stop`) runs in a `JoinSet` whose reports the loop prints, so the loop never blocks. A `!` command may run beside a turn; if the turn ends first the state becomes `Shell` until the command ends.
-- **Handing a turn over (`/background`)**: the loop launches a sub-agent off the loop through `commands::spawn_detached` with the hidden flag `--await-hand-over` (it ends by itself if its parent disappears before giving it work). Once registered, it is offered to the agent task in a shared `HandOverSlot` together with the number of the turn it is meant for. `process_turn` takes the offer while it waits for the model (only for providers whose `turn_can_move()` is true, i.e. whose requests stand alone), after a running tool, between two calls of a batch and at an open approval. It then sends one acknowledged prompt (`client::deliver`) built by `hand_over::continuation_prompt`: the conversation with tool calls and results, the finished and the not-run calls, and the instruction to report with `send_to`. `Accepted` closes the turn: calls without a result get a "not run here" one and a note names the sub-agent, so the history stays valid and the parent does not redo the work. `Refused` lets the turn go on. `Unknown` (no answer after sending) must not leave two workers: the sub-agent is ended first, and only when its process is gone does the turn go on; otherwise the turn ends. An unused sub-agent is owned by a `SpareAgent`, which stops it on every way out.
+- **`/background`**: nothing is moved. With raw mode every prompt already runs in a sub-agent, and the line loop reads no line during a turn; the command only says so.
 - **End of a turn on screen**: while the turn zone is armed the writers only record, and a 100 ms beat paints. `zone_disarm` therefore repaints the whole region from the record; it must not go by what earlier beats painted, because a turn can end before the first of them.
 - **`!` shell commands**: a submitted prompt line is classified by the pure `shell::classify_line(line, enabled)` into `Command` (`/…`), `Shell` (`!…`), `ShellUsage`, `Prompt` or `Empty`. That call happens **only inside the two input loops**, on a line the user typed; a peer's prompt is wrapped as `AgentInput::PeerPrompt` by the IPC reader and never passes through it, so no remote agent — and nothing the model produced — can reach command execution. There is no approval gate either: the gate exists because a tool call is the *model's* decision, and a typed `!` is the user's (the model's own shell access is still the `bash` tool). `shell::ShellRun` spawns `bash -lc <command>` with stdout and stderr piped and **stdin closed**, in its own process group, and forwards each line on a channel; the raw loop drives it from a `select!` arm, so output streams through the ordinary `raw_*` writers (wrapped, coloured, in the scrollback transcript) while keys keep being polled — which is what lets `Esc` cancel and `[shell] timeout_ms` fire. Cancelling signals the whole process group, since `bash -lc` forks for the command it was given; the same happens on shutdown, so a command is stopped rather than orphaned. The terminal is never handed over: raw mode stays on and `Ctrl-C` stays a key rather than a signal that would trigger the REPL's own shutdown, which is also why interactive and full-screen programs are out of scope. When the command ends, `shell::context_message` renders the command, its status and the output (capped by `[shell] max_output_kb`, keeping the tail) and the loop sends it as **`AgentInput::Context`** — the one input that appends a `Message::User` to the conversation and does nothing else: no provider request, no `AgentEvent`, no turn. The conversation log records it as `LogEvent::Shell`.
-- **Mouse-wheel scrollback**: `scroll.rs` keeps a `Transcript` — a `VecDeque` of the lines the REPL has printed, bounded by `[ui] scrollback_lines` and holding them exactly as they went to the terminal, styling included. It is fed at the one seam every REPL message already passes through: the four `raw_*` writers in `app/mod.rs` tee into it before the CR+LF rewriting (`record` leaves a line open when a chunk has no trailing newline, so streamed answer fragments form one line), joined by `PromptRenderer::finish_line` (the echo of a submitted line) and `StatusIndicator::finish` (the `✔ <elapsed>` row). What is erased is deliberately **not** recorded: the indicator's repainted block and the prompt block being edited. The buffer is a process-wide handle installed only by the interactive REPL — the writers are free functions called from several tasks — so the piped loop and `run_headless` keep nothing and pay nothing. Everything else in the module is pure and unit-tested without a terminal: `wrap_styled` (SGR-aware wrapping — a sequence costs no column, is never split, and every produced row re-opens the style and closes with a reset), `marked_rows` / `max_offset` / `body_rows` (the viewport arithmetic, wrapping from the end so a screenful costs a screenful however long the session, each row carrying whether it continues the line above it), and `ScrollView` (the offset, its clamping, and whether a wheel notch changed anything). In `app/overlay.rs`, `ScrollOverlay` turns that into a screen: the first wheel-up suspends the indicator, clears the prompt block and switches to the **alternate screen**, each draw paints the transcript slice row by row with the prompt block pinned beneath it (through `PromptRenderer`, so the cursor arithmetic has one implementation) or, while a turn runs, the indicator's spinner row, and returning to offset 0 — or `Esc`, `Enter`, or leaving the REPL — switches back, which restores the main screen and the terminal's own scrollback untouched. Mouse reporting has to be on at the prompt as well, so when the feature is live the input loop owns it for the whole raw-mode session and `StatusIndicator::set_mouse_capture` is disabled (`owns_mouse`); `RawModeGuard::drop` still turns it off exactly once. Keys keep their meaning: only `Esc` is consumed by the scrolled view (so the first press returns to the live one and a second cancels), and `↑` / `↓` remain history navigation.
+- **Mouse-wheel scrollback**: `scroll.rs` keeps a `Transcript` — a `VecDeque` of the lines the REPL has printed, bounded by `[ui] scrollback_lines` and holding them exactly as they went to the terminal, styling included. It is fed at the one seam every REPL message already passes through: the four `raw_*` writers in `app/output.rs` tee into it before the CR+LF rewriting (`record` leaves a line open when a chunk has no trailing newline, so streamed answer fragments form one line), joined by `PromptRenderer::finish_line` (the echo of a submitted line) and `StatusIndicator::finish` (the `✔ <elapsed>` row). What is erased is deliberately **not** recorded: the indicator's repainted block and the prompt block being edited. The buffer is a process-wide handle installed only by the interactive REPL — the writers are free functions called from several tasks — so the piped loop and `run_headless` keep nothing and pay nothing. Everything else in the module is pure and unit-tested without a terminal: `wrap_styled` (SGR-aware wrapping — a sequence costs no column, is never split, and every produced row re-opens the style and closes with a reset), `marked_rows` / `max_offset` / `body_rows` (the viewport arithmetic, wrapping from the end so a screenful costs a screenful however long the session, each row carrying whether it continues the line above it), and `ScrollView` (the offset, its clamping, and whether a wheel notch changed anything). In `app/overlay.rs`, `ScrollOverlay` turns that into a screen: the first wheel-up suspends the indicator, clears the prompt block and switches to the **alternate screen**, each draw paints the transcript slice row by row with the prompt block pinned beneath it (through `PromptRenderer`, so the cursor arithmetic has one implementation) or, while a turn runs, the indicator's spinner row, and returning to offset 0 — or `Esc`, `Enter`, or leaving the REPL — switches back, which restores the main screen and the terminal's own scrollback untouched. Mouse reporting has to be on at the prompt as well, so when the feature is live the input loop owns it for the whole raw-mode session and `StatusIndicator::set_mouse_capture` is disabled (`owns_mouse`); `RawModeGuard::drop` still turns it off exactly once. Keys keep their meaning: only `Esc` is consumed by the scrolled view (so the first press returns to the live one and a second cancels), and `↑` / `↓` remain history navigation.
 
-- **Permission rules**: `permissions.rs` is the second gate on a tool call, and the finer one — the first (`ToolRegistry::build`, `[tools] enabled` ∩ persona lists) decides which tools exist at all, once, at startup. It is pure: `Rule::parse` turns `tool` / `tool(pattern)` into a canonical tool name plus one of four `Pattern`s (`Any`, a command-word `Prefix`, a URL `Domain`, or a `Glob` over `globset`), `subject_of` names the single argument each tool is gated on (`command` for bash/monitor, `file_path` for read/write/edit, `path` — never the *search* `pattern` — for glob/grep, the host of `url` for webfetch, `peer` for send_to/stop_agent, and `None` for the rest), and `Ruleset::decide` scans deny, then allow, then `default_mode`. Path subjects are matched both as written and as a lexically resolved absolute path, so `read(.env*)` is not defeated by `./.env`; resolution is lexical rather than `canonicalize` because `write` and `edit` create files. The one impure edge is in `agent.rs`, where the decision sits immediately **before** the `auto_approve` check in the tool loop: a `Deny` refuses without consulting `auto_approve` at all — which is what makes the rules usable for `run_headless`, whose agent auto-approves unconditionally — an `Allow` skips the prompt, and `Ask`, which an unconfigured section always returns, falls through to the pre-existing approval flow untouched. Rules are compiled once at startup and shared with `ReplState` so `/permissions` shows exactly what the agent is deciding with; anything the configuration said that could not be honoured (an unknown tool name, a pattern on a tool with no gated argument, an unparseable rule, a `default_mode` agent-cli has no equivalent for) becomes a warning printed at startup rather than a silent no-op.
+- **Permission rules**: `permissions.rs` is the second gate on a tool call, and the finer one — the first (`ToolRegistry::build`, `[tools] enabled` ∩ persona lists) decides which tools exist at all, once, at startup. It is pure: `Rule::parse` turns `tool` / `tool(pattern)` into a canonical tool name plus one of four `Pattern`s (`Any`, a command-word `Prefix`, a URL `Domain`, or a `Glob` over `globset`), `subject_of` names the single argument each tool is gated on (`command` for bash/monitor, `file_path` for read/write/edit, `path` — never the *search* `pattern` — for glob/grep, the host of `url` for webfetch, `peer` for send_to, `agent` for stop_agent, and `None` for the rest), and `Ruleset::decide` scans deny, then allow, then `default_mode`. Path subjects are matched both as written and as a lexically resolved absolute path, so `read(.env*)` is not defeated by `./.env`; resolution is lexical rather than `canonicalize` because `write` and `edit` create files. The one impure edge is in `agent/call.rs`, where the decision sits immediately **before** the `auto_approve` check in the tool loop: a `Deny` refuses without consulting `auto_approve` at all — which is what makes the rules usable for `run_headless`, whose agent auto-approves unconditionally — an `Allow` skips the prompt, and `Ask`, which an unconfigured section always returns, falls through to the pre-existing approval flow untouched. Rules are compiled once at startup and shared with `ReplState` so `/permissions` shows exactly what the agent is deciding with; anything the configuration said that could not be honoured (an unknown tool name, a `*` in the tool name, a pattern on a tool with no gated argument, an unparseable rule, a `default_mode` agent-cli has no equivalent for) becomes a warning printed at startup rather than a silent no-op.
 
 - **Layered configuration**: `ConfigSource` carries an ordered chain of files rather than one path — `~/.config/agent-cli/config.toml` as the base and `./.agent-cli/config.toml` as the overlay, or the files given by a repeatable `--config`, which replaces the chain entirely. `config::merge` combines them as `toml::Value` *before* `Config` is deserialized, so every section is layered without its own merge code: tables merge recursively, scalars and arrays are replaced, and `permissions.deny` / `permissions.allow` union — the one exception, because otherwise a project file could delete a machine-wide deny rule by redefining the list. `DEFAULT_CONFIG` is generated only when no layer exists at all, so a project file never conjures a user-level one. `spawn_detached` passes **every** layer to the child, one `--config` each: handing it only the top layer would drop the base and with it any machine-wide `deny`, leaving a detached agent running under weaker rules than its parent with nothing on screen to say so.
 
-- **Mouse selection of the log**: because reporting is on for the whole session, a drag never reaches the terminal — so `select.rs` provides the one agent-cli makes itself. It is pure: a `Selection` is two `Point`s in viewport coordinates, `row_span` says which columns of a given row the range covers, `highlight` re-emits a styled row with that span in reverse video while preserving the row's own SGR state, and `selected_text` reduces the covered rows to plain text, dropping every SGR sequence and **undoing the wrap** (a row that continues the line above it is concatenated rather than newline-joined), so a line pastes as the line it was. `app/mod.rs` owns only the gesture and the screen: `Down(Left)` on the body begins a drag — entering the alternate screen even at offset 0, since the live screen cannot be repainted with a highlight on it — `Drag` extends it and sets the same dirty flag a wheel burst uses (one repaint per drain), `Up` extracts the text and hands it to `clip.rs`. The selection lives on `ScrollOverlay` beside the view offset, which is what lets `draw_scroll_overlay` paint it without a signature change, and it is dropped when the view moves, since a range made at one offset does not describe the rows at another. `body_slice_at` produces the padded slice both the drawing and the copy read, so the highlight and the clipboard can never disagree about which row is which. `clip.rs` delivers: OSC 52 by default (a ~20-line base64, wrapped in tmux's passthrough when `TMUX` is set) so the text lands on the clipboard of whoever is looking at the session — over SSH included — or piped to `[ui] copy_command` when one is configured. OSC 52 is fire-and-forget, so an over-sized selection is refused with its limit named rather than truncated into a silent half-copy, and the reported line says which route was used.
+- **Mouse selection of the log**: because reporting is on for the whole session, a drag never reaches the terminal — so `select.rs` provides the one agent-cli makes itself. It is pure: a `Selection` is two `Point`s in viewport coordinates, `row_span` says which columns of a given row the range covers, `highlight` re-emits a styled row with that span in reverse video while preserving the row's own SGR state, and `selected_text` reduces the covered rows to plain text, dropping every SGR sequence and **undoing the wrap** (a row that continues the line above it is concatenated rather than newline-joined), so a line pastes as the line it was. `app/raw_loop/events.rs` owns only the gesture and the screen: `Down(Left)` on the body begins a drag — entering the alternate screen even at offset 0, since the live screen cannot be repainted with a highlight on it — `Drag` extends it and sets the same dirty flag a wheel burst uses (one repaint per drain), `Up` extracts the text and hands it to `clip.rs`. The selection lives on `ScrollOverlay` beside the view offset, which is what lets `draw_scroll_overlay` paint it without a signature change, and it is dropped when the view moves, since a range made at one offset does not describe the rows at another. `body_slice_at` produces the padded slice both the drawing and the copy read, so the highlight and the clipboard can never disagree about which row is which. `clip.rs` delivers: OSC 52 by default (a ~20-line base64, wrapped in tmux's passthrough when `TMUX` is set) so the text lands on the clipboard of whoever is looking at the session — over SSH included — or piped to `[ui] copy_command` when one is configured. OSC 52 is fire-and-forget, so an over-sized selection is refused with its limit named rather than truncated into a silent half-copy, and the reported line says which route was used.
 - At startup, `display_task` resolves `ShowThinkingMode { Hidden, Collapsed, Expanded }` from `config.ui.show_thinking_mode()` and branches `AgentEvent::Thinking` rendering across 3 modes. `Hidden` skips rendering, `Collapsed` truncates to "first 80 chars + line 1" via `collapse_thinking_text()`, and `Expanded` shows full text. Setting changes take effect on restart; there is no runtime toggle.
 
 ### 3.2 Inter-Peer Messaging
@@ -205,7 +260,7 @@ agent-cli ask bob "..."  /  send_to { wait_reply: true }
    ▼ prints the response text (ask) or returns it as tool output (send_to)
 ```
 
-Two callers use it: the `ask` subcommand (`commands::ask_and_receive`, default
+Two callers use it: the `ask` subcommand (`commands/peers.rs::ask_and_receive`, default
 timeout 120 s, `--timeout` to change) and the `send_to` tool with
 `wait_reply` / `delivery="ask"`. With `reply_to` absent the flow is
 fire-and-forget, which is what `/send` and `agent-cli send` use. A reply whose
@@ -221,7 +276,7 @@ Approval is handled via a two-channel path between the agent task and the input 
 ```text
 Agent::process_turn (auto_approve=false)
    │
-   ├── ApprovalRequest { tool_name, args, response: oneshot::Sender<bool> }
+   ├── ApprovalRequest { asker, tool_name, args, response: oneshot::Sender<Verdict> }
    │       │
    │       ▼ mpsc::Sender<ApprovalRequest>
    │   run_input_loop  (transitions to PromptState::AwaitingApproval(resp_tx))
@@ -229,16 +284,16 @@ Agent::process_turn (auto_approve=false)
    │       │ Draws "[tool approval] ... approve? [y/N]:"
    │       │
    │       ▼ reads the next line from stdin
-   │   y/yes -> resp_tx.send(true), otherwise -> false
+   │   y/yes -> resp_tx.send(Verdict::Yes), otherwise -> Verdict::No
    │       │
-   │       ▼ oneshot::Receiver<bool>
+   │       ▼ oneshot::Receiver<Verdict>
    └── based on approval result, executes tool or "user denied tool execution"
 ```
 
 - `auto_approve` is shared between the agent and REPL via `Arc<AtomicBool>` and can be toggled at runtime with the REPL command `/auto on|off|status`.
-- While awaiting approval (`AwaitingApproval`), if a shutdown signal arrives, `resp_tx.send(false)` provides a fail-safe default, and the agent's `oneshot::Receiver::await` resolves immediately, preventing any dangling waits.
+- While awaiting approval (`AwaitingApproval`), if a shutdown signal arrives, `resp_tx.send(Verdict::No)` provides a fail-safe default, and the agent's `oneshot::Receiver::await` resolves immediately, preventing any dangling waits.
 - In the two-level start a sub-agent's request reaches the loop as the same `ApprovalRequest`, with an `asker` naming the sub-agent; the `Verdict` it is answered with distinguishes `Yes` from `Esc`'s `Cancel`, which cancels the asking sub-agent's prompt (§3.4).
-- In the two-level start §3.4 takes this place: a sub-agent asks, and the request is labelled `asker: Some(<sub-agent name>)`. The answer becomes the three-valued `Verdict` (`Yes` / `No` / `Cancel`); a single-agent loop treats everything but `Yes` as no.
+- In the two-level start §3.4 takes this place: a sub-agent asks, and the request is labelled `asker: Some(<sub-agent name>)`. The answer is the same `Verdict` (`Yes` / `No` / `Cancel`) as in a single-agent loop, where everything but `Yes` counts as no.
 
 ### 3.4 The sub-agent link (the two-level interactive start)
 
@@ -246,7 +301,7 @@ Started on a terminal, `app::run` replaces the single **Agent task** with a
 **Team task** (`app/team.rs`) that reads the same `AgentInput` channel. The Team
 makes no model call and connects no MCP server: it assigns every prompt to a
 sub-agent and reports the answer. The sub-agent is `agent-cli serve --sub-agent`,
-launched like any detached agent (`commands.rs::start_sub_agent`, `launch`), but
+launched like any detached agent (`commands/launch.rs::start_sub_agent`, `launch`), but
 its **stdin is one end of a socket pair**.
 
 The link (`ipc/link.rs`) is JSON Lines over that socket pair, one end per
@@ -263,6 +318,7 @@ main → sub  Run { job, text }        One at a time; the next only after Done.
 sub → main  Hello { protocol, id, pid, model }   First message, after registration.
             StartFailed { message }  Instead of Hello; the process then exits.
             Ask { request, job, tool, args }     A tool call no deny rule refused.
+            CutOff { message }       An answer was cut off; the job goes on with its calls.
             Done { job, outcome, text }          The last message of a job.
 outcome     Answered | Failed { message } | Cancelled
 ```
@@ -334,9 +390,12 @@ least one member is alive.
 ```rust
 #[async_trait]
 trait Provider {
-    fn name(&self) -> &'static str;       // "claude" | "codex" | "ollama" | "opencode" | "llama.cpp"
+    fn name(&self) -> &'static str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "ollama" | "opencode" | "llama.cpp"
     fn capabilities(&self) -> Capabilities;
     fn model(&self) -> &str;
+    fn turn_can_move(&self) -> bool;      // default: false; whether a request can be dropped halfway
+    async fn reset_conversation(&self);   // default: does nothing (§8.1)
+    fn begin_turn(&self);                 // default: does nothing; the requests until the next call are one turn
     async fn complete_stream(&self, messages: &[Message], tools: &[ToolSpec])
         -> Result<EventStream<'_>>;
 }
@@ -345,6 +404,8 @@ enum ProviderEvent {
     Thinking { text: String },
     Text     { delta: String },
     ToolUse  { id: String, name: String, args: Value },
+    HostedCall { name: String, args: Value, reply: oneshot::Sender<HostedResult> },  // §8.1
+    CutOff   { message: String },          // the answer ended at a limit; the calls yielded are complete
     Done,
     Error    { message: String },
 }
@@ -360,10 +421,11 @@ Priority order:
 1. --persona <path>
 2. [runtime] persona_file
 3. <agents_dir>/<name>.md
-4. Built-in default (general-purpose assistant)
+4. ./.agent-cli/persona.md (project-local)
+5. Built-in default (general-purpose assistant)
 ```
 
-The persona's `role` / `skills` / body text are synthesized into the system prompt. `allowed_tools` / `denied_tools` are reflected in `ToolRegistry::build`, and the result can be confirmed with `/tools`. `model` / `temperature` override the corresponding provider's request body at startup (not reflected on reload). Reload is done via the REPL command `/reload-persona` (preserves conversation history).
+The persona's `role` / `skills` / body text are synthesized into the system prompt. `allowed_tools` / `denied_tools` are reflected in `ToolRegistry::build`, and the result can be confirmed with `/tools`. `model` / `temperature` override the corresponding provider's request body at startup. Reload is done via the REPL command `/reload-persona` (preserves conversation history). In the interactive start the sub-agents end and new ones take over the whole file, tools, model and temperature included; with piped input only the system prompt changes.
 
 For configuration methods, frontmatter keys, writing examples, and operational scenarios, see [`doc/personas.md`](personas.md).
 
@@ -397,9 +459,12 @@ Regardless of the trigger -- `/quit` / `/exit` / `Ctrl+D` (EOF) / `Ctrl+C` (SIGI
 ```
 
 - `IpcServer` and `RegistryHandle` perform abort + file deletion in their `Drop` implementations, ensuring no remnants remain even on panic.
-- `main` explicitly calls `std::process::exit(0/1)` to avoid the tokio runtime drop waiting for the `tokio::io::stdin()` blocking thread.
+- `main` explicitly exits through `shell::exit(0/1)`, which first waits for commands that are being ended, to avoid the tokio runtime drop waiting for the `tokio::io::stdin()` blocking thread.
 - On development machines, all 5 paths confirmed normal termination within 1 second with no registry remnants (`/quit` 110ms / `/exit` 110ms / `Ctrl+D` 110ms / `SIGINT` 19ms / `SIGTERM` 3ms).
-- When awaiting approval (`AwaitingApproval`), on input loop break, `oneshot::Sender::send(false)` provides a fail-safe default (see 3.3).
+- When awaiting approval (`AwaitingApproval`), on input loop break, `oneshot::Sender::send(Verdict::No)` provides a fail-safe default (see 3.3).
+- Signals are handled before the socket is bound, and connecting the MCP servers is raced against the shutdown. A start can therefore be ended by a signal or `agent-cli stop` while it connects: the servers started so far are ended, prompts that came meanwhile are answered as cancelled, and the exit code is 0.
+- `one-shot` cancels its turn, ends the processes of its provider and MCP servers, removes its registry entry and exits with 130 (`SIGINT`) or 143 (`SIGTERM`). If its agent task panics, it prints an error and exits 1.
+- A command `bash` or `monitor` runs is ended too, whatever the start, and the exit waits for that, about a second at most.
 
 ### 7.1 Detached agents (`spawn` / `serve` / `stop`)
 
@@ -450,8 +515,8 @@ queued in the input channel is answered with a truthful `PromptReply`
 (`message not processed: the agent was cancelled`; the interrupted turn says
 `turn was cancelled; no answer was produced`), and the abort remains only as
 a safety net behind a 10 s drain window. `stop` polls the registry until the
-entry is gone and reports `stopped: <id>` — or `stop queued: <id> still
-draining` after its 6 s poll window — so the reported state is the exit,
+entry is gone and reports `stopped: <id> (<peer>)` — or `stop queued: <id>
+(<peer>) still draining` after its 6 s poll window — so the reported state is the exit,
 not the receipt.
 
 ## 8. Context-efficiency Features (opt-in)
@@ -466,8 +531,8 @@ Full reference: [`doc/config.md`](config.md) §11.
 | Feature | Config | Where | Effect |
 |---------|--------|-------|--------|
 | Claude prompt caching | `[provider.claude] prompt_cache` | `ai/claude.rs::apply_prompt_cache` | Adds `cache_control` to system / last tool / last message block; repeated prefix served from Anthropic's cache |
-| opencode persistent session | `[provider.opencode] persistent_session` | `ai/opencode.rs` (`PersistState`, `complete_stream_local_persistent`) | Local mode only: reuse one server `session_id`, send only new user/tool turns; reset on `/clear` or system-prompt change; one stale-session retry |
-| Hybrid history-window mgmt | `[history]` | `history.rs` + `agent.rs::maybe_compact_history` | Summarize old span → drop oldest if still over budget; keeps system prefix + recent N turns |
+| opencode persistent session | `[provider.opencode] persistent_session` | `ai/opencode.rs` (`PersistState`, `complete_stream_local_persistent`) | Local mode only: reuse one server `session_id`, send only new user/tool turns; reset on `/clear` or system-prompt change; one stale-session retry; a new session gets the whole conversation |
+| Hybrid history-window mgmt | `[history]` | `history.rs` + `agent/compaction.rs::maybe_compact_history` | Summarize old span → drop oldest if still over budget; keeps system prefix + recent N turns |
 
 All three are independent and additive; with every flag off the request
 bodies and history handling are byte-for-byte unchanged.
@@ -483,9 +548,9 @@ installed program and exchange JSON with it over pipes. For `claude-cli` that
 puts two things outside agent-cli's control:
 
 - **Tools.** In the default `delegation` mode Claude Code executes its own
-  tools and reports them afterwards, so `ai/claude_code.rs` never converts a
+  tools and reports them afterwards, so `ai/claude_code/lines.rs` never converts a
   `tool_use` block into `ProviderEvent::ToolUse` — doing so would make
-  `agent.rs` run the same command a second time. The approval flow of §3.3 does
+  `agent/call.rs` run the same command a second time. The approval flow of §3.3 does
   not apply to them. `gateway` mode and `tools = []` pass
   `--tools "" --strict-mcp-config`, which leaves neither built-in tools nor the
   MCP servers of the user's Claude account and settings; only an `--mcp-config`
@@ -543,7 +608,7 @@ and no other process can connect.
   `reply`, exactly once. Hosted calls run one at a time, in the order they came.
 - **Not run.** If the event is ignored, the program gets an error as the answer.
   If the program withdraws the call or the turn ends, the question closes and a
-  running tool is abandoned.
+  running tool is abandoned, which ends a `bash` or `monitor` command.
 - **Time limit.** The clock of the turn stands still while a call is open.
   `max_tool_iterations` does not count hosted calls.
 - **Conversation.** The tools are fixed when a session or thread starts. Another

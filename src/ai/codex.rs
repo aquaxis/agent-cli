@@ -154,7 +154,7 @@ impl Provider for CodexProvider {
             self.kind_label,
             &self.context
         )?;
-        let mut state = OpenAiParseState::default();
+        let mut state = OpenAiParseState::new(self.kind_label);
         Ok(sse_events(
             resp.bytes_stream(),
             self.kind_label,

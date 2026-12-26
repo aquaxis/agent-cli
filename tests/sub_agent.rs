@@ -2,6 +2,9 @@
 //! main agent: it holds the other end of the socket pair the process has as its
 //! stdin. The provider is a local server that speaks the ollama protocol and
 //! plays back what each test wants the model to say.
+//!
+//! The last part tests with the same means how the other starts end: early, by a
+//! signal, or without an answer.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,6 +25,8 @@ const LIMIT: Duration = Duration::from_secs(20);
 enum Turn {
     Says(&'static str),
     Calls(&'static str, Value),
+    /// The text ends at the output limit, with this command to run if any.
+    CutOff(&'static str, Option<&'static str>),
     /// Starts an answer and never finishes it.
     Stalls(&'static str),
     Refuses,
@@ -52,7 +57,20 @@ impl Model {
                 };
                 let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n");
                 stream.write_all(head.as_bytes()).unwrap();
+                let reason = match turn {
+                    Turn::CutOff(..) => "length",
+                    _ => "stop",
+                };
                 let (message, done) = match turn {
+                    Turn::CutOff(text, command) => {
+                        let calls = command.map(|command| {
+                            json!({ "id": "c1", "function": {
+                                "name": "bash", "arguments": { "command": command }
+                            }})
+                        });
+                        let calls: Vec<_> = calls.into_iter().collect();
+                        (json!({ "content": text, "tool_calls": calls }), true)
+                    }
                     Turn::Says(text) => (json!({ "content": text }), true),
                     Turn::Calls(name, arguments) => {
                         let function = json!({ "name": name, "arguments": arguments });
@@ -62,7 +80,7 @@ impl Model {
                     Turn::Stalls(text) => (json!({ "content": text }), false),
                     Turn::Refuses => continue,
                 };
-                let line = json!({ "message": message, "done": done });
+                let line = json!({ "message": message, "done": done, "done_reason": reason });
                 stream.write_all(format!("{line}\n").as_bytes()).unwrap();
                 if !done {
                     stalled.push(stream);
@@ -141,6 +159,8 @@ enabled = ["bash", "read", "spawn"]
             .arg(&self.config)
             .current_dir(self.dir.path())
             .env("HOME", self.dir.path())
+            .env("XDG_RUNTIME_DIR", self.dir.path())
+            .env_remove("RUST_LOG")
             .env("NO_PROXY", "*")
             .env_remove("AGENT_CLI_CONFIG")
             .env("AGENT_CLI_ANCESTORS", "agent-MAIN");
@@ -173,6 +193,19 @@ enabled = ["bash", "read", "spawn"]
             link: Some(BufReader::new(ours)),
         }
     }
+}
+
+/// `child`'s exit, which has to come within the limit.
+fn exit_of(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + LIMIT;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    panic!("it is still running");
 }
 
 struct Sub {
@@ -215,14 +248,7 @@ impl Sub {
     }
 
     fn ended(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + LIMIT;
-        while Instant::now() < deadline {
-            if let Some(status) = self.process.try_wait().unwrap() {
-                return status;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the sub-agent is still running");
+        exit_of(&mut self.process)
     }
 }
 
@@ -411,15 +437,7 @@ fn other_agents_can_stop_it_but_not_use_it() {
 /// The main agent can disappear before the sub-agent has finished starting.
 #[test]
 fn a_slow_mcp_server_delays_neither_hello_nor_the_end() {
-    let extra = r#"[mcp]
-init_timeout_ms = 600000
-
-[[mcp.servers]]
-name = "slow"
-command = "sh"
-args = ["-c", "echo $$ > server.pid; exec sleep 600"]
-"#;
-    let home = Home::new("http://127.0.0.1:9", extra);
+    let home = Home::new("http://127.0.0.1:9", SLOW_SERVER);
     let pid_file = home.dir.path().join("server.pid");
     let mut sub = home.start(&[]);
     sub.hello();
@@ -538,4 +556,427 @@ fn wait_for(condition: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "it never happened");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// --- Starts that end early, and `one-shot` ---
+
+/// An MCP server that never answers and leaves its pid in `server.pid`.
+const SLOW_SERVER: &str = r#"[mcp]
+init_timeout_ms = 600000
+
+[[mcp.servers]]
+name = "slow"
+command = "sh"
+args = ["-c", "echo $$ > server.pid; exec sleep 600"]
+"#;
+
+fn send_signal(process: &Child, signal: libc::c_int) {
+    // Safety: plain kill(2) on a child that has not been waited for.
+    unsafe { libc::kill(process.id() as libc::pid_t, signal) };
+}
+
+impl Home {
+    /// The process whose pid a script has written to `name`.
+    fn process_of(&self, name: &str) -> PathBuf {
+        let read = || std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default();
+        wait_for(|| read().ends_with('\n'));
+        PathBuf::from(format!("/proc/{}", read().trim()))
+    }
+
+    /// Start with pipes for all three streams.
+    fn piped(&self, args: &[&str]) -> Child {
+        self.agent_cli()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Run a one-shot to its end: the exit code, stdout and stderr.
+    fn one_shot(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        let mut process = self.piped(args);
+        exit_of(&mut process);
+        outcome(process)
+    }
+}
+
+/// Exit code, stdout and stderr of a process that has ended.
+fn outcome(process: Child) -> (Option<i32>, String, String) {
+    let out = process.wait_with_output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Signal(libc::c_int),
+    Stop,
+}
+
+const ENDS: [End; 3] = [
+    End::Signal(libc::SIGTERM),
+    End::Signal(libc::SIGINT),
+    End::Stop,
+];
+
+/// End `process`, called `name`, while its MCP server connects, and look for
+/// what it leaves behind.
+fn end_while_connecting(home: &Home, process: &mut Child, name: &str, end: End) {
+    let server = home.process_of("server.pid");
+    assert!(server.exists());
+    assert_eq!(home.registry().len(), 2, "its entry and its socket");
+    match end {
+        End::Signal(signal) => send_signal(process, signal),
+        End::Stop => {
+            let stopped = home.agent_cli().args(["stop", name]).output().unwrap();
+            let said = String::from_utf8_lossy(&stopped.stdout).into_owned();
+            assert!(said.starts_with("stopped: "), "{said}");
+        }
+    }
+    assert_eq!(exit_of(process).code(), Some(0), "{name} {end:?}");
+    assert_eq!(home.registry(), Vec::<PathBuf>::new(), "{name} {end:?}");
+    wait_for(|| !server.exists());
+}
+
+#[test]
+fn a_start_can_be_ended_while_an_mcp_server_connects() {
+    for command in ["serve", "run"] {
+        for end in ENDS {
+            let home = Home::new("http://127.0.0.1:9", SLOW_SERVER);
+            let mut process = home.piped(&[command, "--name", command]);
+            end_while_connecting(&home, &mut process, command, end);
+        }
+    }
+}
+
+/// Its main agent asks it to end with a signal when the session does.
+#[test]
+fn a_sub_agent_can_be_ended_while_an_mcp_server_connects() {
+    for end in ENDS {
+        let home = Home::new("http://127.0.0.1:9", SLOW_SERVER);
+        let mut sub = home.start(&[]);
+        sub.hello();
+        sub.run(1, "never begun");
+        end_while_connecting(&home, &mut sub.process, "sub-1", end);
+    }
+}
+
+#[test]
+fn a_prompt_sent_to_a_start_that_is_given_up_is_answered() {
+    for command in ["serve", "run"] {
+        let model = Model::start(Vec::new());
+        let home = Home::new(&model.url, SLOW_SERVER);
+        let mut process = home.piped(&[command, "--name", command]);
+        home.process_of("server.pid");
+        let mut ask = home.piped(&["ask", command, "hello"]);
+        // It has no sign of its own that the prompt was accepted.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(ask.try_wait().unwrap().is_none(), "it waits for an answer");
+        send_signal(&process, libc::SIGTERM);
+        assert_eq!(exit_of(&mut process).code(), Some(0));
+        exit_of(&mut ask);
+        let (code, stdout, stderr) = outcome(ask);
+        assert_ne!(code, Some(0));
+        let said = format!("{stdout}{stderr}");
+        assert!(said.contains("the agent was cancelled"), "{said}");
+        assert!(model.requests().is_empty(), "the model was not asked");
+    }
+}
+
+#[test]
+fn a_signal_ends_a_one_shot_and_cleans_up() {
+    for (signal, name, code) in [
+        (libc::SIGINT, "SIGINT", 130),
+        (libc::SIGTERM, "SIGTERM", 143),
+    ] {
+        let stopped = format!("error: stopped by {name} before the answer was complete\n");
+
+        // In the middle of the answer.
+        let model = Model::start(vec![Turn::Stalls("half")]);
+        let home = Home::new(&model.url, "");
+        let mut process = home.piped(&["one-shot", "--quiet", "go"]);
+        wait_for(|| !model.requests().is_empty());
+        assert_eq!(home.registry().len(), 1);
+        send_signal(&process, signal);
+        exit_of(&mut process);
+        let (got, stdout, stderr) = outcome(process);
+        assert_eq!((got, stderr.as_str()), (Some(code), stopped.as_str()));
+        assert!(["", "half\n"].contains(&stdout.as_str()), "{stdout:?}");
+        assert_eq!(home.registry(), Vec::<PathBuf>::new());
+
+        // While an MCP server connects.
+        let home = Home::new("http://127.0.0.1:9", SLOW_SERVER);
+        let mut process = home.piped(&["one-shot", "--quiet", "go"]);
+        let server = home.process_of("server.pid");
+        send_signal(&process, signal);
+        exit_of(&mut process);
+        assert_eq!(outcome(process), (Some(code), String::new(), stopped));
+        assert_eq!(home.registry(), Vec::<PathBuf>::new());
+        wait_for(|| !server.exists());
+    }
+}
+
+/// `codex exec` works on without anybody who reads its output.
+#[test]
+fn a_signal_to_a_one_shot_ends_the_program_it_runs() {
+    let home = Home::new("http://127.0.0.1:9", "");
+    let codex = home.dir.path().join("codex");
+    let script = "#!/bin/sh\necho $$ > codex.pid\nexec sleep 600\n";
+    std::fs::write(&codex, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&codex, mode).unwrap();
+    let layer = home.dir.path().join("codex.toml");
+    let text = format!("[provider.codex-cli]\nbin = {codex:?}\ntransport = \"items\"\n");
+    std::fs::write(&layer, text).unwrap();
+    let mut process = home.piped(&[
+        "--config",
+        layer.to_str().unwrap(),
+        "--provider",
+        "codex-cli",
+        "one-shot",
+        "go",
+    ]);
+    let codex = home.process_of("codex.pid");
+    assert!(codex.exists());
+    send_signal(&process, libc::SIGTERM);
+    assert_eq!(exit_of(&mut process).code(), Some(143));
+    wait_for(|| !codex.exists());
+    assert_eq!(home.registry(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_one_shot_that_reaches_the_iteration_limit_fails_and_says_so() {
+    let call = || Turn::Calls("bash", json!({ "command": "true" }));
+    let model = Model::start(vec![call(), call(), Turn::Says("too late")]);
+    let home = Home::new(&model.url, "");
+    let layer = home.dir.path().join("limit.toml");
+    std::fs::write(&layer, "[runtime]\nmax_tool_iterations = 2\n").unwrap();
+    let args = ["--config", layer.to_str().unwrap(), "one-shot", "--quiet"];
+    let (code, stdout, stderr) = home.one_shot(&[&args[..], &["go"]].concat());
+    assert_eq!(code, Some(1));
+    assert!(!stdout.contains("too late"), "{stdout}");
+    assert_eq!(
+        stderr,
+        "error: max tool-use iterations reached; the answer is incomplete \
+         ([runtime] max_tool_iterations = 2)\n"
+    );
+    assert_eq!(home.registry(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_quiet_one_shot_prints_the_answer_and_errors_only() {
+    let turns = vec![Turn::Says("hi"), Turn::Says("hi"), Turn::Refuses];
+    let model = Model::start(turns);
+    let bad_server = "[[mcp.servers]]\nname = \"bad\"\ncommand = \"/nonexistent\"\n";
+    let home = Home::new(&model.url, bad_server);
+    let (code, stdout, stderr) = home.one_shot(&["one-shot", "hello"]);
+    assert_eq!((code, stdout.as_str()), (Some(0), "hi\n"));
+    assert!(stderr.contains("mcp server 'bad' skipped"), "{stderr}");
+
+    let quiet = ["one-shot", "--quiet", "hello"];
+    let answer = (Some(0), "hi\n".to_string(), String::new());
+    assert_eq!(home.one_shot(&quiet), answer);
+
+    let (code, _, stderr) = home.one_shot(&quiet);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("error: ") && stderr.contains("401"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_one_shot_with_a_cut_off_answer_fails_and_says_so_on_stderr() {
+    let notice = "[provider.ollama] length: the answer was cut off at the output limit \
+                  or the end of the context window";
+    let model = Model::start(vec![
+        Turn::CutOff("so far", None),
+        Turn::CutOff("first\n", Some("true")),
+        Turn::Says("second"),
+        Turn::CutOff("first\n", Some("true")),
+        Turn::CutOff("second", None),
+    ]);
+    let home = Home::new(&model.url, "");
+    let quiet = ["one-shot", "--quiet", "go"];
+    let failed = |stdout: &str, before: &str| {
+        let stderr = format!("{before}error: {notice}\n");
+        (Some(1), stdout.to_string(), stderr)
+    };
+    assert_eq!(home.one_shot(&quiet), failed("so far\n", ""));
+    // The call in the first answer is complete, so the second one counts.
+    let warning = format!("warning: {notice}\n");
+    let answered = (Some(0), "first\nsecond\n".to_string(), warning.clone());
+    assert_eq!(home.one_shot(&quiet), answered);
+    assert_eq!(home.one_shot(&quiet), failed("first\nsecond\n", &warning));
+    let sent = model.requests()[2]["messages"].to_string();
+    assert!(
+        sent.contains("first") && !sent.contains("cut off"),
+        "{sent}"
+    );
+}
+
+#[test]
+fn whoever_asked_learns_that_the_answer_was_cut_off() {
+    let model = Model::start(vec![Turn::CutOff("so far", None)]);
+    let home = Home::new(&model.url, "");
+    let mut serve = home.piped(&["serve", "--name", "peer"]);
+    wait_for(|| home.registry().len() == 2);
+    let (code, stdout, stderr) = home.one_shot(&["ask", "peer", "hello"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert!(
+        stderr.contains("the turn failed: [provider.ollama] length: ")
+            && stderr.contains("partial answer:\nso far"),
+        "{stderr}"
+    );
+    send_signal(&serve, libc::SIGTERM);
+    exit_of(&mut serve);
+}
+
+/// What `one-shot --help` says about the registry.
+#[test]
+fn a_one_shot_has_an_entry_that_is_not_listed() {
+    let model = Model::start(vec![Turn::Stalls("half")]);
+    let home = Home::new(&model.url, "");
+    let mut process = home.piped(&["one-shot", "--name", "once", "go"]);
+    wait_for(|| !model.requests().is_empty());
+    assert_eq!(home.registry().len(), 1);
+    let run = |args: &[&str]| {
+        let out = home.agent_cli().args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(run(&["list"]), "no agents running.\n");
+    assert_eq!(home.registry().len(), 1, "it stays until the end");
+    send_signal(&process, libc::SIGTERM);
+    exit_of(&mut process);
+    let help = run(&["one-shot", "--help"]);
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("enters itself into the registry"), "{help}");
+    assert!(!help.contains("no registry entry"), "{help}");
+}
+
+#[test]
+fn background_answers_with_piped_input() {
+    let home = Home::new("http://127.0.0.1:9", "");
+    let mut process = home.piped(&["run"]);
+    let mut stdin = process.stdin.take().unwrap();
+    stdin.write_all(b"/background\n/bg now\n/quit\n").unwrap();
+    assert_eq!(exit_of(&mut process).code(), Some(0));
+    let (_, _, stderr) = outcome(process);
+    let answer = "[background] nothing to hand over: no turn is running";
+    assert_eq!(stderr.matches(answer).count(), 2, "{stderr}");
+}
+
+// --- The command a tool runs when the process ends ---
+
+/// Leaves its pid in `command.pid`, does not listen to SIGTERM, and has an
+/// orphan that holds its output.
+const DEAF_COMMAND: &str = "trap '' TERM; (sleep 3; touch late) & \
+    (sh -c 'echo $$ > orphan.pid; exec sleep 600' &); \
+    echo $$ > command.pid; while sleep 0.1; do :; done";
+
+fn runs(process: &Path) -> bool {
+    let stat = std::fs::read_to_string(process.join("stat")).unwrap_or_default();
+    stat.rsplit_once(')')
+        .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+}
+
+fn calls_the_deaf_command() -> Model {
+    let call = json!({ "command": DEAF_COMMAND, "timeout_ms": 600_000 });
+    Model::start(vec![Turn::Calls("bash", call)])
+}
+
+/// Call `end`, and look for the command as soon as `gone` says that the process
+/// is.
+fn ends_with_its_command(home: &Home, what: &str, end: impl FnOnce(), gone: impl FnOnce()) {
+    let command = home.process_of("command.pid");
+    let orphan = home.process_of("orphan.pid");
+    assert!(runs(&command) && runs(&orphan), "{what}");
+    let begun = Instant::now();
+    end();
+    gone();
+    assert!(begun.elapsed() < Duration::from_secs(3), "{what}");
+    assert!(!runs(&command), "{what}: the command runs on");
+    assert!(!runs(&orphan), "{what}: the orphan runs on");
+    assert_eq!(home.registry(), Vec::<PathBuf>::new(), "{what}");
+    std::thread::sleep(Duration::from_millis(3_200).saturating_sub(begun.elapsed()));
+    assert!(!home.dir.path().join("late").exists(), "{what}");
+}
+
+#[test]
+fn a_process_that_is_ended_ends_the_command_it_runs() {
+    let one = |command: &'static str, end: End| {
+        let what = format!("{command} {end:?}");
+        let model = calls_the_deaf_command();
+        let home = Home::new(&model.url, "");
+        let mut process = match command {
+            "one-shot" => home.piped(&["one-shot", "go"]),
+            _ => home.piped(&[command, "--name", "it"]),
+        };
+        if command == "serve" {
+            wait_for(|| home.registry().len() == 2);
+            let sent = home.agent_cli().args(["send", "it", "go"]).output();
+            assert!(sent.unwrap().status.success());
+        } else if command == "run" {
+            process.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
+        }
+        let pid = process.id() as libc::pid_t;
+        let end = || match end {
+            End::Signal(signal) => {
+                // Safety: plain kill(2) on a child that has not been waited for.
+                unsafe { libc::kill(pid, signal) };
+                std::thread::sleep(Duration::from_millis(50));
+                unsafe { libc::kill(pid, signal) };
+            }
+            End::Stop => {
+                home.agent_cli().args(["stop", "it"]).output().unwrap();
+            }
+        };
+        let gone = || {
+            exit_of(&mut process);
+        };
+        ends_with_its_command(&home, &what, end, gone);
+    };
+    std::thread::scope(|scope| {
+        for command in ["one-shot", "serve", "run"] {
+            for end in ENDS {
+                // Nobody can reach a one-shot.
+                if (command, matches!(end, End::Stop)) != ("one-shot", true) {
+                    scope.spawn(move || one(command, end));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_sub_agent_that_loses_its_link_ends_the_command_it_runs() {
+    let model = calls_the_deaf_command();
+    let home = Home::new(&model.url, "");
+    let mut sub = home.start(&[]);
+    sub.hello();
+    sub.run(1, "go");
+    let ask = sub.receive().expect("a question");
+    sub.send(json!({ "kind": "answer", "request": ask["request"], "approved": true }));
+    home.process_of("command.pid");
+    let Sub { process, link } = &mut sub;
+    let gone = || {
+        exit_of(process);
+    };
+    ends_with_its_command(&home, "sub-agent", || *link = None, gone);
+}
+
+#[test]
+fn a_detached_agent_ends_the_command_it_runs() {
+    let model = calls_the_deaf_command();
+    let home = Home::new(&model.url, "");
+    let run = |args: &[&str]| {
+        let out = home.agent_cli().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    run(&["spawn", "--name", "it"]);
+    run(&["send", "it", "go"]);
+    let gone = || wait_for(|| home.registry().is_empty());
+    ends_with_its_command(&home, "detached", || run(&["stop", "it"]), gone);
 }

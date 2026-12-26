@@ -3,8 +3,8 @@
 //! Pure helpers used by the agent loop: a cheap token estimate, selection of
 //! the "old" span eligible for compaction, and transcript rendering for the
 //! summarization request. The actual provider summarization call and the
-//! splice/drop mutation live in `agent.rs`; everything here is side-effect free
-//! and unit-tested.
+//! splice/drop mutation live in `agent/compaction.rs`; everything here is
+//! side-effect free and unit-tested.
 
 use crate::ai::Message;
 

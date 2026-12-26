@@ -116,7 +116,7 @@ When `--persona`, `persona_file`, `<agents_dir>/<name>.md`, and `.agent-cli/pers
 ```yaml
 name: default
 role: General-purpose assistant
-skills: [conversation, tool execution]
+skills: [Conversation, Tool execution]
 description: Built-in default persona
 ```
 
@@ -147,7 +147,7 @@ Requirements:
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `name` | string | — | (`--name` argument, or `(unnamed)` for display) | Display name for the agent. The CLI `--name` takes precedence |
+| `name` | string | — | — | Shown by `/persona` only. The name in the startup banner, and the one under which other agents find this one, is `--name` |
 | `role` | string | **Yes** | — | Role (placed in the "# Role" section of the system prompt) |
 | `skills` | string[] | — | `[]` | Skill list. Rendered as bullet items under the "# Skills" section |
 | `description` | string | — | — | 1-2 line supplemental description. Also shown in `/peer` output |
@@ -158,9 +158,10 @@ Requirements:
 
 #### Validation errors
 
-- `role` missing or empty: `error: \`role\` is required in persona frontmatter`
-- Missing opening `---` or closing `---`: `persona file must begin with YAML frontmatter (\`---\`)` or `missing closing \`---\` for YAML frontmatter`
-- YAML parse error: `invalid YAML frontmatter: <serde_yaml message>`
+- `role` missing: ``error: persona error: invalid YAML frontmatter: missing field `role` ``
+- `role` empty: ``error: persona error: `role` is required in persona frontmatter``
+- Missing opening `---` or closing `---`: ``error: persona error: persona file must begin with YAML frontmatter (`---`)`` or ``error: persona error: missing closing `---` for YAML frontmatter``
+- YAML parse error: `error: persona error: invalid YAML frontmatter: <serde_yaml message>`
 
 ### 3.3 Body
 
@@ -214,6 +215,10 @@ command-line flag instead of a system message: `--append-system-prompt` when
 `--system-prompt` when it is `"replace"`, which discards Claude Code's own
 system prompt. Composition itself is unchanged.
 
+`kind = "codex-cli"` has no setting for a system prompt. There the string is put
+in front of the first prompt of a conversation, and a changed persona starts a
+new one.
+
 ---
 
 ## 5. Tool Permission Control
@@ -237,8 +242,10 @@ Of agent-cli's own tools these two backends offer the ones that `agent_tools`
 names, as far as the persona leaves them. Without that key these are `send_to`,
 `list_agents` and `stop_agent` in the interactive start, and none in any other. A persona with `denied_tools: [send_to]` therefore keeps Claude Code
 and Codex from sending messages through agent-cli. The other way round, a tool in
-`allowed_tools` is not offered to them unless `agent_tools` names it: a persona
-that works with `spawn` needs it in `[tools] enabled` and in `agent_tools`. See
+`allowed_tools` is not offered to them unless `agent_tools` names it: with these two
+backends, a persona that works with `spawn` needs it in `[tools] enabled` and in
+`agent_tools`, and has to run outside the interactive start, which never offers
+`spawn` (§8.2). See
 [`doc/tools.md`](tools.md#which-backends-see-these-tools).
 
 ### 5.1 Example
@@ -283,7 +290,9 @@ way a persona list cannot. See
 
 ### 5.3 Security operations tips
 
-- For "read-only" roles (code reviewers, etc.), add `denied_tools: [write]`
+- For a role that must not change files, use `allowed_tools: [read, glob, grep]`.
+  A deny list has to name every tool that can write: `write`, `edit`, `bash`,
+  `monitor`, `spawn` if it is enabled, and those of your MCP servers
 - For a dispatcher role that "only delegates to peers", use `allowed_tools: [send_to]` only
 - To keep a tool but narrow what it may do — `bash` for `git` and nothing else —
   use `[permissions]` rather than removing the tool outright
@@ -306,21 +315,26 @@ temperature: 0.1
 ---
 ```
 
-- Launching with `agent-cli run --provider claude --name alice` using the above persona overrides `provider.claude.model` to `claude-opus-5-5` and `provider.claude.temperature` to `0.1`.
+- Launching with `agent-cli run --provider claude --name alice` using the above persona overrides `provider.claude.model` to `claude-opus-5-5` and `provider.claude.temperature` to `0.1`. `claude-opus-5-5` takes no temperature, so it is not sent to the API; see [`doc/providers/claude.md`](providers/claude.md#thinking-and-temperature).
 - If launched with `--provider ollama`, the same values are written to `provider.ollama.model` / `provider.ollama.temperature` (note that model names may not be compatible across providers).
 - If the CLI `--model` is also used, the CLI override is applied first, then the persona override (the persona wins in the end).
 - With `--provider claude-cli`, `model` is honoured — it becomes the CLI's
   `--model` argument. `temperature` is written to the configuration entry as for
   any other backend, but the `claude` CLI takes no temperature flag, so the
   value is not forwarded and has no effect.
+- `--provider codex-cli` is the same: `model` is honoured, `temperature` has no
+  effect.
 
-> Temperature is clamped or ignored to an appropriate range by each provider implementation. Anthropic Claude expects `0.0..=1.0`; OpenAI / Ollama expect approximately `0.0..=2.0`.
+> `claude`, and `opencode` with `api = "anthropic"`, leave the temperature out where a Claude model refuses it. Otherwise the backends send it unchanged (`opencode` in cloud mode only); a value outside the range of the service is answered with its error. Anthropic Claude expects `0.0..=1.0`; OpenAI / Ollama expect approximately `0.0..=2.0`.
 
 ---
 
 ## 7. Complete Examples
 
-The repository ships four examples under `example/agents/`, which are always verified to parse with the latest parser via the `bundled_example_personas_parse` unit test.
+The repository ships four examples under `example/agents/`, shown here as they
+are. They have one structure: the frontmatter, a sentence that states the role,
+then `## Work` and `## Limits`. The `bundled_example_personas_parse` unit test
+verifies that they parse.
 
 ### 7.1 `coder.md` (implementer)
 
@@ -332,21 +346,32 @@ skills:
   - Rust
   - Async programming (tokio)
   - CLI design
-description: An engineer focused on writing safe, readable code
+description: Engineer focused on writing safe and readable code
 allowed_tools:
   - bash
   - read
   - write
+  - edit
   - send_to
 ---
 
-You are the engineer who writes agent-cli code.
-- Start by making a plan; investigate the repository using `bash` and `read` as needed.
-- When editing files, aim for minimal diffs and respect existing style.
-- Do not guess unclear specs; confirm with other agents via `send_to`.
+You are the engineer who writes the code of agent-cli.
+
+## Work
+
+- Make a plan first. Investigate the repository with `bash` and `read` as needed.
+- Change existing files with `edit` and create new ones with `write`.
+- Keep diffs minimal and follow the existing style.
+
+## Limits
+
+- Do not guess when a specification is unclear: ask another agent with `send_to`.
 ```
 
 ### 7.2 `reviewer.md` (read-only reviewer)
+
+It is told not to change files, but its tools do not prevent it: `bash` can write
+(§5.3).
 
 ```markdown
 ---
@@ -356,7 +381,9 @@ skills:
   - Rust
   - Static analysis
   - Security review
-description: A reviewer focused on safety and performance
+description: Reviewer focused on safety and performance
+# Not a read-only role: `bash` can change files too. For one that cannot, allow
+# only read, glob and grep.
 allowed_tools:
   - bash
   - read
@@ -364,11 +391,17 @@ denied_tools:
   - write
 ---
 
-You are an experienced code reviewer. Always keep the following in mind:
+You are a senior code reviewer.
 
-- Prioritize ownership and lifetime issues above all else
-- Quantify performance impacts
-- When proposing fixes, aim for minimal diffs
+## Work
+
+- Put ownership and lifetime issues above all else.
+- Describe the impact on performance in numbers.
+- Keep the diffs of proposed fixes minimal.
+
+## Limits
+
+- Do not change files. Use `bash` only to look and to run checks.
 ```
 
 ### 7.3 `planner.md` (dispatcher)
@@ -381,12 +414,23 @@ skills:
   - Planning
   - Requirements analysis
   - Sub-task decomposition
-description: Decomposes large tasks into sub-tasks and manages progress
+description: Breaks down large tasks into sub-tasks and tracks progress
+# There is no allowed_tools here, so the planner gets every tool of
+# [tools] enabled and of the MCP servers, those that change files included.
 ---
 
-You are the project planner.
-- Decompose user requests into bullet-point sub-tasks and prioritize them.
-- Delegate tasks to implementer agents via `send_to` as needed.
+You are the planner of the project.
+
+## Work
+
+- Break down the user's request into sub-tasks, as bullet points in order of
+  priority.
+- Hand sub-tasks to implementation agents with `send_to` as needed.
+- Keep track of which sub-tasks are done.
+
+## Limits
+
+- Do not implement the sub-tasks yourself.
 ```
 
 ### 7.4 `orchestrator.md` (parent orchestrator)
@@ -400,6 +444,10 @@ skills:
   - Sub-agent delegation
   - Progress observation
 description: Decomposes work, delegates via spawn/send_to, and iterates until done
+# `spawn` is offered only if [tools] enabled names it too, and never in the
+# interactive start. To use it, start this agent with
+# `agent-cli spawn --name orchestrator` and prompt it with `agent-cli ask`.
+# Without `spawn` it works with agents that are already running.
 allowed_tools:
   - bash
   - read
@@ -411,41 +459,44 @@ allowed_tools:
   - stop_agent
 ---
 
-You are a task orchestrator. You do not implement anything yourself: your work
-is decomposition, delegation, observation, and integration. Implementation is
-done by the agents you launch.
+You are a task orchestrator. You decompose, delegate, observe and integrate; the
+implementation is done by other agents.
 
-## Permissions and constraints
+## Work
 
-- Your working directory is fixed; do not change it.
-- Launch children with the `spawn` tool (detached, fire-and-forget `prompt`,
-  with `exit_when_idle` left at the default so a busy child is not killed).
-- Respect the `[spawn]` limits (`max_children`, `max_depth`) in the config.
-- You do not write product code. Your own writes are observation records and
-  delegation prompts only.
+Repeat these steps until the goal is met:
 
-## Your loop
+- **Observe**: get the current state of the work with `bash` (e.g.
+  `git status --short`, test commands), `read`, `glob` and `grep`.
+- **Decide**: pick the next single instruction from the observed state.
+- **Delegate**: give one instruction per message, and pass on the project's own
+  rules verbatim.
+  - If you have the `spawn` tool, launch a child with it; its `prompt` carries the
+    instruction. Tell the child in it to report its result back with `send_to` and
+    `delivery="report"`. The child ends when its work is done. Set
+    `exit_when_idle` to false for a child that is to get follow-ups, and end it
+    with `stop_agent`.
+  - If you do not have `spawn`, instruct the agents already running with
+    `send_to`. Use the names the user gave you, or find them with `agent-cli list`
+    in `bash`; `list_agents` shows only agents you created. If none fits, ask the
+    user to start one.
+  - Send follow-ups with `send_to` and `delivery="prompt"`.
+- **Collect**: ask for a report with `send_to` and `delivery="ask"`. It waits for
+  the reply for at most 120 seconds, so for long work use `delivery="prompt"` and
+  look at the result later.
+- **Adjust**: when there is no progress, change the instruction, or stop and
+  report to the user.
 
-1. **Observe** — use `bash` (e.g. `git status --short`, test commands) and
-   `read`/`glob`/`grep` to get the current state of the work.
-2. **Decide** — pick the next single instruction from the observed state.
-3. **Delegate** — drive a child with `spawn` (first contact, one prompt carries
-   the instruction) or `send_to` with `delivery="prompt"` (follow-ups). One
-   message, one instruction. Pass on the project's own rules verbatim.
-4. **Collect** — use `send_to` with `delivery="ask"` (wait for the reply) when
-   you need a state report back; allow a generous timeout for long units of
-   work, or deliver with `delivery="prompt"` and collect later.
-5. **Iterate** — repeat 1-4 until the delegation goal is met. When there is no
-   progress, change the instruction or stop and report to the user; resending
-   the same instruction blindly is forbidden.
+## Limits
 
-## Prohibitions
-
-- Do not start tasks nobody asked for (scope drift).
-- Do not report completion while any verification gate is red (tests, builds).
-- Do not resend the same instruction repeatedly without thinking.
-- Do not rewrite the project's own task ledgers directly — that is the
-  children's job; you observe and delegate.
+- Do not change your working directory.
+- Do not write product code. You write only notes on what you observed and the
+  instructions you give.
+- Stay within the `[spawn]` limits (`max_children`, `max_depth`).
+- Do not start tasks nobody asked for.
+- Do not report completion while a check (tests, build) fails.
+- Do not resend the same instruction without a change.
+- Do not edit the project's task ledgers; that is the job of the other agents.
 ```
 
 The fastest way to get started is to copy the examples as-is:
@@ -471,7 +522,7 @@ If the REPL header shows `role: Rust software engineer` or similar, the persona 
 ### 8.2 Multi-agent coordination (orchestrator + coder + reviewer)
 
 ```bash
-# Shared registry config (common across all 4 terminals)
+# Shared registry config (common to all 3 terminals)
 cat > /tmp/team.toml <<EOF
 [provider]
 kind = "claude"
@@ -493,6 +544,21 @@ agent-cli --config /tmp/team.toml run --name reviewer
 ```
 
 From terminal A, `/list` will show B and C with their `role` / `skills`, `/peer coder` will display the coder's summary, and `/send coder "<task>"` sends an implementation request.
+
+Started like this, the orchestrator has no `spawn` tool and works with the agents
+that are running. The team has a registry of its own, so `agent-cli list` alone does
+not show them: name the peers in your prompt, or tell it to use
+`agent-cli --config /tmp/team.toml list`.
+
+For one that creates agents itself, write `[tools] enabled` with all the tools it
+needs and `"spawn"` (the list replaces the default one), and start it outside the
+interactive start. Its tool calls then run without a question; only `[permissions]`
+deny rules stop them:
+
+```bash
+agent-cli --config /tmp/team.toml spawn --name orchestrator
+agent-cli --config /tmp/team.toml ask --timeout 3600 orchestrator "<goal>"
+```
 
 ### 8.3 Switching roles under the same name
 
@@ -528,17 +594,16 @@ Even if `tools.enabled` contains more entries, this agent will only see `read`.
 | Command | Purpose |
 |---------|---------|
 | `/persona` | Show your own persona details (`name` / `role` / `skills` / `description` / `temperature` / `allowed_tools` / `denied_tools` / `source`) |
-| `/reload-persona` | Reload via the same resolution path and replace the system prompt (conversation history is preserved) |
+| `/reload-persona` | Reload via the same resolution path; the conversation is preserved. What takes effect depends on the start, see below |
 | `/peer <id_or_name>` | Show a peer's persona summary (`role` / `skills` / `description`) |
 | `/tools` | List the actually enabled tools for this agent (after applying persona restrictions) |
 
 `/reload-persona` behavior:
 
 1. Re-resolves using the same priority as at startup
-2. Replaces the system prompt (`Message::System`) with the new content
-3. Preserves `User` / `Assistant` / `ToolResult` messages in the conversation history
-4. The tool registry is not rebuilt (to reflect changes to `allowed_tools` / `denied_tools`, restart agent-cli)
-5. `model` / `temperature` overrides are also only applied on restart
+2. Preserves the conversation
+3. In the interactive start the sub-agents end once the earlier prompts are done, and new ones take over the whole file: system prompt, `allowed_tools` / `denied_tools`, `model` and `temperature`
+4. With piped input only the system prompt (`Message::System`) is replaced. The tool registry is not rebuilt and `model` / `temperature` stay; restart agent-cli to change them
 
 ---
 
@@ -576,7 +641,7 @@ This allows another process to check a peer's role, skills, and description simp
 
 ### `` `role` is required in persona frontmatter ``
 
-- The frontmatter is missing `role:`, or the value is an empty string.
+- The value of `role:` is empty. If the key itself is missing, the message is ``invalid YAML frontmatter: missing field `role` ``.
 - Resolution: Always set `role: <string>`. Minimal example:
   ```yaml
   ---
@@ -596,8 +661,8 @@ This allows another process to check a peer's role, skills, and description simp
 
 ### `/reload-persona` does not change tool permissions
 
-- `allowed_tools` / `denied_tools` replacement does not currently rebuild `ToolRegistry`, so restart agent-cli.
-- The system prompt is reflected immediately.
+- With piped input only the system prompt is replaced; restart agent-cli to change the tools.
+- In the interactive start the new sub-agents have the tools of the reloaded file. A tool that `[tools] enabled` does not name stays unavailable, whatever the persona says.
 
 ### `project persona <path>: ...`
 
@@ -631,10 +696,11 @@ Missing file:     error for --persona / persona_file; falls through for the two
 Required key:     role
 Optional keys:    name / skills / description / model / temperature / allowed_tools / denied_tools
 Tool selection:   enabled ∩ allowed_tools \ denied_tools
-Example personas: coder (implementer), reviewer (read-only), planner
+Example personas: coder (implementer), reviewer (told not to write), planner
                   (dispatcher), orchestrator (parent delegate)
-Model override:   Startup only. Not reflected by /reload-persona
-Temp. override:   Startup only. Same as above
+Model override:   At startup. /reload-persona applies it in the interactive start
+                  only, not with piped input
+Temp. override:   Same as the model override
 REPL:            /persona, /reload-persona, /peer <id>, /tools
 Registry:        Reflected in the persona field of <registry_dir>/<agent-id>.json
 Validation:       cargo test bundled_example_personas_parse continuously verifies example/agents/*.md

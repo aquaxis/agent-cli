@@ -77,7 +77,7 @@ pub enum Role {
     /// dim cyan so it reads as a companion of the progress display rather
     /// than as a log line.
     Peer,
-    /// The scrolled view's marker row (「Message below」, `app.rs`'s
+    /// The scrolled view's marker row (「Message below」, `app/paint.rs`'s
     /// `SCROLLED_MARK`): reverse video like `Selection`, so the label reads
     /// inverted against the block the view sits over.
     Scrolled,

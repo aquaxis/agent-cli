@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -88,8 +87,19 @@ pub trait Tool: Send + Sync {
     async fn invoke(&self, args: Value, ctx: &ToolCtx) -> Result<ToolOutput>;
 }
 
+/// The tools an agent has, in the order the model is told of them: that of
+/// `[tools] enabled`, then those of the MCP servers. The same configuration gives
+/// the same order in every process, which a provider's prompt cache needs.
 pub struct ToolRegistry {
-    pub tools: HashMap<String, Arc<dyn Tool>>,
+    tools: Vec<(String, Arc<dyn Tool>)>,
+}
+
+/// Cut `text` to at most `max` bytes, at the end of a character, and say so.
+fn cut_output(text: &mut String, max: usize) {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+        text.push_str("\n...[truncated]");
+    }
 }
 
 /// Map a tool name from config (possibly a pre-rename legacy name) to its
@@ -106,7 +116,7 @@ fn canonical_tool_name(s: &str) -> &str {
 
 impl ToolRegistry {
     pub fn build(cfg: &Config, allowed: Option<&[String]>, denied: Option<&[String]>) -> Self {
-        let mut tools: HashMap<String, Arc<dyn Tool>> = HashMap::new();
+        let mut tools: Vec<(String, Arc<dyn Tool>)> = Vec::new();
         let timeout_ms = cfg.tools.bash.timeout_ms;
         let max_kb = cfg.tools.bash.max_output_kb;
         let candidates: Vec<(&str, Arc<dyn Tool>)> = vec![
@@ -127,17 +137,14 @@ impl ToolRegistry {
             ),
             ("webfetch", Arc::new(webfetch::WebFetchTool)),
         ];
+        let enabled = &cfg.tools.enabled;
+        let place = |name: &str| enabled.iter().position(|t| canonical_tool_name(t) == name);
         for (name, tool) in candidates {
             // Backward compatibility: accept the pre-rename tool names in the
             // `enabled` list (shell -> bash, fs_read -> read, fs_write -> write)
             // so existing config files keep working after the Claude-Code-aligned
             // rename. Without this, old configs would silently lose those tools.
-            if !cfg
-                .tools
-                .enabled
-                .iter()
-                .any(|t| canonical_tool_name(t) == name)
-            {
+            if place(name).is_none() {
                 continue;
             }
             if let Some(allow) = allowed {
@@ -150,8 +157,9 @@ impl ToolRegistry {
                     continue;
                 }
             }
-            tools.insert(name.to_string(), tool);
+            tools.push((name.to_string(), tool));
         }
+        tools.sort_by_key(|(name, _)| place(name));
         ToolRegistry { tools }
     }
 
@@ -178,18 +186,22 @@ impl ToolRegistry {
                     continue;
                 }
             }
-            self.tools.insert(key, tool);
+            match self.tools.iter_mut().find(|(name, _)| *name == key) {
+                Some(known) => known.1 = tool,
+                None => self.tools.push((key, tool)),
+            }
         }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        let (_, tool) = self.tools.iter().find(|(n, _)| n == name)?;
+        Some(tool.clone())
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools
-            .values()
-            .map(|t| ToolSpec {
+            .iter()
+            .map(|(_, t)| ToolSpec {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
                 schema: t.schema(),
@@ -198,7 +210,7 @@ impl ToolRegistry {
     }
 
     pub fn names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.tools.keys().cloned().collect();
+        let mut v: Vec<String> = self.tools.iter().map(|(name, _)| name.clone()).collect();
         v.sort();
         v
     }
@@ -337,5 +349,48 @@ max_output_kb = 256
             reg2.get("bash").is_none(),
             "bash should be filtered out by allowlist"
         );
+    }
+
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl Tool for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn schema(&self) -> Value {
+            Value::Null
+        }
+        async fn invoke(&self, _: Value, _: &ToolCtx) -> Result<ToolOutput> {
+            Ok(ToolOutput::ok(""))
+        }
+    }
+
+    #[test]
+    fn the_tools_are_offered_in_the_configured_order() {
+        let mut cfg = default_cfg();
+        cfg.tools.enabled = ["webfetch", "shell", "grep", "bash", "read", "edit"]
+            .map(String::from)
+            .to_vec();
+        let mut reg = ToolRegistry::build(&cfg, None, None);
+        reg.attach(
+            vec![Arc::new(Named("mcp__z__b")), Arc::new(Named("mcp__a__a"))],
+            None,
+            None,
+        );
+        let offered: Vec<String> = reg.specs().into_iter().map(|s| s.name).collect();
+        let expected = [
+            "webfetch",
+            "bash",
+            "grep",
+            "read",
+            "edit",
+            "mcp__z__b",
+            "mcp__a__a",
+        ];
+        assert_eq!(offered, expected);
     }
 }

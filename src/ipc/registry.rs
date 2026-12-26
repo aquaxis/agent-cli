@@ -161,6 +161,10 @@ pub fn list_entries(dir: &Path) -> Result<Vec<RegistryEntry>> {
             Ok(p) => p,
             Err(_) => continue,
         };
+        // A `one-shot` has no socket: nobody can reach it, so it is not listed.
+        if parsed.socket.as_os_str().is_empty() && pid_alive(parsed.pid) {
+            continue;
+        }
         if !parsed.socket.exists() {
             // Clean up stale entries
             let _ = std::fs::remove_file(&path);
@@ -244,6 +248,38 @@ pub fn resolve_peer(dir: &Path, key: &str) -> Result<RegistryEntry> {
     Err(AppError::registry(format!(
         "peer not found by id or name: {key}"
     )))
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// An entry for the process `pid`.
+    pub(crate) fn entry(pid: u32, socket: &Path) -> RegistryEntry {
+        RegistryEntry {
+            id: AgentId::new(),
+            name: Some("test".into()),
+            group: None,
+            pid,
+            started_at: Utc::now(),
+            provider: "mock".into(),
+            model: "mock".into(),
+            socket: socket.to_path_buf(),
+            persona: None,
+            ancestors: Vec::new(),
+            turn: None,
+        }
+    }
+
+    pub(crate) async fn gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !pid_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +417,28 @@ mod tests {
         let entry = sample(None);
         let raw = serde_json::to_string(&entry).unwrap();
         assert!(!raw.contains("\"group\""));
+    }
+
+    /// It has no socket, which nobody else's entry lacks while its process runs.
+    #[test]
+    fn the_entry_of_a_one_shot_stays_unlisted_until_its_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let write = |pid: u32, socket: &Path| {
+            let entry = testing::entry(pid, socket);
+            let path = dir.path().join(format!("{}.json", entry.id));
+            std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+            path
+        };
+        let own = std::process::id();
+        let one_shot = write(own, Path::new(""));
+        let dead_one_shot = write(ended.id(), Path::new(""));
+        let without_its_socket = write(own, &dir.path().join("gone.sock"));
+        assert!(list_entries(dir.path()).unwrap().is_empty());
+        assert!(one_shot.exists());
+        assert!(!dead_one_shot.exists());
+        assert!(!without_its_socket.exists());
     }
 
     #[test]

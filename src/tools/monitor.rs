@@ -9,6 +9,7 @@ use tokio::time::timeout;
 
 use crate::agent::AgentEvent;
 use crate::error::Result;
+use crate::shell::ToolJob;
 use crate::tools::{Tool, ToolCtx, ToolOutput};
 
 pub struct MonitorTool;
@@ -66,19 +67,16 @@ impl Tool for MonitorTool {
         }
 
         let to_ms = parsed.timeout_ms.unwrap_or(60_000);
-        let mut cmd = Command::new("bash");
-        cmd.arg("-lc").arg(&parsed.command);
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = match cmd.spawn() {
+        let mut job = match ToolJob::spawn(&parsed.command) {
             Ok(c) => c,
             Err(e) => return Ok(ToolOutput::err(format!("spawn error: {e}"))),
         };
-        let stdout = child.stdout.take().expect("piped stdout");
+        let stdout = job.child.stdout.take().expect("piped stdout");
         let mut reader = BufReader::new(stdout).lines();
+        let mut stderr = job.child.stderr.take().expect("piped stderr");
 
         let mut collected: Vec<String> = Vec::new();
-        let timed_out = timeout(Duration::from_millis(to_ms), async {
+        let collect = async {
             while let Ok(Some(line)) = reader.next_line().await {
                 collected.push(line.clone());
                 if let Some(tx) = &ctx.event_tx {
@@ -91,12 +89,26 @@ impl Tool for MonitorTool {
                         .await;
                 }
             }
+        };
+        // Not part of the result, but a full pipe would stop the command.
+        let drain = async {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            std::future::pending().await
+        };
+        let timed_out = timeout(Duration::from_millis(to_ms), async {
+            tokio::select! {
+                _ = collect => {}
+                () = drain => {}
+            }
         })
         .await
         .is_err();
-        // Best-effort kill on timeout.
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        if timed_out {
+            job.end().await;
+        } else {
+            let _ = job.child.kill().await;
+            job.finished();
+        }
 
         let mut body = collected.join("\n");
         if timed_out {
@@ -151,5 +163,51 @@ mod tests {
             "content: {}",
             out.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_command_is_ended_with_all_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        // The shell waits for a second one, which does the work.
+        let command = format!("bash -c 'sleep 1.5; touch {}'; true", late.display());
+        let out = MonitorTool
+            .invoke(json!({"command": command, "timeout_ms": 500}), &ctx())
+            .await
+            .unwrap();
+        assert!(!out.ok);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(!late.exists(), "went on running");
+    }
+
+    /// The shell that started it has ended, so only the output pipe leads to it.
+    #[tokio::test]
+    async fn a_timed_out_command_is_ended_with_an_orphan_that_holds_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let path = late.display();
+        for orphan in [
+            "(sleep 1.5; touch",
+            "(setsid sh -c 'sleep 1.5; touch \"$0\"'",
+        ] {
+            let command = format!("{orphan} {path}) & exit 0");
+            let out = MonitorTool
+                .invoke(json!({"command": command, "timeout_ms": 500}), &ctx())
+                .await
+                .unwrap();
+            assert!(!out.ok, "{}", out.content);
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert!(!late.exists(), "went on running: {command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn much_output_on_stderr_does_not_stop_the_command() {
+        let command = "printf '%0300000d' 0 >&2; echo done";
+        let out = MonitorTool
+            .invoke(json!({"command": command, "timeout_ms": 5_000}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!((out.ok, out.content.as_str()), (true, "done"));
     }
 }

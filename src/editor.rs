@@ -2,7 +2,7 @@
 //!
 //! Pure data model for in-terminal single-line editing with up/down arrow-key
 //! history browsing. The terminal I/O (crossterm raw-mode, key events, line
-//! redrawing) lives in `app.rs`; this module only manages the edit buffer and
+//! redrawing) lives in `app/`; this module only manages the edit buffer and
 //! history cursor.
 
 /// Display width (number of terminal columns) of an arbitrary string. Full-width
@@ -569,7 +569,7 @@ mod tests {
 
     // Tests for consecutive-duplicate dedup during navigation These tests verify
     // that navigate_up/navigate_down work correctly with deduplicated history
-    // snapshots (as constructed by app.rs's dedup_consecutive).
+    // snapshots (as constructed by app/history.rs's dedup_consecutive).
 
     #[test]
     fn navigate_up_skips_consecutive_duplicates() {

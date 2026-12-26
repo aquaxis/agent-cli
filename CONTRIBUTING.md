@@ -58,8 +58,8 @@ PRs that add, change, or deprecate features must update the relevant documents *
 - `doc/tools.md` (tool specifications)
 - `doc/personas.md` (persona format / resolution changes)
 - `doc/troubleshooting.md` (known failures and fixes)
-- `example/config.example.toml` **and** the `DEFAULT_CONFIG` template in `src/config.rs` (both claim to cover every section; a new config key belongs in both)
-- The REPL's own `/help` text in `src/app.rs` (it is the only documentation a user sees inside the session — new commands *and* new prompt behaviours belong there)
+- `example/config.example.toml` **and** the `DEFAULT_CONFIG` template in `src/config/load.rs` (both claim to cover every section; a new config key belongs in both)
+- The REPL's own `/help` text in `src/app/slash/help.rs` (it is the only documentation a user sees inside the session — new commands *and* new prompt behaviours belong there)
 - `CHANGELOG.md` (`[Unreleased]` section with Added / Changed / Fixed / Removed; list the documents you touched in the entry's "Docs updated:" line)
 - `rustdoc` (public APIs require `///`)
 
@@ -85,7 +85,7 @@ When a change alters behaviour that an existing document already describes, **re
 
 1. Create `src/tools/<name>.rs` and implement `trait Tool`
 2. Add to the table in `src/tools/mod.rs::ToolRegistry::build`
-3. Consider adding to `tools.enabled` in the default config `src/config.rs::DEFAULT_CONFIG`
+3. Consider adding to `tools.enabled` in the default config `src/config/load.rs::DEFAULT_CONFIG`
 4. Document argument schema, return values, and limitations in `doc/tools.md`
 5. Tests: `tokio::test` for success and error cases
 6. Verify that the tool can be controlled via persona `allowed_tools` / `denied_tools`

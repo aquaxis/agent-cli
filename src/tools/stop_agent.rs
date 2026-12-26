@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::commands::{self, Stop};
 use crate::error::Result;
 use crate::ipc::registry;
 use crate::tools::{Tool, ToolCtx, ToolOutput};
@@ -58,12 +59,21 @@ impl Tool for StopAgentTool {
             return Ok(ToolOutput::err(why));
         }
 
-        match crate::commands::stop_peer(&ctx.registry_dir, key).await {
-            Ok(_) => Ok(ToolOutput::ok(format!(
-                "stopped {} (name={})",
-                target.id,
-                target.name.as_deref().unwrap_or("-")
-            ))),
+        let agent = format!(
+            "{} (name={})",
+            target.id,
+            target.name.as_deref().unwrap_or("-")
+        );
+        match commands::request_stop(&ctx.registry_dir, key).await {
+            Ok((_, outcome)) => Ok(ToolOutput::ok(match outcome {
+                Stop::Done => format!("stopped {agent}"),
+                Stop::Draining => {
+                    format!("asked {agent} to stop; it is still finishing and then ends by itself")
+                }
+                Stop::Signalled => {
+                    format!("could not reach {agent}, sent it SIGTERM; its end is not confirmed")
+                }
+            })),
             Err(e) => Ok(ToolOutput::err(format!("could not stop {key:?}: {e}"))),
         }
     }
@@ -238,5 +248,45 @@ mod tests {
         assert!(err.contains("the agent that created you"), "{err}");
         let err = stop_permission(&entry(&me, &[]), &me, &[], "me").unwrap_err();
         assert!(err.contains("this agent itself"), "{err}");
+    }
+
+    /// A child that acknowledges the request, and ends `after` it or not at all.
+    async fn stop_a_child_that_ends(after: Option<std::time::Duration>) -> String {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let me = register(dir, "me", &[]).await;
+        let child = register(dir, "child", std::slice::from_ref(&me)).await;
+        let socket = dir.join(format!("{}.sock", child.as_str()));
+        std::fs::remove_file(&socket).unwrap();
+        let _server = crate::ipc::server::IpcServer::bind(socket.clone())
+            .await
+            .unwrap();
+        if let Some(after) = after {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                std::fs::remove_file(socket).unwrap();
+            });
+        }
+        let out = StopAgentTool
+            .invoke(json!({"agent": "child"}), &ctx(dir, me, &[]))
+            .await
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains(child.as_str()), "{}", out.content);
+        assert!(out.content.contains("(name=child)"), "{}", out.content);
+        out.content
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_gone_is_reported_as_stopped() {
+        let said = stop_a_child_that_ends(Some(std::time::Duration::from_millis(300))).await;
+        assert!(said.starts_with("stopped "), "{said}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_still_runs_is_not_reported_as_stopped() {
+        let said = stop_a_child_that_ends(None).await;
+        assert!(!said.contains("stopped"), "{said}");
+        assert!(said.contains("still finishing"), "{said}");
     }
 }

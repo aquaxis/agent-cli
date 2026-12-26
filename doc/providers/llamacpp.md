@@ -59,14 +59,14 @@ seed           = 0      # --seed (reproducibility)
 
 `top_k`, `min_p`, `repeat_penalty`, `repeat_last_n`, and `seed` are llama.cpp
 extensions to the OpenAI schema; the llama.cpp server honors them on
-`/v1/chat/completions`. (These options apply to the `llama.cpp` backend only.)
+`/v1/chat/completions`. (Apart from `max_tokens` and `temperature`, these options apply to the `llama.cpp` backend only.)
 
 ## Supported Features
 
 | Feature | Support | Notes |
 |---------|---------|-------|
 | Streaming | ✓ | SSE (OpenAI-compatible) |
-| Tool use | △ | Depends on server build / model. Disabled if not working |
+| Tool use | ✓ (model-dependent) | `tool_calls` in the answer are run, several in one answer included. Needs `--jinja` and a model whose template has tools |
 | Thinking | ✗ | Not supported |
 
 ## Verification
@@ -87,6 +87,7 @@ Any OpenAI-compatible chat model that runs on llama.cpp (e.g. `llama3`, `qwen2.5
 
 - Even with the same OpenAI-compatible API, different servers may have slight differences in `tool_calls` format or role representation. If tools don't work, try setting `[tools] enabled` to empty and verify text-only responses first.
 - Tool calling requires `--jinja` at server startup to work correctly.
+- An answer that ends with the finish reason `length` (output limit, or the context window is full) is reported as `[provider.llama.cpp] length: the answer was cut off …`. The prompt then counts as failed, and `one-shot` exits 1. A tool call cut in half is not run; complete ones run, and the turn goes on.
 
 ## Troubleshooting
 

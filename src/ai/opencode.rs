@@ -26,8 +26,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::ai::claude::{handle_frame, to_anthropic_messages, ClaudeParseState};
-use crate::ai::openai_chat::{handle_openai_frame, OpenAiParseState};
+use crate::ai::claude::{
+    default_max_tokens, handle_frame, takes_temperature, to_anthropic_messages, ClaudeParseState,
+    ToolLoop,
+};
+use crate::ai::openai_chat::{self, handle_openai_frame, OpenAiParseState};
 use crate::ai::stream::{sse_events, FrameOutcome};
 use crate::ai::tool_bridge::{to_anthropic_tools, to_openai_tools};
 use crate::ai::{
@@ -103,6 +106,8 @@ pub struct OpenCodeProvider {
     pub base_url: String,
     pub model: String,
     pub temperature: Option<f32>,
+    /// Most output tokens of one answer; sent with `api = "anthropic"` only.
+    pub max_tokens: u32,
     /// Opt-in: reuse one server session across turns (local mode only).
     pub persistent_session: bool,
     /// Cloud wire format (OpenAI vs Anthropic compatible). Local mode ignores.
@@ -119,6 +124,8 @@ pub struct OpenCodeProvider {
     /// Persistent-session bookkeeping. `tokio::sync::Mutex` because it is
     /// held across `.await`; calls are serialized (turns are sequential).
     session: tokio::sync::Mutex<PersistState>,
+    /// The answers of the running tool loop (`api = "anthropic"`).
+    tool_loop: ToolLoop,
 }
 
 impl OpenCodeProvider {
@@ -158,17 +165,31 @@ impl OpenCodeProvider {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(client_timeout))
             .build()?;
+        let max_tokens = entry
+            .max_tokens
+            .unwrap_or_else(|| default_max_tokens(&model));
+        let cloud_api = CloudApi::parse(entry.api.as_deref());
+        // The local server is sent no temperature at all.
+        let anthropic = cloud_api == CloudApi::Anthropic && key_value.is_some();
+        let temperature = entry
+            .temperature
+            .filter(|_| !anthropic || takes_temperature(&model, false));
+        if let Some(t) = entry.temperature.filter(|_| temperature.is_none()) {
+            tracing::warn!("[provider.opencode] temperature: {t} is not sent; {model} takes none");
+        }
         Ok(Self {
             api_key: key_value,
             base_url,
             model,
-            temperature: entry.temperature,
+            max_tokens,
+            temperature,
             persistent_session: entry.persistent_session.unwrap_or(false),
-            cloud_api: CloudApi::parse(entry.api.as_deref()),
+            cloud_api,
             session_id,
             client,
             context,
             session: tokio::sync::Mutex::new(PersistState::default()),
+            tool_loop: ToolLoop::default(),
         })
     }
 
@@ -209,7 +230,7 @@ impl OpenCodeProvider {
                 let (system, msgs) = to_anthropic_messages(messages);
                 let mut body = json!({
                     "model": self.model,
-                    "max_tokens": 1024,
+                    "max_tokens": self.max_tokens,
                     "stream": true,
                     "messages": msgs,
                 });
@@ -263,7 +284,9 @@ impl OpenCodeProvider {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<EventStream<'_>> {
-        let request = self.build_cloud_request(self.cloud_api, messages, tools);
+        let mut request = self.build_cloud_request(self.cloud_api, messages, tools);
+        let keeper = (self.cloud_api == CloudApi::Anthropic)
+            .then(|| self.tool_loop.restore(&mut request.body));
         let mut req = self.client.post(&request.url).json(&request.body);
         for (name, value) in &request.headers {
             req = req.header(*name, value);
@@ -277,13 +300,13 @@ impl OpenCodeProvider {
         let bytes = resp.bytes_stream();
         Ok(match self.cloud_api {
             CloudApi::OpenAi => {
-                let mut state = OpenAiParseState::default();
+                let mut state = OpenAiParseState::new("opencode");
                 sse_events(bytes, "opencode", &self.model, move |frame| {
                     handle_opencode_frame(frame, &mut state)
                 })
             }
             CloudApi::Anthropic => {
-                let mut state = ClaudeParseState::default();
+                let mut state = ClaudeParseState::new("opencode", self.max_tokens, keeper);
                 sse_events(bytes, "opencode", &self.model, move |frame| {
                     handle_frame(frame, &mut state)
                 })
@@ -382,14 +405,15 @@ impl OpenCodeProvider {
     /// Local mode with `persistent_session`: reuse one server session across
     /// turns, sending only new user/tool turns. The server retains prior
     /// context, so the full history is not re-flattened each turn. The session
-    /// is recreated when history is cleared (shrinks) or the system prompt
-    /// changes; a stale-session HTTP error triggers one transparent retry.
+    /// is recreated when the history is cleared or shrinks or the system prompt
+    /// changes; a stale-session HTTP error triggers one transparent retry. A
+    /// new session is given the whole conversation.
     async fn complete_stream_local_persistent(
         &self,
         messages: &[Message],
     ) -> Result<EventStream<'_>> {
         let base = self.base_url.trim_end_matches('/').to_string();
-        let (system, _) = flatten_history(messages);
+        let (system, conversation) = flatten_history(messages);
         let system = system.unwrap_or_default();
 
         let mut guard = self.session.lock().await;
@@ -406,16 +430,20 @@ impl OpenCodeProvider {
             };
         }
 
-        let from = guard.sent_count;
-        let new_text = new_turn_text(messages, from);
-        let first_message = guard.sent_count == 0;
-
-        let send = |session_id: &str| {
+        // An empty session gets the system prompt and all there is of the
+        // conversation, one that knows it only what is new.
+        let send = |session_id: &str, sent_count: usize| {
+            let empty = sent_count == 0;
+            let text = if empty {
+                conversation.clone()
+            } else {
+                new_turn_text(messages, sent_count)
+            };
             let mut body = json!({
                 "model": self.model,
-                "parts": [{ "type": "text", "text": new_text.clone() }],
+                "parts": [{ "type": "text", "text": text }],
             });
-            if first_message && !system.is_empty() {
+            if empty && !system.is_empty() {
                 body["system"] = Value::String(system.clone());
             }
             self.client
@@ -426,7 +454,7 @@ impl OpenCodeProvider {
         };
 
         let session_id = guard.id.clone().expect("session id set above");
-        let mut resp = send(&session_id).await?;
+        let mut resp = send(&session_id, guard.sent_count).await?;
 
         // One transparent retry if the server lost the session.
         if matches!(resp.status().as_u16(), 404 | 400 | 410) {
@@ -436,7 +464,7 @@ impl OpenCodeProvider {
                 sent_count: 0,
                 sys: system.clone(),
             };
-            resp = send(&id).await?;
+            resp = send(&id, 0).await?;
         }
 
         if !resp.status().is_success() {
@@ -494,75 +522,10 @@ fn new_turn_text(messages: &[Message], from: usize) -> String {
         .unwrap_or_default()
 }
 
-/// OpenAI chat-completions message mapping (shared cloud-mode shape).
+/// OpenAI chat-completions message mapping of the cloud mode, with the
+/// reasoning echoed back.
 fn to_openai_messages(messages: &[Message]) -> Vec<Value> {
-    let mut out = Vec::new();
-    for m in messages {
-        match m {
-            Message::System { content } => {
-                out.push(json!({"role": "system", "content": content}));
-            }
-            Message::User { content } => {
-                out.push(json!({"role": "user", "content": content}));
-            }
-            Message::Assistant {
-                content,
-                tool_calls,
-                reasoning_content,
-            } => {
-                let mut msg = serde_json::Map::new();
-                msg.insert("role".into(), json!("assistant"));
-                // DeepSeek thinking mode requires the prior assistant turn's
-                // chain-of-thought echoed back, else HTTP 400 "The
-                // `reasoning_content` in the thinking mode must be passed
-                // back to the API."
-                if let Some(r) = reasoning_content {
-                    msg.insert("reasoning_content".into(), json!(r));
-                }
-                // OpenAI/DeepSeek accept null content alongside tool_calls;
-                // a tool-only turn has no prose.
-                msg.insert(
-                    "content".into(),
-                    if content.is_empty() {
-                        Value::Null
-                    } else {
-                        json!(content)
-                    },
-                );
-                if !tool_calls.is_empty() {
-                    let calls: Vec<Value> = tool_calls
-                        .iter()
-                        .map(|tc| {
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    // OpenAI requires `arguments` as a JSON string.
-                                    "arguments": serde_json::to_string(&tc.arguments)
-                                        .unwrap_or_else(|_| "{}".to_string()),
-                                }
-                            })
-                        })
-                        .collect();
-                    msg.insert("tool_calls".into(), Value::Array(calls));
-                }
-                out.push(Value::Object(msg));
-            }
-            Message::ToolResult {
-                tool_use_id,
-                content,
-                ..
-            } => {
-                out.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tool_use_id,
-                    "content": content,
-                }));
-            }
-        }
-    }
-    out
+    openai_chat::to_openai_messages(messages, true)
 }
 
 /// Flatten history for the local session API: system messages are joined into
@@ -683,6 +646,14 @@ impl Provider for OpenCodeProvider {
         self.api_key.is_some()
     }
 
+    fn begin_turn(&self) {
+        self.tool_loop.clear();
+    }
+
+    async fn reset_conversation(&self) {
+        *self.session.lock().await = PersistState::default();
+    }
+
     async fn complete_stream(
         &self,
         messages: &[Message],
@@ -770,7 +741,7 @@ model    = "qwen3.8-max"
         assert_eq!(req.header("authorization"), Some("Bearer test-key"));
         assert_eq!(req.header("x-api-key"), Some("test-key"));
         assert_eq!(req.header("anthropic-version"), Some("2023-06-01"));
-        assert_eq!(req.body["max_tokens"], json!(1024));
+        assert_eq!(req.body["max_tokens"], json!(32_000));
     }
 
     #[test]

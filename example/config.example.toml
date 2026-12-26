@@ -1,170 +1,140 @@
 # agent-cli configuration example
 #
-# Copy this file to one of the resolved locations and edit to taste:
-#   ~/.config/agent-cli/config.toml
-# or set the environment variable:  export AGENT_CLI_CONFIG=/path/to/config.toml
-# or pass it explicitly:            agent-cli --config /path/to/config.toml
+# Every key, its default and its effect: doc/config.md. This file is one layer of
+# the configuration (doc/config.md section 1); later layers win key by key:
+#   ~/.config/agent-cli/config.toml   base
+#   ./.agent-cli/config.toml          laid over it, for one project
+# `--config FILE` (repeatable) or AGENT_CLI_CONFIG=FILE replaces both.
 #
-# Lines starting with `#` are comments. Uncomment / edit the values you need.
+# How to read it:
+# - "# text" is a comment, "#key = value" a setting that is switched off. Remove
+#   the "#" to switch it on, together with that of the [section] line above it.
+# - A value is the built-in default unless it is marked "sample".
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Provider: the AI backend. Only one `kind` is active at a time.
-# Supported: "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" |
-#            "ollama" | "opencode" | "opencode-go" | "llama.cpp"
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- Provider ---------------------------------------------------------------
+# kind: "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "ollama" |
+#       "opencode" | "opencode-go" | "llama.cpp"
+# Only the section of the selected kind is used ("opencode-go": that of opencode).
+# The backends reached over HTTP also take request_timeout_secs and temperature
+# (opencode in local mode: no temperature).
 [provider]
 kind = "claude"
 
-# --- Anthropic Claude (Messages API) ---
+# Anthropic Messages API: doc/providers/claude.md
 [provider.claude]
-model       = "claude-opus-5-5"
-api_key_env = "ANTHROPIC_API_KEY"          # env var holding the key
+model       = "claude-opus-5-5"            # sample; default "claude-opus-4-7"
+api_key_env = "ANTHROPIC_API_KEY"          # name of the variable, not the key
 base_url    = "https://api.anthropic.com"
 thinking    = true
-# Opt-in: Anthropic prompt caching (system + tools + conversation tail).
-# prompt_cache = true
+#max_tokens           = 32000              # most output tokens of one answer, thinking included
+#prompt_cache         = true               # sample; default false
+#request_timeout_secs = 900                # whole request, streaming included
 
-# --- Claude Code CLI (drives the locally installed `claude` binary) ---
-# No API key: it inherits whatever authentication Claude Code already has.
-# Not the same backend as [provider.claude] above, which is the Anthropic API.
-# [provider.claude-cli]
-# bin       = "claude"       # executable name (resolved via PATH) or full path
-# model     = "opus"         # --model; omit for Claude Code's own default
-# mode      = "delegation"   # "delegation" (Claude Code runs its own tools)
-#                            # | "gateway"  (no tools, except those of
-#                            #               agent-cli named in agent_tools)
-# transport = "stream"       # "stream" (token streaming) | "oneshot"
-# session   = "persistent"   # "persistent" | "ephemeral" (delegation only)
-# turn_timeout_secs  = 900
-# tools              = ["Bash", "Read"]  # --tools; [] = no tools at all
-# allowed_tools      = ["Bash(git *)"]   # --allowed-tools
-# disallowed_tools   = ["WebFetch"]      # --disallowed-tools
-# agent_tools        = ["send_to", "list_agents", "stop_agent"]
-#                                        # agent-cli's own tools Claude Code may
-#                                        # call; "mcp" = those of [mcp] servers,
-#                                        # "all" = every one, [] = none. This is
-#                                        # the default in the interactive start;
-#                                        # piped input, one-shot, serve, "gateway"
-#                                        # and tools = [] have none by default
-# permission_mode    = "auto"            # --permission-mode
-# max_budget_usd     = 1.0               # --max-budget-usd
-# system_prompt_mode = "append"          # "append" | "replace"
-# extra_args         = []                # passed through verbatim
+# Claude Code, the installed `claude` program, with its own login:
+# doc/providers/claude-cli.md
+# Its own tools run without the approval and the [permissions] of agent-cli.
+#[provider.claude-cli]
+#bin                = "claude"             # name on PATH, or a path
+#model              = "opus"               # sample; default: that of Claude Code
+#mode               = "delegation"         # or "gateway": no tools of its own
+#transport          = "stream"             # or "oneshot"
+#session            = "persistent"         # or "ephemeral"
+#turn_timeout_secs  = 900
+#tools              = ["Bash", "Read"]     # sample; [] = none; default: its own set
+#allowed_tools      = ["Bash(git *)"]      # sample
+#disallowed_tools   = ["WebFetch"]         # sample
+#permission_mode    = "auto"               # sample
+#max_budget_usd     = 1.0                  # sample; default: no limit
+#system_prompt_mode = "append"             # or "replace"
+#extra_args         = []
+# Tools of agent-cli it may call; also "mcp", "all", or [] for none. This is the
+# default in the interactive start; elsewhere, and with "gateway" or tools = [],
+# the default is none.
+#agent_tools        = ["send_to", "list_agents", "stop_agent"]
 
-# --- Codex CLI (drives the locally installed `codex` binary) ---
-# No API key: it uses whatever authentication Codex itself already has
-# (e.g. a ChatGPT login). Delegation only — codex runs its own tools inside
-# its own sandbox. The tools of agent-cli named in agent_tools run in
-# agent-cli, outside that sandbox and under [permissions].
-# [provider.codex-cli]
-# bin        = "codex"              # executable name (resolved via PATH) or path
-# model      = "gpt-5.6-terra"      # omit to use Codex's own default
-# transport  = "app-server"         # "app-server" (one resident child, JSON-RPC
-#                                   # both ways; experimental in Codex)
-#                                   # | "items" (one `codex exec --json` per
-#                                   # turn: the prompt goes in as text)
-#                                   # | "oneshot" (the same, but only the last
-#                                   # message is delivered, at the end)
-# session    = "persistent"         # "persistent" (resume the codex thread)
-#                                   # | "ephemeral" (sessionless)
-# sandbox           = "workspace-write"  # read-only|workspace-write|danger-full-access
-# add_dir           = []                 # further directories codex may write to
-# agent_tools       = ["send_to", "list_agents", "stop_agent"]
-#                                        # agent-cli's own tools codex may call;
-#                                        # "mcp" = those of [mcp] servers, "all" =
-#                                        # every one, [] = none. This is the
-#                                        # default in the interactive start; piped
-#                                        # input, one-shot and serve have none by
-#                                        # default, "items" and "oneshot" never
-# approval_policy   = "never"            # requests for approval are refused
-# bypass_sandbox_and_approvals = false   # no sandbox and no approvals (dangerous)
-# skip_git_repo_check = true             # false needs "items" or "oneshot"
-# turn_timeout_secs = 900                # limit for the whole turn
-# extra_args        = []                 # "app-server" takes -c, --enable, --disable
-#                                        # and --strict-config; others need "items"
+# Codex, the installed `codex` program, with its own login:
+# doc/providers/codex-cli.md
+#[provider.codex-cli]
+#bin                 = "codex"             # name on PATH, or a path
+#model               = "gpt-5.6-terra"     # sample; default: that of Codex
+#transport           = "app-server"        # or "items", "oneshot"
+#app_server          = true                # sample; older spelling of the line above
+#session             = "persistent"        # or "ephemeral"
+#sandbox             = "workspace-write"   # or "read-only", "danger-full-access"
+#add_dir             = []                  # further directories it may write to
+#approval_policy     = "never"             # what it asks for is refused anyway
+#skip_git_repo_check = true                # false needs "items" or "oneshot"
+#turn_timeout_secs   = 900
+#extra_args          = []                  # "app-server" takes only a few
+# DANGEROUS when true: no sandbox and no approvals, whatever is set above.
+#bypass_sandbox_and_approvals = false
+# As for claude-cli. These tools run OUTSIDE the sandbox of Codex, under
+# [permissions]. "items" and "oneshot" cannot offer any.
+#agent_tools         = ["send_to", "list_agents", "stop_agent"]
 
-# --- OpenAI (Codex) ---
-# [provider.codex]
-# model       = "gpt-5.6-terra"
-# api_key_env = "OPENAI_API_KEY"
-# base_url    = "https://api.openai.com/v1"
+# OpenAI Chat Completions, or a compatible server: doc/providers/codex.md
+#[provider.codex]
+#model       = "gpt-5.6-terra"             # sample; default "gpt-4.1"
+#api_key_env = "OPENAI_API_KEY"            # sample; default: no key is sent
+#base_url    = "https://api.openai.com/v1"
 
-# --- Strata (local OpenAI-compatible engine) ---
-# [provider.strata]
-# model    = "strata"
-# base_url = "http://127.0.0.1:8080/v1"
+# Strata, a local engine: doc/providers/strata.md
+#[provider.strata]
+#model    = "strata"
+#base_url = "http://127.0.0.1:8080/v1"
 
-# --- Ollama (local or cloud tag, OpenAI-compatible /api/chat) ---
-# [provider.ollama]
-# model    = "glm-5.3-flash:cloud"
-# base_url = "http://127.0.0.1:11434"
+# Ollama: doc/providers/ollama.md
+#[provider.ollama]
+#model       = "glm-5.3-flash:cloud"       # sample; default "glm-5.1:cloud"
+#base_url    = "http://127.0.0.1:11434"
+#max_retries = 3                           # transient errors; 0 = no retry
 
-# --- OpenCode (local `opencode serve` or OpenCode Zen / Go cloud) ---
-# [provider.opencode]
-# # Local mode:
-# base_url = "http://127.0.0.1:4096"
-# model    = "claude-sonnet-5-5"
-# # Cloud mode (OpenCode Zen / Go): a resolved api_key_env selects cloud mode.
-# base_url    = "https://opencode.ai/zen/go/v1"
-# api_key_env = "OPENCODE_API_KEY"
-# # Go serves open-weight models only (claude-* is on .../zen/v1, not /zen/go/v1).
-# # List what an endpoint serves with GET {base_url}/models.
-# model       = "minimax-m3.1-flash"
-# # Wire format: "openai" (default, /chat/completions) or "anthropic" (/messages).
-# api = "openai"
-# # Cloud only: the x-opencode-session id sent with every request. Generated per
-# # process when unset — set it only to pin one id across restarts.
-# session_id = "ses_my_stable_id"
-# # Opt-in (local mode only): reuse one server session across turns.
-# persistent_session = true
+# OpenCode: doc/providers/opencode.md
+# Local and cloud mode exclude each other: switch on ONE of the two sections.
+# Local mode: a running `opencode serve`.
+#[provider.opencode]
+#model              = "claude-sonnet-5-5"  # sample; default "claude-sonnet-4-5"
+#base_url           = "http://127.0.0.1:4096"
+#persistent_session = true                 # sample; default false
 
-# --- llama.cpp /v1/chat/completions (OpenAI-compatible) ---
-# [provider."llama.cpp"]
-# model    = "default"
-# base_url = "http://127.0.0.1:8080"
-# Optional sampling knobs (omit any => the server's own default):
-# max_tokens     = 1024   # -n / --n-predict
-# temperature    = 0.2    # --temp
-# top_k          = 80     # --top-k
-# top_p          = 0.95   # --top-p
-# min_p          = 0.05   # --min-p
-# repeat_penalty = 1.05   # --repeat-penalty
-# repeat_last_n  = 64     # --repeat-last-n
-# seed           = 0      # --seed
+# Cloud mode (Zen or Go): selected by api_key_env, if that variable is set.
+# kind = "opencode-go" fills in what is unset here for the Go endpoint.
+#[provider.opencode]
+#model       = "minimax-m3.1-flash"        # sample; what is served: GET {base_url}/models
+#api_key_env = "OPENCODE_API_KEY"          # sample; default: unset = local mode
+#base_url    = "https://opencode.ai/zen/go/v1"  # sample; default ".../zen/v1"
+#api         = "openai"                    # or "anthropic"
+#max_tokens  = 32000                       # api = "anthropic" only: most output tokens of one answer
+#session_id  = "ses_my_stable_id"          # sample; default: a new one per process
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Runtime behavior and paths
-# ─────────────────────────────────────────────────────────────────────────────
+# llama.cpp server: doc/providers/llamacpp.md
+#[provider."llama.cpp"]
+#model          = "default"
+#base_url       = "http://127.0.0.1:8080"
+# Sampling, all samples: what is unset is left to the server.
+#max_tokens     = 1024
+#temperature    = 0.2
+#top_k          = 80
+#top_p          = 0.95
+#min_p          = 0.05
+#repeat_penalty = 1.05
+#repeat_last_n  = 64
+#seed           = 0
+
+# ---- Runtime ----------------------------------------------------------------
 [runtime]
-auto_approve_tools = false                # skip y/N approval for every tool call
-log_dir            = "~/.local/share/agent-cli/logs"
-registry_dir       = ""                   # empty => $XDG_RUNTIME_DIR/agent-cli, else /tmp/agent-cli
-agents_dir         = "~/.config/agent-cli/agents"
-persona_file       = ""                   # empty => <agents_dir>/<name>.md, then .agent-cli/persona.md, then built-in
-# Max tool-use iterations per turn (one iteration = LLM call -> tool calls + results).
-# Default 24; raise for design-then-debug orchestrators that iterate on lint feedback.
-max_tool_iterations = 24
-# Directory scanned for custom `.md` slash commands (relative paths resolve
-# against the current working directory).
-commands_dir       = ".agent-cli/commands"
-# group           = ""                    # default group id for agents this config launches;
-                                          # --group overrides it, detached children inherit it.
-                                          # Filter with `agent-cli list --group <id>`; discover
-                                          # running cohorts with `agent-cli groups`.
+# As with /auto on: tools run WITHOUT a question; only [permissions] deny stops them.
+auto_approve_tools  = true                 # sample; default false: ask every time
+log_dir             = "~/.local/share/agent-cli/logs"
+registry_dir        = ""                   # empty: $XDG_RUNTIME_DIR/agent-cli, else /tmp/agent-cli
+agents_dir          = "~/.config/agent-cli/agents"
+persona_file        = ""                   # empty: see doc/personas.md section 2
+max_tool_iterations = 24                   # rounds of tool calls per turn
+commands_dir        = ".agent-cli/commands"
+#group              = "my-team"            # sample; default: no group
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Tools: which built-in tools the agent can call, and per-tool tuning.
-# Tool set is aligned with Claude Code:
-#   bash, read, write, send_to, list_agents, stop_agent, monitor, edit, glob,
-#   grep, websearch, webfetch
-#
-# One built-in is deliberately left out of the list below: `spawn`, which lets
-# the agent create detached agent-cli peers of its own. Creating processes is
-# more impactful than the rest, so it is opt-in — add "spawn" to `enabled` to
-# offer it (never in the interactive start), and see the [spawn] section for the limits that bound it. The agent
-# can already see and stop what it created (`list_agents` / `stop_agent`), and
-# hand work to peers with `send_to`.
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- Tools ------------------------------------------------------------------
+# What each tool does: doc/tools.md
 [tools]
 enabled = [
   "bash",
@@ -179,162 +149,111 @@ enabled = [
   "grep",
   "websearch",
   "webfetch",
-  # "spawn",        # opt-in: let the agent create detached peers of its own
+  # Sample; not in the default list: lets the agent create agents, which run their
+  # tools without a question. Never offered in the interactive start. Limits: [spawn].
+  "spawn",
 ]
-# Backward compatibility: the pre-rename names ("shell", "fs_read", "fs_write")
-# are still accepted in `enabled` and map to bash / read / write respectively.
 
-# Bash tool tuning. (The legacy `[tools.shell]` block is still accepted as an
-# alias, but `timeout_secs` is ignored — use `timeout_ms` here.)
 [tools.bash]
-timeout_ms    = 120000   # per-command timeout in milliseconds
-max_output_kb = 256      # truncate stdout/stderr beyond this (KB)
+timeout_ms    = 120000                     # per command
+max_output_kb = 256
 
-# Web search tool (opt-in network tool). When `endpoint` / `api_key_env` are
-# unset, `websearch` returns a clear configuration error instead of failing.
-# [tools.websearch]
-# api_key_env = "TAVILY_API_KEY"
-# endpoint    = "https://api.tavily.com/search"
-# provider    = "tavily"            # supported: "tavily"
+# Without this section `websearch` only answers how to configure it.
+#[tools.websearch]
+#api_key_env = "TAVILY_API_KEY"            # sample
+#endpoint    = "https://api.tavily.com/search"  # sample
+#provider    = "tavily"                    # the only one
 
-# ─────────────────────────────────────────────────────────────────────────────
-# UI: what the REPL draws.
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- Screen -----------------------------------------------------------------
 [ui]
-# show_thinking and show_progress have no effect in the interactive start, where
-# sub-agents do the work and answers appear when they are complete.
-# Volume of thinking blocks: "collapsed" (default) | "expanded" | "hidden".
-show_thinking    = "collapsed"
-# Activity line + spinner/elapsed while a turn runs in this process.
-show_progress    = true
-# Print the [tool-call] / [tool-result] lines at all (interactive start: one line
-# for each call that runs without a question). false silences the whole
-# tool traffic on screen (both lines, as one choice); the model still sees
-# every call and result in full, and the conversation log keeps the text.
-show_tool_results = true
-# Colour the output: "auto" (terminals only, honours NO_COLOR) / "always" / "never".
-color            = "auto"
-# Scroll the session log with the mouse wheel, keeping the prompt line pinned.
-# While this is on the terminal reports mouse events to agent-cli: the wheel
-# scrolls, dragging selects (mouse_select below), and the terminal's own
-# selection is still there under its usual Shift override.
-mouse_scroll     = true
-# Lines of output kept for scrolling back (0 disables the wheel scrollback).
-scrollback_lines = 2000
-# Drag over the log to select a range; releasing copies it as plain text, with
-# colours stripped and the terminal's wrapping undone.
-mouse_select     = true
-# Where a copied selection goes. Empty = written to the terminal as OSC 52, so
-# it lands on the clipboard of the machine you are looking at, SSH included.
-# Set a command to pipe the text to instead:
-# copy_command = "wl-copy"                       # Wayland
-# copy_command = "xclip -selection clipboard"    # X11
-copy_command     = ""
+show_thinking     = "collapsed"            # or "expanded", "hidden"; not in the interactive start
+show_progress     = true                   # not in the interactive start
+show_tool_results = true                   # the [tool-call] / [tool-result] lines
+color             = "auto"                 # or "always", "never"
+mouse_scroll      = true                   # false leaves the mouse to the terminal
+scrollback_lines  = 2000                   # 0 also ends scrolling with the wheel
+mouse_select      = true                   # drag to copy; needs mouse_scroll
+copy_command      = ""                     # empty: OSC 52; else e.g. "wl-copy"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Spawn: max_children is the number of sub-agents that answer prompts at the same
-# time in the interactive start (0 acts as 1 there; 1 = one prompt after another).
-# All three limit how far an agent may go in creating agents of its own with the
-# `spawn` *tool* (the path the model takes on its own); `agent-cli spawn` and
-# the REPL's /spawn are a person deciding and are not bounded. They have no
-# effect on the tool until "spawn" is in [tools] enabled above.
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- Sub-agents and the `spawn` tool ----------------------------------------
+# max_children is also the number of prompts the interactive start works on at
+# the same time (at least 1). Otherwise the keys apply to the `spawn` tool only,
+# not to `agent-cli spawn` or /spawn.
 [spawn]
-max_children = 4          # sub-agents at a time; live children per agent (0 disables the tool)
-max_depth    = 2          # depth of the spawn chain (0 disables spawning)
-exit_when_idle = true     # spawned peers end their session once idle (all spawn paths)
+max_children   = 4                         # live children per agent; 0 = no spawning
+max_depth      = 2                         # generations; 0 = no spawning
+exit_when_idle = true                      # children end when their work is done
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Permissions: per-call rules for tools the model asks to run.
+# ---- Permissions ------------------------------------------------------------
+# Rules for the tool calls of the model: doc/config.md section 12. Without rules
+# every call is asked about, unless auto_approve_tools is true. deny wins over
+# allow, over default_mode and over auto_approve_tools. `serve`, `one-shot` and
+# spawned agents ask nobody: there deny is the only barrier.
 #
-# The whole section is optional. With no rules and no default_mode, every call
-# goes to the y/N approval prompt exactly as it did before this section existed.
+# This is a guard against mistakes, NOT a sandbox: "bash(rm:*)" does not stop
+# `/bin/rm`, `sh -c rm`, a script, or `cd x && rm -rf /`. For a real boundary use
+# a container. The own tools of Claude Code and Codex are not covered.
 #
-# A rule is `tool` (every call of it) or `tool(pattern)`. Three pattern shapes:
-#   bash(git:*)                  leading words of the command
-#   webfetch(domain:github.com)  the URL's host
-#   read(.env*)                  a glob over the tool's one gated argument
-#
-# The gated argument per tool: `command` for bash/monitor, `file_path` for
-# read/write/edit, `path` for glob/grep, the host of `url` for webfetch, `peer`
-# for send_to/stop_agent. websearch, list_agents, spawn and mcp__* tools have
-# none, so only the bare tool name applies to them.
-#
-# Names are matched case-insensitively and ignoring `_`, so rules copied from a
-# Claude Code settings file (`Bash(git:*)`, `WebFetch(...)`) work unedited.
-#
-# Precedence: deny > allow > default_mode. A deny also outranks
-# `auto_approve_tools` and `/auto on` — a deny a flag can switch off is not a
-# deny. This matters most for `agent-cli serve`, which auto-approves
-# unconditionally, so a deny is the only thing in front of it.
-#
-# These are a guardrail against mistakes, NOT a sandbox. Only the leading words
-# of a command are inspected, so `bash(rm:*)` does not stop `/bin/rm`,
-# `sh -c rm`, a shell alias, a script, or `cd x && rm -rf /`. If you need a real
-# boundary, use a container.
-# ─────────────────────────────────────────────────────────────────────────────
-# [permissions]
-# deny = [
-#   "bash(rm -rf ~/**)",       # unrecoverable
-#   "bash(rm -rf /**)",
-#   "bash(npm publish:*)",     # a mistaken publish cannot be taken back
-#   "bash(git remote add:*)",  # quietly repointing a remote is hard to notice
-#   "bash(git remote set-url:*)",
-#   "read(.env*)",             # secrets would land in the conversation log
-#   "read(**/*.log)",
-# ]
-# allow = [
-#   "bash(git status:*)",
-#   "bash(git diff:*)",
-#   "bash(git log:*)",
-#   "grep",                    # every call: searching reads nothing it should not
-#   "glob",
-# ]
-# default_mode = "ask"         # "ask" (default) | "allow" | "deny"
+# A rule is `tool` or `tool(pattern)`. The pattern is held against `command` for
+# bash and monitor, `file_path` for read, write and edit, `path` for glob and
+# grep, the host of `url` for webfetch (`domain:HOST`), `peer` for send_to and
+# `agent` for stop_agent. All other tools take the bare name only.
+#[permissions]
+#default_mode = "ask"                      # or "allow", "deny"
+# Sample:
+#deny = [
+#  "bash(rm -rf ~/**)",
+#  "bash(rm -rf /**)",
+#  "bash(npm publish:*)",
+#  "bash(git remote add:*)",
+#  "bash(git remote set-url:*)",
+#  "read(.env*)",                          # secrets would get into the log
+#  "read(**/*.log)",
+#]
+# Sample:
+#allow = [
+#  "bash(git status:*)",
+#  "bash(git diff:*)",
+#  "bash(git log:*)",
+#  "grep",                                 # also shows lines of files that read may not open
+#  "glob",
+#]
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Shell: running `!<command>` typed at the prompt. This is your own command,
-# not a tool call the model asked for, so it is not subject to the approval
-# gate, to [tools] enabled, or to [permissions].
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- Shell: `!command` typed at the prompt ----------------------------------
+# Your own command: no question, no [tools] enabled, no [permissions].
 [shell]
-enabled       = true      # false => a `!` line is sent to the model as a prompt
-timeout_ms    = 120000    # kill the whole job after this long
-max_output_kb = 256       # how much of the output the model is given (screen shows all)
-context       = true      # hand the command and its output to the model as context
+enabled       = true                       # false: the line goes to the model
+timeout_ms    = 120000
+max_output_kb = 256                        # for the model; the screen shows all
+context       = true                       # give command and output to the model
 
-# ─────────────────────────────────────────────────────────────────────────────
-# History: opt-in hybrid context-window management.
-# When disabled (default), the full conversation is replayed verbatim each turn.
-# max_context_tokens also limits what a sub-agent of the interactive start is told
-# of the conversation so far, even when enabled = false.
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- History ----------------------------------------------------------------
+# doc/config.md section 11.3
 [history]
-enabled            = false
-max_context_tokens = 24000
+enabled            = false                 # false: the whole conversation is sent
+max_context_tokens = 24000                 # also limits what a sub-agent is told, even if off
 keep_recent_turns  = 6
 
-# ─────────────────────────────────────────────────────────────────────────────
-# MCP: external Model Context Protocol servers. Every discovered tool is
-# registered as `mcp__<server>__<tool>` and passes the normal approval gate.
-# A server that fails to start or handshake is logged and skipped.
-# ─────────────────────────────────────────────────────────────────────────────
-# [mcp]
-# init_timeout_ms = 15000          # handshake + tools/list timeout per server
+# ---- MCP servers ------------------------------------------------------------
+# Their tools are called mcp__<server>__<tool>, are approved like all others and
+# are not subject to [tools] enabled. A server that does not start is skipped.
+#[mcp]
+#init_timeout_ms = 15000
 
-# --- stdio server (a local process) ---
-# [[mcp.servers]]
-# name    = "filesystem"
-# command = "npx"
-# args    = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/data"]
-# env     = { NODE_ENV = "production" }
-# cwd     = "/srv/data"
-# enabled = true
+# A local process:
+#[[mcp.servers]]
+#name      = "filesystem"                  # sample, as the next four
+#command   = "npx"
+#args      = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/data"]
+#env       = { NODE_ENV = "production" }
+#cwd       = "/srv/data"
+#transport = "stdio"
+#enabled   = true
 
-# --- HTTP (Streamable HTTP) server ---
-# [[mcp.servers]]
-# name        = "remote"
-# transport   = "http"
-# url         = "https://mcp.example.com/mcp"
-# headers     = { X-Tenant = "acme" }
-# api_key_env = "MCP_API_KEY"       # sent as `Authorization: Bearer <value>`
+# Streamable HTTP:
+#[[mcp.servers]]
+#name        = "remote"                    # sample, as all below
+#transport   = "http"
+#url         = "https://mcp.example.com/mcp"
+#headers     = { X-Tenant = "acme" }
+#api_key_env = "MCP_API_KEY"               # sent as "Authorization: Bearer ..."

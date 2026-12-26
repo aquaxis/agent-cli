@@ -273,7 +273,6 @@ pub(super) struct LoopWork<'a> {
     pub(super) pending_asks: &'a mut crate::tools::send_to::PendingAsks,
     pub(super) jobs: &'a mut JoinSet<Report>,
     pub(super) own_turns: &'a mut OwnTurns,
-    pub(super) hand_over: &'a mut HandOver,
     pub(super) agent_tx: &'a mpsc::UnboundedSender<AgentInput>,
     pub(super) agent_idle_rx: &'a mut mpsc::Receiver<()>,
 }
@@ -371,18 +370,6 @@ pub(super) async fn submit_line(
                 // until the next tick, and without rows the prompt for good.
                 CommandResult::SpawnedAsk(run) => {
                     work.pending_asks.push(run);
-                    view.renderer.reset_holding(echo_hold);
-                    view.paint().await;
-                }
-                CommandResult::HandOver => {
-                    begin_hand_over(
-                        state,
-                        work.prompt_state,
-                        work.own_turns,
-                        work.hand_over,
-                        work.jobs,
-                    )
-                    .await;
                     view.renderer.reset_holding(echo_hold);
                     view.paint().await;
                 }
@@ -498,6 +485,49 @@ pub(super) async fn request_cancel(
             cancel_turn(view, prompt_state, queue, own_turns, shell_run.is_some()).await;
         }
         CancelTarget::Nothing => {}
+    }
+}
+
+/// Book-keeping for a forced return to the prompt: raise the cancellation and,
+/// when a turn is actually in flight, record that one more turn is now
+/// draining. Returns the armed outstanding count.
+///
+/// The turn-in-flight guard is load-bearing: raising the token while the agent
+/// is idle (no `TurnStart` seen yet, or its terminal event already passed)
+/// would otherwise arm a counter no terminal event ever consumes, and the
+/// next turn — a peer prompt's, specifically — would then be displayed as
+/// nothing at all: every event, including the "[info] peer prompt received"
+/// line and the terminal `Done`, dropped and the queue apparently frozen.
+/// The `suppress == 0` guard covers a second `Esc`/`Ctrl-C` pressed while the
+/// first cancellation is still draining: the turn emits exactly one terminal,
+/// so a second increment would be left over for that same wrong turn.
+pub(super) fn begin_cancel(
+    cancel: &CancelToken,
+    suppress: &AtomicUsize,
+    turn_in_flight: &AtomicBool,
+) -> usize {
+    cancel.cancel();
+    if turn_in_flight.load(Ordering::SeqCst) && suppress.load(Ordering::SeqCst) == 0 {
+        suppress.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        suppress.load(Ordering::SeqCst)
+    }
+}
+
+/// `/cancel`'s raise, guarded: the token is raised only while a turn is
+/// actually in flight. Raised while the agent is idle, the flag would sit
+/// with no unwind to consume or clear it (the turn-entry reset only runs on
+/// the next turn), stranding every later peer prompt in the skip branch
+/// until a manual prompt unstuck the session.
+pub(super) fn raise_cancel_if_turn_in_flight(
+    cancel: &CancelToken,
+    turn_in_flight: &AtomicBool,
+) -> bool {
+    if turn_in_flight.load(Ordering::SeqCst) {
+        cancel.cancel();
+        true
+    } else {
+        false
     }
 }
 

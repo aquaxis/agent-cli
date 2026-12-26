@@ -50,7 +50,7 @@ When a thinking-capable model like `glm-5.3-flash:cloud` returns the `message.th
 | `"expanded"` | Print full thinking text as it arrives |
 | `"hidden"` | Suppress thinking output entirely |
 
-If thinking output is noisy, set `[ui] show_thinking = "hidden"`. See [`doc/config.md`](../config.md) "UI display modes" for details.
+If thinking output is noisy, set `[ui] show_thinking = "hidden"`. See [`doc/config.md`](../config.md) §8 "UI Display Mode" for details. The interactive start shows no thinking, whatever the setting.
 
 ## Verification
 
@@ -90,6 +90,7 @@ base_url = "http://gpu-server.local:11434"
 
 - `tool_calls` JSON formats may vary between models. If errors occur, retry without tools.
 - Large models may exceed the HTTP client timeout, which covers the whole request including streaming. The default is 900 seconds; raise it with `[provider.ollama] request_timeout_secs`. For long-generation scenarios, also review `[tools.bash] timeout_ms`.
+- An answer that ends with `done_reason` `length` (output limit, or the context window is full) is reported as `[provider.ollama] length: the answer was cut off …`. The prompt then counts as failed, and `one-shot` exits 1. Tool calls in it run, and the turn goes on.
 
 ## Troubleshooting
 

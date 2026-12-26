@@ -572,18 +572,14 @@ impl PromptRenderer {
         width: usize,
         height: usize,
     ) {
-        use crossterm::cursor::{MoveDown, MoveToColumn, MoveUp};
-        use crossterm::style::Print;
+        use crossterm::cursor::{MoveDown, MoveUp};
 
         let RenderParams {
-            theme,
-            role: prompt_role,
-            prompt,
-            input: state,
             suggestion,
             peer_lines,
             run_row,
             marker,
+            ..
         } = p;
 
         // Measure the coming block before touching the screen: the render is
@@ -630,6 +626,30 @@ impl PromptRenderer {
         }
         self.spare_rows = spare_after_anchor(old_above, new_above, self.spare_rows);
         self.hint_rows = above_rows + sug_rows;
+        let blank = self.lay_spare_rows(frame, width, joined, narrowed);
+        let above = self.print_above(frame, &p, width);
+        let (text, caret) = self.print_input(frame, &p, width, above_rows + sug_rows);
+        self.painted = Some(Painted {
+            width,
+            above,
+            text,
+            caret,
+            blank,
+            narrowed,
+        });
+    }
+
+    /// Lay the spare rows out for a later change of the width; `joined` is the
+    /// length of the line they are now. Returns the length of the new one.
+    fn lay_spare_rows(
+        &self,
+        frame: &mut Vec<u8>,
+        width: usize,
+        joined: usize,
+        narrowed: bool,
+    ) -> usize {
+        use crossterm::cursor::{MoveDown, MoveUp};
+        use crossterm::style::Print;
         // Every row a narrower window adds to the screen pushes one into the
         // scrollback, and only lines that join again bring it back when the
         // window widens. On a terminal whose fold leaves spare rows behind
@@ -654,7 +674,21 @@ impl PromptRenderer {
                 let _ = frame.execute(MoveDown(self.spare_rows));
             }
         }
+        blank
+    }
 
+    /// Steps 2 and 3: the rows above the prompt. Returns the text of all but the
+    /// peers.
+    fn print_above(&mut self, frame: &mut Vec<u8>, p: &RenderParams, width: usize) -> Vec<String> {
+        use crossterm::style::Print;
+        let RenderParams {
+            theme,
+            suggestion,
+            peer_lines,
+            run_row,
+            marker,
+            ..
+        } = *p;
         // 2. Print the subagent status rows above the block's rows, oldest
         //    first (the painter works downward), so the newest stands on the
         //    row nearest the block — the instruction's bottom-up ordering. The
@@ -676,12 +710,10 @@ impl PromptRenderer {
         //     above the prompt span, so the scrolled screen keeps it in sight
         //     while a selection is made. It is never recorded here: only
         //     `finish_line` writes the transcript.
-        let mut above_rows = 0u16;
         let mut above = Vec::new();
         if let Some(run_row) = run_row {
             let _ = frame.execute(Print(theme.err(Role::Progress, run_row)));
             let _ = frame.execute(Print("\r\n"));
-            above_rows += 1;
             above.push(run_row.to_string());
         }
 
@@ -694,7 +726,6 @@ impl PromptRenderer {
             let marker = crate::editor::truncate_display(marker, width.saturating_sub(1));
             let _ = frame.execute(Print(theme.out(Role::Scrolled, &marker)));
             let _ = frame.execute(Print("\r\n"));
-            above_rows += 1;
             above.push(marker);
         }
 
@@ -710,7 +741,28 @@ impl PromptRenderer {
             let _ = frame.execute(Print("\r\n"));
             above.push(sug);
         }
+        above
+    }
 
+    /// Steps 4 to 7: the prompt and the line, with the cursor at the insertion
+    /// point; `rows_above` of the block stand above them. Returns the printed
+    /// text and the insertion point's column in it.
+    fn print_input(
+        &mut self,
+        frame: &mut Vec<u8>,
+        p: &RenderParams,
+        width: usize,
+        rows_above: u16,
+    ) -> (String, usize) {
+        use crossterm::cursor::{MoveToColumn, MoveUp};
+        use crossterm::style::Print;
+        let RenderParams {
+            theme,
+            role: prompt_role,
+            prompt,
+            input: state,
+            ..
+        } = *p;
         // 4. Print prompt + line; the terminal auto-wraps long content.
         let _ = frame.execute(Print(theme.out(prompt_role, prompt)));
         let _ = frame.execute(Print(theme.out(Role::InputText, &state.line)));
@@ -743,15 +795,8 @@ impl PromptRenderer {
         //    printed above the block — the running turn's elapsed row and the
         //    scroll marker — so the next erase climbs past them and neither
         //    leaves a stale row behind.
-        self.cursor_row = above_rows + sug_rows + cursor_row as u16;
-        self.painted = Some(Painted {
-            width,
-            above,
-            text,
-            caret,
-            blank,
-            narrowed,
-        });
+        self.cursor_row = rows_above + cursor_row as u16;
+        (text, caret)
     }
 }
 

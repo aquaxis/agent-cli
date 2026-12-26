@@ -42,8 +42,11 @@ pub mod llamacpp;
 pub mod ollama;
 pub(crate) mod openai_chat;
 pub mod opencode;
+mod pairing;
 pub mod stream;
 pub mod tool_bridge;
+#[cfg(test)]
+mod wire_tests;
 
 /// Capabilities provided by the backend.
 ///
@@ -59,8 +62,8 @@ pub struct Capabilities {
 }
 
 /// A single tool invocation the assistant made in a turn. Recorded on the
-/// `Assistant` message so the conversation history can serialize the OpenAI
-/// `tool_calls` array — without it, a following `tool` result message has no
+/// `Assistant` message so the conversation history can serialize it in the form
+/// of each wire — without it, a following `tool` result message has no
 /// qualifying predecessor and OpenAI-shaped providers (e.g. DeepSeek via
 /// opencode) reject the request with HTTP 400.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +174,12 @@ pub enum ProviderEvent {
         args: serde_json::Value,
         reply: oneshot::Sender<HostedResult>,
     },
+    /// The answer ended at a limit and is not complete; `message` says so to
+    /// the user. The calls yielded are complete, one cut in half is not among
+    /// them.
+    CutOff {
+        message: String,
+    },
     Done,
     Error {
         message: String,
@@ -190,9 +199,8 @@ pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// Currently used model name.
     fn model(&self) -> &str;
-    /// Whether a turn in progress can move to another agent, and a request can
-    /// be dropped halfway: true when each request carries the whole
-    /// conversation and the tools run here. A backend that runs its own agent
+    /// Whether a request can be dropped halfway and sent again: true when each
+    /// request carries the whole conversation and the tools run here. A backend that runs its own agent
     /// loop or keeps the conversation in a session of its own holds work this
     /// process cannot see, which is why the answer is no unless a backend says
     /// otherwise.
@@ -203,6 +211,9 @@ pub trait Provider: Send + Sync {
     /// starts a new one. Called when the history is cleared. Nothing to do for
     /// a backend whose requests carry the whole conversation.
     async fn reset_conversation(&self) {}
+    /// A new prompt is about to be answered. The requests until the next call
+    /// belong to one turn, also when user messages arrive in between.
+    fn begin_turn(&self) {}
     /// Return a streaming `ProviderEvent` from the given conversation history and tool definitions.
     async fn complete_stream(
         &self,
@@ -286,6 +297,15 @@ pub(crate) fn join_user_since(messages: &[Message], sent: usize) -> String {
 /// "error decoding response body") stays grep-able.
 pub(crate) fn stream_mid_body(provider: &str, model: &str, raw: &str) -> String {
     format!("provider stream ended mid-body (provider {provider}, model {model}): {raw}")
+}
+
+/// The notice for an answer a service ended with the reason `length`: at its
+/// output limit, or because the context window was full. It does not say which.
+pub(crate) fn length_notice(kind: &str) -> String {
+    format!(
+        "[provider.{kind}] length: the answer was cut off at the output limit \
+         or the end of the context window"
+    )
 }
 
 /// Build the diagnostic error for a response the provider rejected.

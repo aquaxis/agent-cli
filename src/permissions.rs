@@ -9,7 +9,7 @@
 //! Everything here is a function of its inputs. Rules are parsed and compiled
 //! once; deciding a call is a bounded walk of the compiled list. No file is
 //! read, no terminal is touched, and nothing is invoked — the caller in
-//! `agent.rs` does that, or does not.
+//! `agent/call.rs` does that, or does not.
 //!
 //! # What this is not
 //!
@@ -322,7 +322,15 @@ pub fn canonical_tool(name: &str) -> String {
         .filter(|c| *c != '_')
         .flat_map(char::to_lowercase)
         .collect();
-    let canonical = match key.as_str() {
+    // Anything else — an MCP tool, or a name agent-cli does not have — is kept as
+    // the user wrote it, lowercased. A rule for an unknown name is reported as
+    // inert rather than rejected.
+    known_tool(&key).map_or(key, str::to_string)
+}
+
+/// The built-in tool a name stands for, with the name lowercased and without `_`.
+fn known_tool(key: &str) -> Option<&'static str> {
+    Some(match key {
         "bash" | "shell" => "bash",
         "read" | "fsread" => "read",
         "write" | "fswrite" => "write",
@@ -336,12 +344,8 @@ pub fn canonical_tool(name: &str) -> String {
         "spawn" => "spawn",
         "listagents" => "list_agents",
         "stopagent" => "stop_agent",
-        // Anything else — an MCP tool, or a name agent-cli does not have — is
-        // kept as the user wrote it, lowercased. An unknown name is reported as
-        // inert rather than rejected.
-        _ => return key,
-    };
-    canonical.to_string()
+        _ => return None,
+    })
 }
 
 /// The one argument a rule for `tool` is matched against, or `None` for a tool
@@ -395,6 +399,16 @@ fn is_subjectless(tool: &str) -> bool {
 
 /// Why a syntactically valid rule will never fire, if it never will.
 fn inert_reason(rule: &Rule) -> Option<&'static str> {
+    let name = rule.raw.split('(').next().unwrap_or_default().trim();
+    // Before all else: such a deny rule looks as if it covered many tools.
+    if name.contains('*') {
+        return Some("has a `*` in the tool name, which matches no tool; name each tool");
+    }
+    // `tool` has lost its `_`. The tools of MCP servers are not known yet.
+    let is_mcp = name.to_ascii_lowercase().starts_with("mcp__");
+    if !is_mcp && known_tool(&rule.tool.replace('_', "")).is_none() {
+        return Some("names no tool agent-cli has; it will never match");
+    }
     if matches!(rule.pattern, Pattern::Any) {
         return None;
     }
@@ -868,5 +882,36 @@ mod tests {
         assert_eq!(host_of("http://user:pw@host.test:8080/x"), "host.test");
         assert_eq!(host_of("host.test/x"), "host.test");
         assert_eq!(host_of("not a url"), "not a url");
+    }
+
+    #[test]
+    fn a_rule_for_an_unknown_tool_warns_once_in_either_list() {
+        let s = set(&["MultiEdit"], &["NotebookEdit(**)"], None);
+        assert_eq!(s.warnings().len(), 2, "{:?}", s.warnings());
+        assert!(s.warnings()[0].contains("deny rule \"MultiEdit\""));
+        assert!(s.warnings()[1].contains("allow rule \"NotebookEdit(**)\""));
+        assert!(s.warnings().iter().all(|w| w.contains("no tool")));
+    }
+
+    #[test]
+    fn a_wildcard_in_the_tool_name_warns() {
+        let s = set(&["*", "mcp__*"], &["mcp__files__*(x)"], None);
+        assert_eq!(s.warnings().len(), 3, "{:?}", s.warnings());
+        assert!(s.warnings().iter().all(|w| w.contains("matches no tool")));
+    }
+
+    #[test]
+    fn a_rule_for_a_known_tool_does_not_warn() {
+        let mut cfg: crate::config::Config =
+            toml::from_str(crate::config::tests_default_config()).unwrap();
+        cfg.tools.enabled.push("spawn".into());
+        let names = crate::tools::ToolRegistry::build(&cfg, None, None).names();
+        assert_eq!(names.len(), 13);
+        let mut rules: Vec<&str> = names.iter().map(String::as_str).collect();
+        // Other spellings, those of Claude Code among them, and an MCP tool,
+        // which is known only once its server is connected.
+        rules.extend(["Bash", "WebFetch", "SendTo", "shell", "fs_read"]);
+        rules.extend(["mcp__files__read_file", "MCP__files__stat"]);
+        assert_eq!(set(&rules, &rules, None).warnings(), [] as [String; 0]);
     }
 }

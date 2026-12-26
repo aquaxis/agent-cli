@@ -130,11 +130,16 @@ impl Tool for GrepTool {
                 continue;
             }
             let all_lines: Vec<&str> = content.lines().collect();
-            let display = path
-                .strip_prefix(&base)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
+            // A single file is named as the caller named it: it has no name
+            // relative to itself.
+            let display = match &parsed.path {
+                Some(given) if path == base => given.clone(),
+                _ => path
+                    .strip_prefix(&base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string(),
+            };
             let mut file_matched = false;
             for (i, line) in all_lines.iter().enumerate() {
                 if re.is_match(line) {
@@ -265,5 +270,24 @@ mod tests {
             .unwrap();
         assert!(out.content.contains("a.txt"));
         assert!(!out.content.contains("b.log"));
+    }
+
+    #[tokio::test]
+    async fn a_single_file_is_named_as_it_was_given() {
+        let dir = setup().await;
+        let file = dir.path().join("a.txt").display().to_string();
+        for (mode, expected) in [
+            ("content", format!("{file}:2:beta")),
+            ("files_with_matches", file.clone()),
+        ] {
+            let out = GrepTool
+                .invoke(
+                    json!({"pattern": "beta", "path": file, "output_mode": mode}),
+                    &ctx(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.content, expected);
+        }
     }
 }

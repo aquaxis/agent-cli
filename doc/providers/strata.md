@@ -76,13 +76,15 @@ agent-cli doctor                      # provider kind / server reachability
 agent-cli selftest --provider strata  # 5-stage smoke test against the engine
 ```
 
-`selftest` stage 1 exercises the provider round-trip; stages 2–5 need the engine running for stage 1 only.
+`selftest` stage 1 exercises the provider round-trip. Stages 1 and 5 need the engine; stages 2–4 do not.
 
 ## Known Limitations
 
 - One request at a time per Strata engine default; agent-cli's serial turn model matches that. (Strata's `"parallel": 2` exists; agent-cli does not need it.)
 - Long prompts are read slowly by the engine itself (~1 minute per 30 000 tokens for the first message of a chat); `request_timeout_secs` (default 900 s) bounds the whole exchange.
 - The OpenAI **Responses API** (`/v1/responses`) and the Anthropic-compatible endpoint (`/v1/messages`) that Strata also serves are not used by agent-cli; the Chat Completions wire covers the connection.
+- An answer that ends with the finish reason `length` (output limit, or the context window is full) is reported as `[provider.strata] length: the answer was cut off …`. The prompt then counts as failed, and `one-shot` exits 1. A tool call cut in half is not run; complete ones run, and the turn goes on.
+- An answer that the service refuses or withholds is an error (`refusal:` or `content_filter:`), and none of its tool calls run.
 
 ## Troubleshooting
 

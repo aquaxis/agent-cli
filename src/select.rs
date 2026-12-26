@@ -10,7 +10,7 @@
 //! already knows how to produce.
 //!
 //! Two properties matter and are the reason it all lives here rather than in
-//! `app.rs`:
+//! `app/`:
 //!
 //! * **Pure.** Nothing in this module touches a terminal, a clipboard or the
 //!   process-wide transcript. Every function is a function of its arguments,

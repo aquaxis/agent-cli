@@ -31,15 +31,16 @@ pub enum Command {
     /// Start REPL and begin conversation as one agent
     Run,
 
-    /// Run one prompt to completion and print the answer, then exit: no REPL,
-    /// no IPC server, no registry entry. Takes the same `--provider` /
-    /// `--model` / `--persona` / `--auto-approve-tools` startup options as
-    /// `run`.
+    /// Run one prompt to completion and print the answer, then exit: no REPL
+    /// and no IPC server. It enters itself into the registry while it runs, but
+    /// `list` does not show it and other agents cannot send to it. Takes the
+    /// same `--provider` / `--model` / `--persona` / `--auto-approve-tools`
+    /// startup options as `run`. Exits non-zero after an
+    /// error, a signal or the limit of tool iterations.
     OneShot {
         /// The prompt to run
         prompt: String,
-        /// Print only the answer text (no banner); stream the answer as it
-        /// arrives
+        /// Print only the answer text: no notices on stderr, errors excepted
         #[arg(long)]
         quiet: bool,
     },
@@ -173,11 +174,6 @@ pub struct RunArgs {
     /// `[spawn] exit_when_idle` (on by default) and `/spawn` always sets it.
     #[arg(long, global = true)]
     pub exit_when_idle: bool,
-
-    /// Set by `/background` on the sub-agent it starts: end the session if the
-    /// agent that started it disappears before it has handed over any work.
-    #[arg(long, hide = true)]
-    pub await_hand_over: bool,
 }
 
 #[derive(Subcommand, Debug)]

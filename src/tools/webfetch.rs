@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::Result;
-use crate::tools::{Tool, ToolCtx, ToolOutput};
+use crate::tools::{cut_output, Tool, ToolCtx, ToolOutput};
 
 /// The whole request — connect, response and body read — is bounded so a
 /// stalled or silent server cannot park the turn forever. A turn that never
@@ -142,16 +142,9 @@ impl Tool for WebFetchTool {
             }
         };
 
-        let converted = html_to_text(&text);
+        let mut converted = html_to_text(&text);
         // Cap to a reasonable size to avoid blowing context.
-        let max = 32_000usize;
-        let converted = if converted.len() > max {
-            let mut s = converted[..max].to_string();
-            s.push_str("\n...[truncated]");
-            s
-        } else {
-            converted
-        };
+        cut_output(&mut converted, 32_000);
         // Return the converted text; the main loop's LLM answers `prompt`.
         // Prefix with the prompt for traceability.
         let out = format!("prompt: {}\n\n{}", parsed.prompt, converted);
@@ -226,5 +219,21 @@ mod tests {
             "expected the bounded fetch to fail, got {message}"
         );
         std::mem::forget(server); // parked; never joined
+    }
+
+    #[tokio::test]
+    async fn a_limit_inside_a_character_does_not_split_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("page.txt");
+        std::fs::write(&page, "あ".repeat(11_000)).unwrap();
+        let out = WebFetchTool
+            .invoke(
+                json!({"url": format!("file://{}", page.display()), "prompt": "p"}),
+                &crate::tools::test_ctx(),
+            )
+            .await
+            .unwrap();
+        let cut = format!("prompt: p\n\n{}\n...[truncated]", "あ".repeat(10_666));
+        assert_eq!(out.content, cut);
     }
 }

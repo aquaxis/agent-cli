@@ -2,6 +2,49 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.76.0]
+
+### Changed
+
+- **`claude`, and `opencode` with `api = "anthropic"`, may write up to 32000 output tokens in one answer instead of 1024** (4096 with Claude models before 3.7). Longer answers can cost more. The key `max_tokens` in `[provider.claude]` and `[provider.opencode]` sets the limit; `max_tokens = 1024` is the old one, but leaves Claude 3.7 to 4.5 no room for thinking. Raise it if answers are cut off.
+- **An answer that was cut off counts as failed.** It was taken for a complete one. The interactive start shows what there is of it under `[failed]`; `one-shot` prints it, reports the error on stderr and exits 1. Complete tool calls in the answer still run, and the turn goes on. A call cut in half does not run.
+- **`Esc`, a signal and the end of agent-cli now end a running `bash` or `monitor` command**, with everything it started. It used to go on. What it has changed stays. **Work that is to outlive agent-cli needs `run_in_background` of `monitor`.**
+- **A missing file named with `--config` or `AGENT_CLI_CONFIG` is an error.** It was ignored as long as another configuration file existed, and its deny rules with it. If a script names a file that may be absent, leave the option out in that case.
+- **`one-shot` reports failure in its exit status.** At the limit of `[runtime] max_tool_iterations` it prints an error and exits 1; it exited 0 without a message. It also exits 1 if its last answer was cut off or refused, or if it fails internally. On `SIGINT` and `SIGTERM` it cancels its turn, ends the processes of its backend and MCP servers, removes its registry entry and exits 130 or 143.
+- **`one-shot --quiet` prints only errors, and warnings about an answer that was cut off, on stderr**, besides the answer on stdout. It had no effect.
+- **`bash` and `monitor` commands are ended at their time limit, with everything they started.** A `bash` command went on running after it was reported as timed out, and so did what a `monitor` command had started. If a command is meant to go on, give it a larger `timeout_ms`, or start it with `run_in_background` of `monitor`. A background process whose shell has already ended is included if it still writes to the command's output; one with redirected output or a cleared environment runs on. Commands see the variable `AGENT_CLI_COMMAND`, by which agent-cli recognises their processes.
+- **Permission rules that can never match give a warning at startup**, in `deny` and `allow` alike: rules for a tool agent-cli does not have, and rules with a `*` in the tool name, such as `*` or `mcp__*`. They never matched before either. Name each tool.
+- **`example/config.example.toml` switches on `auto_approve_tools` and the `spawn` tool.** If you copy it, tools run without a question; only `[permissions] deny` rules stop them. The built-in defaults are unchanged. The file is shorter, marks every value that is not a default as a sample, and shows three keys it lacked: `request_timeout_secs`, `max_retries` and `app_server`.
+- **The example personas have one structure.** `coder` may now use `edit`; `orchestrator` says what to do where `spawn` is not offered.
+- The source files are divided by subject, and the unused code that moved a running turn to a sub-agent is removed. `/background` answers as before.
+
+### Fixed
+
+- **`claude` asks for thinking in the form the model takes.** Claude 4.6 and later decide themselves how much to think and send a summary; Claude 3.7 to 4.5 get a budget below the output limit. Until now every model got a budget as large as the limit, which the API does not allow. While a turn runs tools, the thinking is sent back with the calls, as the API requires.
+- **`claude` leaves `temperature` out where the model refuses it**: with Claude 4.7 and later, and with Claude 3.7 to 4.6 while they are asked for thinking. A warning says so. This also applies to the `temperature` of a persona, and to `opencode` with `api = "anthropic"` for Claude 4.7 and later.
+- **`thinking = false` switches thinking off** for the Claude models that think by default and allow it. A warning names a model that may think all the same.
+- **Refused and withheld answers are reported as errors** with `claude`, `codex`, `strata`, `opencode` in cloud mode and `llama.cpp`. They could look like an empty answer.
+- **A conversation shortened by `[history]` begins with a user message** for the Anthropic API.
+- **A report from another agent reaches a working agent before its next request to the model**, not only after the turn. In interactive starts and with `claude-cli` and `codex-cli` nothing changes.
+- **The model sees its own tool calls again.** `claude`, `codex`, `strata`, `ollama`, `llama.cpp` and `opencode` with `api = "anthropic"` sent the results of tools without the calls they belong to.
+- **All tool calls of one answer run** with `codex`, `strata` and the cloud mode of `opencode`. Only the last one did.
+- **Tools work with `llama.cpp`.** The calls of the model were ignored.
+- **`/clear` also starts a new session with `persistent_session` of `opencode`.** After a single turn the old one went on. A new session now gets the whole conversation, also when the server has lost the old one.
+- **`opencode-go` works with the generated configuration file.** It kept the address and the model of the local mode. If you want `opencode-go` with exactly `http://127.0.0.1:4096` or `claude-sonnet-4-5`, use `kind = "opencode"`.
+- **`bash` and `webfetch` no longer crash when their output is cut inside a character**, for example in Japanese text.
+- **A signal or `agent-cli stop` during the start ends agent-cli cleanly.** While MCP servers were being connected, a signal left the registry entry, the socket and the servers' processes behind.
+- **The tool `stop_agent` says what became of the agent**: stopped, still finishing, or only sent `SIGTERM`. It always said "stopped".
+- **`grep` names the file when it searches a single one.**
+- **`monitor` no longer stalls** when a command writes more than 64 KB to stderr.
+- **`agent-cli list` no longer removes the registry entry of a running `one-shot`.**
+- **On a terminal without raw mode the spinner no longer overwrites the approval question.**
+- **Tools are offered in the same order in every process**: that of `[tools] enabled`, then those of the MCP servers. The changing order could defeat a provider's prompt cache.
+- **The last line of the conversation log is complete** when agent-cli ends.
+- `agent-cli providers` shows the state of `opencode` and `opencode-go` instead of `no config`. The log no longer reports a renamed configuration key when none was renamed. `Tab` at an approval question no longer draws the normal prompt for a moment. The help of `one-shot` and `/permissions`, the comments of the generated configuration file and some error messages are corrected.
+- **The documentation agrees with the program again**, among other things on the default models, `/reload-persona`, received messages and the interactive start.
+
+Docs updated: README.md, README_ja.md, CONTRIBUTING.md, doc/architecture.md, doc/config.md, doc/personas.md, doc/tools.md, doc/troubleshooting.md, doc/usage.md, doc/providers/claude.md, doc/providers/codex.md, doc/providers/llamacpp.md, doc/providers/ollama.md, doc/providers/opencode.md, doc/providers/strata.md.
+
 ## [0.75.0]
 
 ### Added

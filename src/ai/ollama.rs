@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use futures::stream::StreamExt;
 use serde_json::{json, Value};
 
+use crate::ai::pairing::{as_object, paired};
 use crate::ai::tool_bridge::to_ollama_tools;
 use crate::ai::{
-    http_error, Capabilities, EventStream, Message, Provider, ProviderContext, ProviderEvent,
-    ToolSpec,
+    http_error, length_notice, Capabilities, EventStream, Message, Provider, ProviderContext,
+    ProviderEvent, ToolCall, ToolSpec,
 };
 use crate::config::{Config, ConfigSource};
 use crate::error::{AppError, Result};
@@ -116,7 +117,9 @@ fn backoff_delay_ms(attempt: u32) -> u64 {
 
 fn to_ollama_messages(messages: &[Message]) -> Vec<Value> {
     let mut out = Vec::new();
-    for m in messages {
+    // The calls whose results come next: a result names its tool.
+    let mut open: Vec<ToolCall> = Vec::new();
+    for m in &paired(messages) {
         match m {
             Message::System { content } => {
                 out.push(json!({"role": "system", "content": content}));
@@ -124,21 +127,48 @@ fn to_ollama_messages(messages: &[Message]) -> Vec<Value> {
             Message::User { content } => {
                 out.push(json!({"role": "user", "content": content}));
             }
-            // Not reachable from the shipped `kind="opencode"` config; tool
-            // calls are not serialized here (latent — deferred).
-            Message::Assistant { content, .. } => {
-                out.push(json!({"role": "assistant", "content": content}));
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                if content.is_empty() && tool_calls.is_empty() {
+                    continue;
+                }
+                let mut msg = json!({"role": "assistant", "content": content});
+                if !tool_calls.is_empty() {
+                    let calls = tool_calls.iter().map(|call| {
+                        let mut sent = json!({
+                            "function": {
+                                "name": call.name,
+                                "arguments": as_object(&call.arguments),
+                            }
+                        });
+                        if !call.id.is_empty() {
+                            sent["id"] = json!(call.id);
+                        }
+                        sent
+                    });
+                    msg["tool_calls"] = calls.collect();
+                }
+                open = tool_calls.clone();
+                out.push(msg);
             }
             Message::ToolResult {
                 tool_use_id,
                 content,
                 ..
             } => {
-                out.push(json!({
+                let mut msg = json!({
                     "role": "tool",
                     "tool_call_id": tool_use_id,
                     "content": content,
-                }));
+                });
+                // `paired` has put the results in the order of the calls.
+                if !open.is_empty() {
+                    msg["tool_name"] = json!(open.remove(0).name);
+                }
+                out.push(msg);
             }
         }
     }
@@ -335,6 +365,11 @@ pub(crate) fn parse_ndjson_line(line: &str) -> OllamaLineOutcome {
     }
     let done = v.get("done").and_then(|b| b.as_bool()).unwrap_or(false);
     if done {
+        if v["done_reason"] == "length" {
+            events.push(ProviderEvent::CutOff {
+                message: length_notice("ollama"),
+            });
+        }
         events.push(ProviderEvent::Done);
     }
     OllamaLineOutcome { events, done }

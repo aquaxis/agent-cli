@@ -53,6 +53,8 @@ agent-cli selftest --provider codex
 
 - Models that do not support function calling may not produce tool invocations. Use a function-calling model such as `gpt-5.6-terra` or the `gpt-4o` series.
 - The implementation flushes remaining tool_calls before the `[DONE]` sentinel. Mid-stream disconnections may affect output.
+- An answer that ends with the finish reason `length` (output limit, or the context window is full) is reported as `[provider.codex] length: the answer was cut off …`. The prompt then counts as failed, and `one-shot` exits 1. A tool call cut in half is not run; complete ones run, and the turn goes on.
+- An answer that the service refuses or withholds is an error (`refusal:` or `content_filter:`), and none of its tool calls run.
 
 ## Troubleshooting
 

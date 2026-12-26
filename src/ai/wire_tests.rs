@@ -1,0 +1,996 @@
+//! What the HTTP backends put on the wire and make of the answer, seen from
+//! outside: a provider built from a config talks to a stub on a free port.
+
+use std::sync::{Arc, Mutex};
+
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+use crate::ai::{Message, Provider, ProviderEvent, ToolCall, ToolSpec};
+use crate::config::{Config, ConfigSource};
+
+const SSE: &str = "text/event-stream";
+const JSON: &str = "application/json";
+const DONE: &str = "[DONE]";
+
+/// One answer of the stub: status, content type, body.
+type Reply = (u16, &'static str, String);
+
+/// Answers one request after the other and keeps what it was asked.
+struct Stub {
+    url: String,
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Stub {
+    fn new(replies: Vec<Reply>) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, kind, body) in replies {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut raw = vec![0; length];
+                reader.read_exact(&mut raw).unwrap();
+                let path = first.split(' ').nth(1).unwrap_or("").to_string();
+                let sent = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                log.lock().unwrap().push((path, sent));
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { url, seen }
+    }
+
+    /// The body of request `at`.
+    fn body(&self, at: usize) -> Value {
+        self.seen.lock().unwrap()[at].1.clone()
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().map(|(path, _)| path.clone()).collect()
+    }
+}
+
+fn sse(frames: &[Value]) -> Reply {
+    let body = frames
+        .iter()
+        .map(|f| match f.as_str() {
+            Some(raw) => format!("data: {raw}\n\n"),
+            None => format!("data: {f}\n\n"),
+        })
+        .collect();
+    (200, SSE, body)
+}
+
+/// The provider for `kind`; `extra` are more lines of its table.
+fn provider(kind: &str, url: &str, extra: &str) -> Box<dyn Provider> {
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "k");
+    let key = match kind {
+        "claude" => "api_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n",
+        _ => "",
+    };
+    let mut cfg: Config = toml::from_str(&format!(
+        "[provider]\nkind = \"{kind}\"\n[provider.\"{kind}\"]\nbase_url = \"{url}\"\n{key}{extra}\n"
+    ))
+    .unwrap();
+    crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap()
+}
+
+const CLOUD: &str = "api_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+const CLOUD_ANTHROPIC: &str = "api_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\napi = \"anthropic\"\n";
+
+async fn ask(p: &dyn Provider, messages: &[Message]) -> Vec<ProviderEvent> {
+    let tools = [ToolSpec {
+        name: "bash".into(),
+        description: "run".into(),
+        schema: json!({"type": "object"}),
+    }];
+    let stream = p.complete_stream(messages, &tools).await.unwrap();
+    stream.collect().await
+}
+
+fn text(events: &[ProviderEvent]) -> String {
+    let texts = events.iter().filter_map(|e| match e {
+        ProviderEvent::Text { delta } => Some(delta.as_str()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The notices that the answer was cut off.
+fn cut_off(events: &[ProviderEvent]) -> Vec<&str> {
+    let notices = events.iter().filter_map(|e| match e {
+        ProviderEvent::CutOff { message } => Some(message.as_str()),
+        _ => None,
+    });
+    notices.collect()
+}
+
+fn errors(events: &[ProviderEvent]) -> Vec<&str> {
+    let errors = events.iter().filter_map(|e| match e {
+        ProviderEvent::Error { message } => Some(message.as_str()),
+        _ => None,
+    });
+    errors.collect()
+}
+
+fn calls(events: &[ProviderEvent]) -> Vec<(String, String, Value)> {
+    let calls = events.iter().filter_map(|e| match e {
+        ProviderEvent::ToolUse { id, name, args } => Some((id.clone(), name.clone(), args.clone())),
+        _ => None,
+    });
+    calls.collect()
+}
+
+fn user(content: &str) -> Message {
+    Message::User {
+        content: content.into(),
+    }
+}
+
+fn called(content: &str, ids: &[&str]) -> Message {
+    Message::Assistant {
+        content: content.into(),
+        tool_calls: ids
+            .iter()
+            .map(|id| ToolCall {
+                id: id.to_string(),
+                name: "bash".into(),
+                arguments: json!({"command": format!("echo {id}")}),
+            })
+            .collect(),
+        reasoning_content: None,
+    }
+}
+
+fn result(id: &str) -> Message {
+    Message::ToolResult {
+        tool_use_id: id.into(),
+        content: format!("out {id}"),
+        is_error: false,
+    }
+}
+
+// ── The answer: tool calls of the Chat Completions wire ──────────────────
+
+/// The delta of one tool call; `head` is its id and name.
+fn piece(index: u64, head: Option<(&str, &str)>, arguments: &str) -> Value {
+    let mut call = json!({"index": index, "function": {"arguments": arguments}});
+    if let Some((id, name)) = head {
+        call["id"] = json!(id);
+        call["type"] = json!("function");
+        call["function"]["name"] = json!(name);
+    }
+    json!({"choices": [{"delta": {"tool_calls": [call]}}]})
+}
+
+fn finish(reason: &str) -> Value {
+    json!({"choices": [{"delta": {}, "finish_reason": reason}]})
+}
+
+fn two_calls() -> Vec<(String, String, Value)> {
+    vec![
+        ("t1".into(), "bash".into(), json!({"command": "echo 0"})),
+        ("t2".into(), "read".into(), json!({"file_path": "a"})),
+    ]
+}
+
+async fn both_calls_arrive(kind: &str, extra: &str) {
+    let stub = Stub::new(vec![sse(&[
+        piece(0, Some(("t1", "bash")), ""),
+        piece(0, None, "{\"command\":"),
+        piece(1, Some(("t2", "read")), "{\"file_path\""),
+        // The pieces of two calls may alternate: the index tells them apart.
+        piece(0, None, "\"echo 0\"}"),
+        piece(1, None, ":\"a\"}"),
+        finish("tool_calls"),
+        json!(DONE),
+    ])]);
+    let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+    assert_eq!(calls(&events), two_calls(), "{kind}");
+}
+
+#[tokio::test]
+async fn every_call_of_an_answer_arrives_codex() {
+    both_calls_arrive("codex", "").await;
+}
+
+#[tokio::test]
+async fn every_call_of_an_answer_arrives_strata() {
+    both_calls_arrive("strata", "").await;
+}
+
+#[tokio::test]
+async fn every_call_of_an_answer_arrives_opencode() {
+    both_calls_arrive("opencode", CLOUD).await;
+}
+
+#[tokio::test]
+async fn every_call_of_an_answer_arrives_llamacpp() {
+    both_calls_arrive("llama.cpp", "").await;
+}
+
+/// Servers that send no index, the same one for all, or no id.
+#[tokio::test]
+async fn calls_without_a_usable_index_are_told_apart_by_their_heads() {
+    let whole = |id: Value, index: Value, arg: &str| json!({"id": id, "index": index, "function": {"name": "bash", "arguments": arg}});
+    for index in [Value::Null, json!(0)] {
+        let stub = Stub::new(vec![sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [
+                whole(json!("a"), index.clone(), "{\"n\":1}"),
+                whole(json!("b"), index.clone(), "{\"n\":2}"),
+            ]}}]}),
+            json!(DONE),
+        ])]);
+        let got = calls(&ask(&*provider("codex", &stub.url, ""), &[user("go")]).await);
+        let ids: Vec<_> = got
+            .iter()
+            .map(|c| (c.0.as_str(), c.2["n"].clone()))
+            .collect();
+        assert_eq!(ids, [("a", json!(1)), ("b", json!(2))]);
+    }
+    let stub = Stub::new(vec![sse(&[
+        json!({"choices": [{"delta": {"tool_calls": [
+            whole(Value::Null, json!(0), "{}"),
+            whole(Value::Null, json!(1), "{}"),
+        ]}}]}),
+        json!(DONE),
+    ])]);
+    let got = calls(&ask(&*provider("codex", &stub.url, ""), &[user("go")]).await);
+    assert_eq!(got.len(), 2);
+    assert!(!got[0].0.is_empty() && got[0].0 != got[1].0, "{got:?}");
+}
+
+const CHAT: [(&str, &str); 4] = [
+    ("codex", ""),
+    ("strata", ""),
+    ("opencode", CLOUD),
+    ("llama.cpp", ""),
+];
+
+fn says(text: &str) -> Value {
+    json!({"choices": [{"delta": {"content": text}}]})
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_with_length_is_reported_and_its_half_call_is_not_run() {
+    for (kind, extra) in CHAT {
+        for half in ["{\"command\":\"rm", ""] {
+            let stub = Stub::new(vec![sse(&[
+                says("so far"),
+                piece(0, Some(("t0", "bash")), ""),
+                piece(1, Some(("t1", "bash")), "{\"command\":\"ls\"}"),
+                piece(2, Some(("t2", "read")), half),
+                finish("length"),
+                finish("length"),
+                json!(DONE),
+            ])]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!(text(&events), "so far");
+            let [shown] = cut_off(&events)[..] else {
+                panic!("{kind}: {events:?}");
+            };
+            assert!(
+                shown.starts_with(&format!("[provider.{kind}] length: "))
+                    && shown.ends_with("; its tool call (read) is incomplete and was not run"),
+                "{shown}"
+            );
+            let ids: Vec<_> = calls(&events).into_iter().map(|c| c.0).collect();
+            assert_eq!(ids, ["t0", "t1"], "{kind}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_without_arguments_runs_when_the_answer_is_complete() {
+    for (kind, extra) in CHAT {
+        let stub = Stub::new(vec![sse(&[
+            piece(0, Some(("t1", "bash")), ""),
+            finish("tool_calls"),
+            json!(DONE),
+        ])]);
+        let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+        assert_eq!(
+            calls(&events),
+            [("t1".into(), "bash".into(), json!({}))],
+            "{kind}"
+        );
+        assert!(cut_off(&events).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_with_length_is_reported_ollama() {
+    for (reason, notices) in [("length", 1), ("stop", 0)] {
+        let answer = json!({"message": {"content": "so far"}, "done": false});
+        let end = json!({"message": {"content": ""}, "done": true, "done_reason": reason});
+        let stub = Stub::new(vec![(200, JSON, format!("{answer}\n{end}\n"))]);
+        let events = ask(&*provider("ollama", &stub.url, ""), &[user("go")]).await;
+        assert_eq!(text(&events), "so far");
+        assert_eq!(cut_off(&events).len(), notices, "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_or_withheld_answer_is_an_error_and_its_calls_do_not_arrive() {
+    let refusal = |text: &str| json!({"choices": [{"delta": {"refusal": text}}]});
+    let call = || piece(0, Some(("t1", "bash")), "{\"command\":\"rm");
+    for (kind, extra) in CHAT {
+        for (frames, expected) in [
+            (
+                vec![says("so"), call(), finish("content_filter")],
+                "content_filter: the service withheld the answer or the rest of it",
+            ),
+            (
+                vec![refusal("I can't "), refusal("do that."), finish("stop")],
+                "refusal: I can't do that.",
+            ),
+        ] {
+            let mut frames = frames;
+            // Some servers repeat the reason with the usage.
+            frames.extend([frames[frames.len() - 1].clone(), json!(DONE)]);
+            let stub = Stub::new(vec![sse(&frames)]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!(errors(&events), [format!("[provider.{kind}] {expected}")]);
+            assert!(calls(&events).is_empty(), "{events:?}");
+        }
+    }
+}
+
+// ── The request: calls and results of earlier answers ────────────────────
+
+/// A turn with two calls, and halves whose other one is gone: the result at the
+/// start, the call `lost`, and an answer that consisted of such a call.
+fn history() -> Vec<Message> {
+    vec![
+        result("gone"),
+        user("one"),
+        called("both", &["t1", "lost", "t2"]),
+        result("t2"),
+        result("t1"),
+        called("", &["never"]),
+        user("two"),
+        called("", &["t3"]),
+        result("t3"),
+    ]
+}
+
+/// The messages `kind` sends for `history`.
+async fn sent_messages(kind: &str, extra: &str) -> Value {
+    let stub = Stub::new(vec![(200, SSE, String::new())]);
+    ask(&*provider(kind, &stub.url, extra), &history()).await;
+    stub.body(0)["messages"].clone()
+}
+
+async fn chat_completions_pairs_calls_and_results(kind: &str, extra: &str) {
+    let call = |id: &str| {
+        json!({"id": id, "type": "function", "function": {
+            "name": "bash", "arguments": format!("{{\"command\":\"echo {id}\"}}")
+        }})
+    };
+    let tool =
+        |id: &str| json!({"role": "tool", "tool_call_id": id, "content": format!("out {id}")});
+    assert_eq!(
+        sent_messages(kind, extra).await,
+        json!([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "both", "tool_calls": [call("t1"), call("t2")]},
+            tool("t1"),
+            tool("t2"),
+            {"role": "user", "content": "two"},
+            {"role": "assistant", "content": null, "tool_calls": [call("t3")]},
+            tool("t3"),
+        ]),
+        "{kind}"
+    );
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_codex() {
+    chat_completions_pairs_calls_and_results("codex", "").await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_strata() {
+    chat_completions_pairs_calls_and_results("strata", "").await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_llamacpp() {
+    chat_completions_pairs_calls_and_results("llama.cpp", "").await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_opencode() {
+    chat_completions_pairs_calls_and_results("opencode", CLOUD).await;
+}
+
+async fn anthropic_pairs_calls_and_results(kind: &str, extra: &str) {
+    let call = |id: &str| {
+        json!({"type": "tool_use", "id": id, "name": "bash",
+               "input": {"command": format!("echo {id}")}})
+    };
+    let result = |id: &str| {
+        json!({"type": "tool_result", "tool_use_id": id, "is_error": false,
+               "content": format!("out {id}")})
+    };
+    assert_eq!(
+        sent_messages(kind, extra).await,
+        json!([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "both"}, call("t1"), call("t2")
+            ]},
+            {"role": "user", "content": [result("t1"), result("t2")]},
+            {"role": "user", "content": "two"},
+            {"role": "assistant", "content": [call("t3")]},
+            {"role": "user", "content": [result("t3")]},
+        ]),
+        "{kind}"
+    );
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_claude() {
+    anthropic_pairs_calls_and_results("claude", "").await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_opencode_anthropic() {
+    anthropic_pairs_calls_and_results("opencode", CLOUD_ANTHROPIC).await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_ollama() {
+    let call = |id: &str| {
+        json!({"id": id, "function": {
+            "name": "bash", "arguments": {"command": format!("echo {id}")}
+        }})
+    };
+    let tool = |id: &str| {
+        json!({"role": "tool", "tool_call_id": id, "tool_name": "bash",
+               "content": format!("out {id}")})
+    };
+    assert_eq!(
+        sent_messages("ollama", "").await,
+        json!([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "both", "tool_calls": [call("t1"), call("t2")]},
+            tool("t1"),
+            tool("t2"),
+            {"role": "user", "content": "two"},
+            {"role": "assistant", "content": "", "tool_calls": [call("t3")]},
+            tool("t3"),
+        ])
+    );
+}
+
+/// Ollama servers may give no ids; the calls are then told apart by their order.
+#[tokio::test]
+async fn calls_without_ids_keep_their_results() {
+    let answer = json!({"message": {"content": "", "tool_calls": [
+        {"function": {"name": "bash", "arguments": {"n": 1}}},
+        {"function": {"name": "read", "arguments": {"n": 2}}},
+    ]}, "done": true});
+    let stub = Stub::new(vec![
+        (200, JSON, format!("{answer}\n")),
+        (200, JSON, String::new()),
+    ]);
+    let p = provider("ollama", &stub.url, "");
+    let got = calls(&ask(&*p, &[user("go")]).await);
+    assert_eq!(got.len(), 2);
+    let out = |id: &str, content: &str| Message::ToolResult {
+        tool_use_id: id.into(),
+        content: content.into(),
+        is_error: false,
+    };
+    let made = got.iter().map(|(id, name, args)| ToolCall {
+        id: id.clone(),
+        name: name.clone(),
+        arguments: args.clone(),
+    });
+    let history = [
+        user("go"),
+        Message::Assistant {
+            content: String::new(),
+            tool_calls: made.collect(),
+            reasoning_content: None,
+        },
+        out(&got[0].0, "first"),
+        out(&got[1].0, "second"),
+    ];
+    ask(&*p, &history).await;
+    let sent = stub.body(1)["messages"].clone();
+    assert_eq!(sent[1]["tool_calls"].as_array().unwrap().len(), 2);
+    let results = [&sent[2], &sent[3]].map(|m| (m["tool_name"].clone(), m["content"].clone()));
+    assert_eq!(
+        results,
+        [
+            (json!("bash"), json!("first")),
+            (json!("read"), json!("second"))
+        ]
+    );
+}
+
+// ── The Anthropic wire: output limit ─────────────────────────────────────
+
+fn block(start: Value, deltas: &[Value]) -> Vec<Value> {
+    let mut frames =
+        vec![json!({"type": "content_block_start", "index": 0, "content_block": start})];
+    let delta = |d| json!({"type": "content_block_delta", "index": 0, "delta": d});
+    frames.extend(deltas.iter().map(delta));
+    frames.push(json!({"type": "content_block_stop", "index": 0}));
+    frames
+}
+
+fn text_block(text: &str) -> Vec<Value> {
+    block(
+        json!({"type": "text", "text": ""}),
+        &[json!({"type": "text_delta", "text": text})],
+    )
+}
+
+/// `input` is the JSON text as streamed, perhaps cut short.
+fn tool_block(id: &str, input: &str) -> Vec<Value> {
+    block(
+        json!({"type": "tool_use", "id": id, "name": "bash", "input": {}}),
+        &[json!({"type": "input_json_delta", "partial_json": input})],
+    )
+}
+
+fn message(blocks: &[Vec<Value>], stop_reason: &str) -> Reply {
+    let mut frames = blocks.concat();
+    frames.push(json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}}));
+    frames.push(json!({"type": "message_stop"}));
+    sse(&frames)
+}
+
+const ANTHROPIC: [(&str, &str); 2] = [("claude", ""), ("opencode", CLOUD_ANTHROPIC)];
+
+#[tokio::test]
+async fn the_output_limit_is_the_configured_one_and_has_a_usable_default() {
+    for (kind, extra) in ANTHROPIC {
+        for (line, limit) in [
+            ("", 32_000),
+            ("max_tokens = 5000", 5000),
+            ("model = \"claude-3-haiku-20240307\"", 4096),
+        ] {
+            let stub = Stub::new(vec![message(&[text_block("hi")], "end_turn")]);
+            let p = provider(kind, &stub.url, &format!("{extra}{line}"));
+            let events = ask(&*p, &[user("go")]).await;
+            assert_eq!(stub.body(0)["max_tokens"], json!(limit), "{kind} {line}");
+            assert_eq!(text(&events), "hi");
+            assert!(cut_off(&events).is_empty(), "{events:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_at_the_limit_is_reported_and_its_half_call_is_not_run() {
+    for (kind, extra) in ANTHROPIC {
+        for half in ["{\"command\":\"rm", ""] {
+            let stub = Stub::new(vec![message(
+                &[
+                    text_block("so far"),
+                    tool_block("t1", "{\"command\":\"ls\"}"),
+                    tool_block("t2", half),
+                ],
+                "max_tokens",
+            )]);
+            let p = provider(kind, &stub.url, &format!("{extra}max_tokens = 5000"));
+            let events = ask(&*p, &[user("go")]).await;
+            assert_eq!(text(&events), "so far", "the notice is no part of it");
+            let [shown] = cut_off(&events)[..] else {
+                panic!("{events:?}");
+            };
+            assert!(
+                shown.contains(&format!("[provider.{kind}] max_tokens"))
+                    && shown.contains("cut off at 5000")
+                    && shown.contains("(bash) is incomplete"),
+                "{shown}"
+            );
+            let ids: Vec<_> = calls(&events).into_iter().map(|c| c.0).collect();
+            assert_eq!(ids, ["t1"]);
+        }
+    }
+}
+
+/// The agent runs no call of an answer with an error, the complete ones
+/// included.
+#[tokio::test]
+async fn a_refused_answer_is_an_error_and_its_half_call_does_not_arrive() {
+    let details = json!({"type": "refusal", "category": "cyber", "explanation": "Not this."});
+    let unnamed = json!({"type": "refusal", "category": null, "explanation": null});
+    for (kind, extra) in ANTHROPIC {
+        for (details, more) in [
+            (&details, " (cyber): Not this."),
+            (&unnamed, ""),
+            (&Value::Null, ""),
+        ] {
+            for blocks in [
+                vec![],
+                vec![text_block("so far"), tool_block("t1", "{\"command\":\"rm")],
+            ] {
+                let mut frames = blocks.concat();
+                frames.push(json!({"type": "message_delta", "delta": {
+                    "stop_reason": "refusal", "stop_details": details
+                }}));
+                frames.push(json!({"type": "message_stop"}));
+                let stub = Stub::new(vec![sse(&frames)]);
+                let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+                let expected = format!("[provider.{kind}] refusal: the request was declined{more}");
+                assert_eq!(errors(&events), [expected]);
+                assert!(calls(&events).is_empty(), "{events:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_call_of_an_answer_arrives_claude() {
+    for (kind, extra) in ANTHROPIC {
+        let stub = Stub::new(vec![message(
+            &[
+                // A tool without parameters may be called with no input at all.
+                tool_block("t0", ""),
+                tool_block("t1", "{\"n\":1}"),
+                tool_block("t2", "{\"n\":2}"),
+                tool_block("t3", ""),
+            ],
+            "tool_use",
+        )]);
+        let got = calls(&ask(&*provider(kind, &stub.url, extra), &[user("go")]).await);
+        let ids: Vec<_> = got.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(ids, ["t0", "t1", "t2", "t3"]);
+        assert_eq!((&got[0].2, &got[2].2), (&json!({}), &json!({"n": 2})));
+    }
+}
+
+// ── The Anthropic wire: thinking ─────────────────────────────────────────
+
+/// What `[provider.claude]` with `lines` sends as thinking and temperature.
+async fn thinking_sent(lines: &str) -> (Value, Value) {
+    let stub = Stub::new(vec![message(&[text_block("hi")], "end_turn")]);
+    ask(&*provider("claude", &stub.url, lines), &[user("go")]).await;
+    let body = stub.body(0);
+    if let Some(budget) = body["thinking"]["budget_tokens"].as_u64() {
+        assert!(budget >= 1024 && budget < body["max_tokens"].as_u64().unwrap());
+    }
+    (body["thinking"].clone(), body["temperature"].clone())
+}
+
+#[tokio::test]
+async fn thinking_is_asked_for_in_the_form_the_model_takes() {
+    let adaptive = json!({"type": "adaptive", "display": "summarized"});
+    let budget = json!({"type": "enabled", "budget_tokens": 1024});
+    for (lines, thinking) in [
+        // The defaults, and the model of the samples.
+        ("", &adaptive),
+        ("model = \"claude-opus-5-5\"", &adaptive),
+        ("model = \"claude-sonnet-4-6\"", &adaptive),
+        ("model = \"claude-mythos-preview\"", &adaptive),
+        ("model = \"claude-haiku-4-5-20251001\"", &budget),
+        ("model = \"claude-opus-4-5\"", &budget),
+        ("model = \"other-maker-1\"", &budget),
+        // Neither can think: a model before 3.7, and a limit without room.
+        ("model = \"claude-3-haiku-20240307\"", &Value::Null),
+        (
+            "model = \"claude-haiku-4-5\"\nmax_tokens = 1024",
+            &Value::Null,
+        ),
+        ("thinking = false", &Value::Null),
+    ] {
+        assert_eq!(&thinking_sent(lines).await.0, thinking, "{lines}");
+    }
+}
+
+/// The other models that think by default refuse every way to switch it off,
+/// and those before Claude 5 do not think unasked.
+#[tokio::test]
+async fn thinking_is_switched_off_in_the_form_the_model_takes() {
+    let disabled = json!({"type": "disabled"});
+    let between_tools = json!({"type": "between_tools"});
+    for (model, thinking) in [
+        ("claude-opus-5", &disabled),
+        ("claude-sonnet-5", &disabled),
+        ("claude-haiku-5-5", &disabled),
+        ("claude-sonnet-5-5", &between_tools),
+        ("claude-opus-5-5", &Value::Null),
+        ("claude-opus-5-6", &Value::Null),
+        ("claude-sonnet-5-6", &Value::Null),
+        ("claude-fable-5", &Value::Null),
+        ("claude-fable-5-2", &Value::Null),
+        ("claude-mythos-5", &Value::Null),
+        ("claude-mythos-preview", &Value::Null),
+        ("claude-opus-4-8", &Value::Null),
+        ("claude-haiku-4-5", &Value::Null),
+        ("other-maker-1", &Value::Null),
+    ] {
+        let lines = format!("thinking = false\ntemperature = 0.5\nmodel = \"{model}\"");
+        let (sent, temperature) = thinking_sent(&lines).await;
+        assert_eq!(&sent, thinking, "{model}");
+        // No model from Claude 4.7 on takes one, thinking or not.
+        let takes_one = ["claude-haiku-4-5", "other-maker-1"].contains(&model);
+        assert_eq!(!temperature.is_null(), takes_one, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_temperature_is_sent_only_where_the_model_takes_one() {
+    for (lines, sent) in [
+        ("", false),
+        ("thinking = false", false),
+        ("model = \"claude-haiku-4-5\"", false),
+        ("model = \"claude-haiku-4-5\"\nthinking = false", true),
+        ("model = \"claude-sonnet-4-6\"\nthinking = false", true),
+        ("model = \"other-maker-1\"", true),
+    ] {
+        let (_, temperature) = thinking_sent(&format!("temperature = 0.5\n{lines}")).await;
+        let expected = if sent { json!(0.5) } else { Value::Null };
+        assert_eq!(temperature, expected, "{lines}");
+    }
+}
+
+#[tokio::test]
+async fn opencode_sends_a_temperature_only_where_the_model_takes_one() {
+    for (lines, sent) in [
+        ("api = \"anthropic\"\nmodel = \"claude-opus-4-7\"", false),
+        ("api = \"anthropic\"\nmodel = \"claude-sonnet-5\"", false),
+        ("api = \"anthropic\"\nmodel = \"claude-sonnet-4-6\"", true),
+        ("api = \"anthropic\"\nmodel = \"minimax-m3.1-flash\"", true),
+        ("model = \"claude-opus-4-7\"", true),
+    ] {
+        let stub = Stub::new(vec![(200, SSE, String::new())]);
+        let lines = format!("{CLOUD}temperature = 0.5\n{lines}");
+        ask(&*provider("opencode", &stub.url, &lines), &[user("go")]).await;
+        let expected = if sent { json!(0.5) } else { Value::Null };
+        assert_eq!(stub.body(0)["temperature"], expected, "{lines}");
+    }
+}
+
+fn thinking_block(text: &str, signature: &str) -> Vec<Value> {
+    block(
+        json!({"type": "thinking", "thinking": "", "signature": ""}),
+        &[
+            json!({"type": "thinking_delta", "thinking": text}),
+            json!({"type": "signature_delta", "signature": signature}),
+        ],
+    )
+}
+
+/// Two requests of a tool loop have been answered; the third is what counts.
+fn loop_replies() -> Vec<Reply> {
+    vec![
+        message(
+            &[
+                thinking_block("", "sig1"),
+                block(json!({"type": "redacted_thinking", "data": "xx"}), &[]),
+                text_block("looking"),
+                tool_block("t1", "{\"command\":\"echo t1\"}"),
+            ],
+            "tool_use",
+        ),
+        message(
+            &[
+                thinking_block("so", "sig2"),
+                tool_block("t2", "{\"command\":\"echo t2\"}"),
+            ],
+            "tool_use",
+        ),
+        message(&[text_block("done")], "end_turn"),
+    ]
+}
+
+fn thinking_in(messages: &Value) -> usize {
+    let blocks = messages.as_array().unwrap().iter();
+    blocks
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .filter(|b| b["type"].as_str().unwrap().ends_with("thinking"))
+        .count()
+}
+
+#[tokio::test]
+async fn thinking_goes_back_unchanged_while_the_tool_loop_runs() {
+    for (kind, extra) in ANTHROPIC {
+        let mut replies = loop_replies();
+        replies.push(message(&[text_block("hi")], "end_turn"));
+        let stub = Stub::new(replies);
+        let p = provider(kind, &stub.url, extra);
+        let mut history = vec![user("go")];
+        let events = ask(&*p, &history).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::Thinking { .. })),
+            "an empty thinking block shows nothing"
+        );
+        history.extend([called("looking", &["t1"]), result("t1")]);
+        ask(&*p, &history).await;
+        history.extend([called("", &["t2"]), result("t2")]);
+        ask(&*p, &history).await;
+        let sent = stub.body(2)["messages"].clone();
+        assert_eq!(
+            sent[1]["content"],
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig1"},
+                {"type": "redacted_thinking", "data": "xx"},
+                {"type": "text", "text": "looking"},
+                {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "echo t1"}},
+            ]),
+            "{kind}"
+        );
+        assert_eq!(
+            sent[3]["content"][0],
+            json!({"type": "thinking", "thinking": "so", "signature": "sig2"})
+        );
+
+        // The turn is over: its thinking stays out, its calls do not.
+        history.extend([called("done", &[]), user("next")]);
+        p.begin_turn();
+        ask(&*p, &history).await;
+        let sent = stub.body(3)["messages"].clone();
+        assert_eq!(thinking_in(&sent), 0);
+        assert_eq!(sent[1]["content"][1]["id"], "t1");
+    }
+}
+
+#[tokio::test]
+async fn a_message_behind_the_results_does_not_end_the_tool_loop() {
+    for (kind, extra) in ANTHROPIC {
+        let mut replies = loop_replies();
+        replies.push(message(&[text_block("hi")], "end_turn"));
+        let stub = Stub::new(replies);
+        let p = provider(kind, &stub.url, extra);
+        p.begin_turn();
+        let mut history = vec![user("go")];
+        ask(&*p, &history).await;
+        history.extend([called("looking", &["t1"]), result("t1"), user("report")]);
+        ask(&*p, &history).await;
+        let sent = stub.body(1)["messages"].clone();
+        assert_eq!(thinking_in(&sent), 2, "{kind}");
+        // The results come first; the text may follow them.
+        assert_eq!(sent[2]["content"][0]["type"], "tool_result");
+        assert_eq!(sent[3], json!({"role": "user", "content": "report"}));
+        history.extend([called("", &["t2"]), result("t2"), user("another")]);
+        ask(&*p, &history).await;
+        assert_eq!(thinking_in(&stub.body(2)["messages"]), 3, "{kind}");
+
+        // The same messages after a turn that was cancelled in its calls.
+        p.begin_turn();
+        ask(&*p, &history).await;
+        assert_eq!(thinking_in(&stub.body(3)["messages"]), 0, "{kind}");
+    }
+}
+
+/// A block is refused once something before it has changed.
+#[tokio::test]
+async fn thinking_is_left_out_when_the_conversation_before_it_has_changed() {
+    let stub = Stub::new(loop_replies());
+    let p = provider("claude", &stub.url, "");
+    let mut history = vec![user("go")];
+    ask(&*p, &history).await;
+    history.extend([called("looking", &["t1"]), result("t1")]);
+    ask(&*p, &history).await;
+    assert_eq!(thinking_in(&stub.body(1)["messages"]), 2);
+    history.extend([called("", &["t2"]), result("t2")]);
+    if let Message::ToolResult { content, .. } = &mut history[2] {
+        *content = "shortened".into();
+    }
+    ask(&*p, &history).await;
+    assert_eq!(thinking_in(&stub.body(2)["messages"]), 0);
+}
+
+/// Compaction may leave an answer with its calls as the oldest message.
+#[tokio::test]
+async fn a_conversation_begins_with_the_user_and_keeps_its_thinking() {
+    for (kind, extra) in ANTHROPIC {
+        let stub = Stub::new(loop_replies());
+        let p = provider(kind, &stub.url, extra);
+        let summary = Message::System {
+            content: "[Summary of 2 earlier message(s)]".into(),
+        };
+        let mut history = vec![summary, called("old", &["t0"]), result("t0"), user("go")];
+        ask(&*p, &history).await;
+        history.extend([called("looking", &["t1"]), result("t1")]);
+        ask(&*p, &history).await;
+        let sent = stub.body(1)["messages"].clone();
+        let roles: Vec<_> = sent
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["role"])
+            .collect();
+        let expected = ["user", "assistant", "user", "user", "assistant", "user"];
+        assert_eq!(roles, expected, "{kind}");
+        assert_eq!(sent[1]["content"][1]["id"], "t0");
+        assert_eq!(sent[2]["content"][0]["tool_use_id"], "t0");
+        assert_eq!(sent[4]["content"][0]["signature"], "sig1");
+    }
+}
+
+// ── opencode: the session kept on a local server ─────────────────────────
+
+fn session(id: &str) -> Reply {
+    (200, JSON, json!({"id": id}).to_string())
+}
+
+fn said(text: &str) -> Reply {
+    let body = json!({"info": {}, "parts": [{"type": "text", "text": text}]});
+    (200, JSON, body.to_string())
+}
+
+fn system(content: &str) -> Message {
+    Message::System {
+        content: content.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_cleared_conversation_does_not_go_on_in_the_old_session() {
+    let stub = Stub::new(vec![session("s1"), said("1"), session("s2"), said("2")]);
+    let p = provider("opencode", &stub.url, "persistent_session = true");
+    ask(&*p, &[system("sys"), user("one")]).await;
+    p.reset_conversation().await;
+    // As long as before, so the length alone does not show it.
+    ask(&*p, &[system("sys"), user("two")]).await;
+    let paths = [
+        "/session",
+        "/session/s1/message",
+        "/session",
+        "/session/s2/message",
+    ];
+    assert_eq!(stub.paths(), paths);
+    assert_eq!(stub.body(3)["system"], "sys");
+}
+
+#[tokio::test]
+async fn a_lost_session_is_replaced_by_one_that_knows_the_conversation() {
+    let stub = Stub::new(vec![
+        session("s1"),
+        said("first answer"),
+        (404, JSON, "{}".into()),
+        session("s2"),
+        said("2"),
+        said("3"),
+    ]);
+    let p = provider("opencode", &stub.url, "persistent_session = true");
+    let mut history = vec![system("sys"), user("one")];
+    ask(&*p, &history).await;
+    history.extend([called("first answer", &[]), user("two")]);
+    assert_eq!(text(&ask(&*p, &history).await), "2");
+    assert_eq!(stub.body(2)["parts"][0]["text"], "User: two");
+    assert_eq!(stub.paths()[4], "/session/s2/message");
+    let sent = stub.body(4);
+    assert_eq!(sent["system"], "sys");
+    assert_eq!(
+        sent["parts"][0]["text"],
+        "User: one\n\nAssistant: first answer\n\nUser: two"
+    );
+    // From here on the new session knows it.
+    history.extend([called("2", &[]), user("three")]);
+    ask(&*p, &history).await;
+    assert_eq!(stub.body(5)["parts"][0]["text"], "User: three");
+}

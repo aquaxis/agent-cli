@@ -3,12 +3,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::ai::openai_chat::to_plain_openai_messages;
+use crate::ai::openai_chat::{handle_openai_frame, to_plain_openai_messages, OpenAiParseState};
 use crate::ai::stream::{sse_events, FrameOutcome};
 use crate::ai::tool_bridge::to_openai_tools;
-use crate::ai::{
-    Capabilities, EventStream, Message, Provider, ProviderContext, ProviderEvent, ToolSpec,
-};
+use crate::ai::{Capabilities, EventStream, Message, Provider, ProviderContext, ToolSpec};
 use crate::config::{Config, ConfigSource};
 use crate::error::{AppError, Result};
 
@@ -157,53 +155,26 @@ impl Provider for LlamaCppProvider {
             "llama.cpp",
             &self.context
         )?;
+        let mut state = OpenAiParseState::new("llama.cpp");
         Ok(sse_events(
             resp.bytes_stream(),
             "llama.cpp",
             &self.model,
-            handle_llamacpp_frame,
+            move |frame| handle_llamacpp_frame(frame, &mut state),
         ))
     }
 }
 
-/// Pure function to interpret a single SSE frame from llama.cpp (OpenAI-compatible).
-pub(crate) fn handle_llamacpp_frame(frame: &str) -> FrameOutcome {
-    let mut events = Vec::new();
-    if frame.trim() == "[DONE]" {
-        events.push(ProviderEvent::Done);
-        return FrameOutcome { events, done: true };
-    }
-    let v: Value = match serde_json::from_str(frame) {
-        Ok(v) => v,
-        Err(_) => {
-            return FrameOutcome {
-                events,
-                done: false,
-            }
-        }
-    };
-    let choice = v
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
-    if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
-        if !text.is_empty() {
-            events.push(ProviderEvent::Text {
-                delta: text.to_string(),
-            });
-        }
-    }
-    FrameOutcome {
-        events,
-        done: false,
-    }
+/// Pure function to interpret a single SSE frame from llama.cpp: the shared
+/// chat-completions parser (no `reasoning_content` handling on this wire).
+pub(crate) fn handle_llamacpp_frame(frame: &str, state: &mut OpenAiParseState) -> FrameOutcome {
+    handle_openai_frame(frame, state, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::ProviderEvent;
     use std::path::PathBuf;
 
     /// Build a bare provider (no sampling knobs set), then let `tweak` set
@@ -294,9 +265,10 @@ mod tests {
     }
 
     fn collect(frames: &[&str]) -> Vec<ProviderEvent> {
+        let mut state = OpenAiParseState::default();
         let mut out = Vec::new();
         for f in frames {
-            let outcome = handle_llamacpp_frame(f);
+            let outcome = handle_llamacpp_frame(f, &mut state);
             out.extend(outcome.events);
             if outcome.done {
                 break;
@@ -346,7 +318,7 @@ mod tests {
 
     #[test]
     fn invalid_json_is_silently_skipped() {
-        let outcome = handle_llamacpp_frame("not-json");
+        let outcome = handle_llamacpp_frame("not-json", &mut OpenAiParseState::default());
         assert!(outcome.events.is_empty());
         assert!(!outcome.done);
     }

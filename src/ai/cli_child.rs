@@ -1,9 +1,32 @@
 //! Helpers shared by the backends that drive a local CLI as a child process
-//! (`claude-cli`, `codex-cli`): executable resolution and config-enum parsing.
+//! (`claude-cli`, `codex-cli`): executable resolution, config-enum parsing, the
+//! start of the child, its stderr, the time limit of a turn, and the wait for the
+//! results of hosted calls.
+//!
+//! How a child ends is not shared: one that served its single turn is waited
+//! for, a resident one is killed, and each program says differently that a turn
+//! is over.
 
+use std::collections::VecDeque;
+use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::task::Poll;
+use std::time::Duration;
 
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::ai::HostedResult;
 use crate::error::{AppError, Result};
+
+/// Lines of a child's stderr retained for error messages.
+const STDERR_TAIL_LINES: usize = 20;
 
 /// Parse an optional `[provider.<provider>] <key>` string against `table`
 /// (case-insensitive, trimmed). `None` yields `default`; an unknown value is a
@@ -78,5 +101,135 @@ fn is_executable(p: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+/// The output of a child, line by line.
+pub(crate) type StdoutLines = Lines<BufReader<ChildStdout>>;
+
+/// Start `cmd` with its three standard streams piped. `what` names it in the
+/// error.
+pub(crate) fn spawn_piped(
+    mut cmd: Command,
+    provider: &'static str,
+    what: impl fmt::Display,
+) -> Result<Child> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Guarantees no orphan survives agent-cli exiting or the provider
+        // being dropped mid-turn.
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::provider(provider, format!("failed to spawn {what}: {e}")))
+}
+
+pub(crate) fn take_stdin(child: &mut Child, provider: &'static str) -> Result<ChildStdin> {
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| AppError::provider(provider, "child stdin unavailable"))
+}
+
+pub(crate) fn take_stdout(child: &mut Child, provider: &'static str) -> Result<StdoutLines> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::provider(provider, "child stdout unavailable"))?;
+    Ok(BufReader::new(stdout).lines())
+}
+
+/// Hand every line of the child's stderr to `each`, in a task of its own, until
+/// the end or until `each` returns false. Drained continuously: an undrained
+/// pipe would block the child once the buffer fills.
+pub(crate) fn drain_stderr(
+    child: &mut Child,
+    mut each: impl FnMut(String) -> bool + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    let stderr = child.stderr.take()?;
+    Some(tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !each(line) {
+                break;
+            }
+        }
+    }))
+}
+
+/// The last lines of a child's stderr: errors quote the tail, not the whole
+/// stream.
+#[derive(Default)]
+pub(crate) struct StderrTail(VecDeque<String>);
+
+impl StderrTail {
+    pub(crate) fn push(&mut self, line: String) {
+        if self.0.len() == STDERR_TAIL_LINES {
+            self.0.pop_front();
+        }
+        self.0.push_back(line);
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.0.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// The first of the `open` hosted calls that is settled, with its index; `None`
+/// for its result when it was not run. Never ends when there are none.
+pub(crate) async fn first_reply<T>(
+    open: &mut [T],
+    reply: impl Fn(&mut T) -> &mut oneshot::Receiver<HostedResult>,
+) -> (usize, Option<HostedResult>) {
+    std::future::poll_fn(|cx| {
+        for (at, call) in open.iter_mut().enumerate() {
+            if let Poll::Ready(result) = Pin::new(reply(call)).poll(cx) {
+                return Poll::Ready((at, result.ok()));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// The time limit of a turn. It stands still while a hosted call is open: a
+/// question may wait for the user longer than any turn is allowed to take.
+pub(crate) struct TurnClock {
+    deadline: Instant,
+    /// What was left when the clock was stopped.
+    left: Option<Duration>,
+}
+
+impl TurnClock {
+    pub(crate) fn start(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            left: None,
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if self.left.is_none() {
+            self.left = Some(self.deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    pub(crate) fn go_on(&mut self) {
+        if let Some(left) = self.left.take() {
+            self.deadline = Instant::now() + left;
+        }
+    }
+
+    /// The deadline as of now; far away while the clock stands.
+    pub(crate) fn deadline(&self) -> Instant {
+        match self.left {
+            Some(_) => Instant::now() + Duration::from_secs(365 * 24 * 60 * 60),
+            None => self.deadline,
+        }
+    }
+
+    /// Ends when the time is up.
+    pub(crate) async fn expired(&self) {
+        tokio::time::sleep_until(self.deadline()).await
     }
 }

@@ -7,13 +7,13 @@ Describes the argument schemas, return values, limitations, and approval flow fo
 - Tools are called by the AI with JSON-formatted input.
 - Return values are represented as `{"ok": bool, "content": string}` in `ToolOutput`, where `content` is passed back to the AI on the next provider call. Tools that return structured results, such as `bash`, embed a JSON string in `content`.
 - Approval flow: When `auto_approve_tools=false` (default), a y/N prompt is obtained via the REPL input loop before execution. See "Tool Execution Approval" below for details. When denied, `user denied tool execution` is returned to the AI.
-- Available tools can be controlled via the persona's `allowed_tools`/`denied_tools` (see `doc/config.md`).
+- Available tools can be controlled via the persona's `allowed_tools`/`denied_tools` (see [`doc/personas.md`](personas.md) §5).
 
 ### Which backends see these tools
 
-The twelve tools below are `agent-cli`'s own registry. They are offered to the
-model by the HTTP backends (`claude`, `codex`, `ollama`, `opencode`,
-`opencode-go`, `llama.cpp`), which return `tool_use` requests that `agent-cli`
+The tools below are `agent-cli`'s own registry. They are offered to the
+model by the HTTP backends (`claude`, `codex`, `strata`, `ollama`,
+`opencode`, `opencode-go`, `llama.cpp`), which return `tool_use` requests that `agent-cli`
 executes through the approval flow described below.
 
 In the two-level interactive start the main agent's sub-agents see this same
@@ -107,9 +107,9 @@ The approval y/N input/output is **integrated into the REPL's main input loop** 
 
 Mechanism:
 
-1. The agent task sends `ApprovalRequest { tool_name, args, response: oneshot::Sender<bool> }` to the input loop.
+1. The agent task sends `ApprovalRequest { asker, tool_name, args, response: oneshot::Sender<Verdict> }` to the input loop.
 2. The input loop transitions state to `AwaitingApproval` and renders a `[tool approval] <tool> <args>` banner with `approve? [y/N]: `.
-3. The input loop reads the next stdin line; only `y`/`yes` is treated as approval. Anything else (empty input or a different word) is treated as denial and sent via `oneshot`.
+3. The input loop reads the next stdin line; only `y`/`yes` is treated as approval. Any other word is treated as denial and sent via `oneshot`. An empty line is a denial with piped input; in the interactive start it does nothing, and the question stays.
 4. The agent task executes the tool according to the response, or returns `user denied tool execution`.
 
 Approval skip (auto-approve) paths:
@@ -128,15 +128,16 @@ Creates a detached agent-cli peer that runs headless in its own session and does
 not depend on the current process. It is registered in the tool set but, unlike
 the other tools, is **not** in the default `[tools] enabled`, because
 autonomous process creation is more impactful than peer messaging; add `spawn`
-to `[tools] enabled` (or a persona's `allowed_tools`) to offer it to the model.
+to `[tools] enabled` to offer it to the model (a persona's `allowed_tools`, if it
+has one, must name it too).
 The interactive start never offers it, however the configuration is written:
 its sub-agents there create no agents of their own, and the main agent makes no
 model call that could ask for one. There you distribute work by entering several
 prompts. An agent that is to create peers itself stays outside those two levels:
 for example one started with `agent-cli spawn --name lead` and prompted with
-`/send lead …`, or `agent-cli ask lead "…"`. Its sub-agents are the `serve`
-processes with a sub-agent link described in
-[`doc/architecture.md`](architecture.md) §3.4.
+`/send lead …`, or `agent-cli ask lead "…"`. The agents it creates
+are ordinary detached peers ([`doc/architecture.md`](architecture.md) §7.1), not
+sub-agents with a link to a main agent.
 It is the tool-level equivalent of the `agent-cli spawn` subcommand /
 `/spawn` REPL command (see [`usage.md`](usage.md) "Detached agents").
 
@@ -235,8 +236,11 @@ keeps the unrestricted `agent-cli stop` and the REPL's `/stop`.
 
 ### Return
 
-`ok` with the stopped agent's id and name, or an error naming why it was
-refused (not in this agent's tree, no such agent, or the caller itself).
+`ok` with the agent's id and name and what became of it: `stopped …`;
+`asked … to stop; it is still finishing and then ends by itself` if it has not
+ended within 6 s; or, if it could not be reached, that it was sent `SIGTERM` and
+its end is not confirmed. Otherwise an error naming why it was refused (not in
+this agent's tree, no such agent, or the caller itself).
 Stopping an agent that has children of its own leaves those running; they stay
 in the caller's subtree and can be stopped next.
 
@@ -251,7 +255,7 @@ Executes a bash command (equivalent to Claude Code `Bash`).
 | `command` | string | Yes | -- | Command body to execute (runs via `bash -lc <command>`) |
 | `description` | string | -- | -- | Clear description of what the command does |
 | `timeout_ms` | integer | -- | `[tools.bash] timeout_ms` (default 120000) | Per-invocation timeout in milliseconds |
-| `run_in_background` | bool | -- | `false` | Not supported by `bash`; use the `monitor` tool |
+| `run_in_background` | bool | -- | `false` | Not offered to the model and refused if sent; use the `monitor` tool |
 
 ### Return Value (`content` is a JSON string)
 
@@ -268,7 +272,10 @@ When `stdout`/`stderr` exceeds `[tools.bash] max_output_kb`, `...[truncated]` is
 ### Limitations
 
 - Runs via `bash -lc`, so `bash` must be installed.
-- On timeout, returns `ok=false` with `timed out after <N> ms: <command>`.
+- On timeout, on a cancel and when agent-cli ends, the command and everything it started get `SIGTERM`, and `SIGKILL` 0.3 s later if they are still there. A background process whose shell has already ended is included if it still writes to the command's output; one with its output redirected, or with a cleared environment, runs on. Nothing is ended if agent-cli itself is killed with `SIGKILL`.
+- On timeout the result is `ok=false` with `timed out after <N> ms: <command>`.
+- The variable `AGENT_CLI_COMMAND` in the command's environment serves to recognise its processes.
+- For work that is to outlive agent-cli, use `run_in_background` of the `monitor` tool.
 - When `auto_approve_tools=false` (default), interactive y/N approval is required (see "Tool Execution Approval" above). Can be disabled for the session with `/auto on`.
 
 ### Example
@@ -376,9 +383,9 @@ error naming the three valid ones rather than a guess.
 
 - Destination resolution scans `<agent-id>.json` files under `registry_dir`.
 - `"prompt"` and `"report"` are asynchronous: success means the peer acknowledged receipt, not that it has finished with it.
-- On the receiving side, a prompt is prefixed with `[peer prompt from <agent-id>]` and a report with `[peer report from <agent-id>]`, so an agent that receives several can tell them apart.
+- On the receiving side, a prompt sent with this tool is prefixed with `[peer prompt from <agent-id>]` and a report with `[peer report from <agent-id>]`, so an agent that receives several can tell them apart. A prompt from `/send`, `agent-cli send` or `agent-cli ask` can also carry a name: `[peer prompt from <name> (<agent-id>)]`.
 - `"report"` against an agent-cli older than this feature is delivered **as a prompt instead**, and the tool result says so: the text still arrives, but that peer will answer it rather than only record it.
-- A message arriving while the peer is mid-turn is **never lost**: peer messages are queued in arrival order ahead of whatever it is doing, and are processed when the current turn ends — a report is then just added to the conversation, a prompt opens the next turn. Cancelling a turn does not discard what is queued behind it.
+- A message arriving while the peer is mid-turn is **never lost**: peer messages are queued in arrival order behind whatever it is doing. A report is added to the conversation before the next request of the running turn, or after the turn if there is none; with `claude-cli` and `codex-cli` always after it, and in an interactive start it reaches the model with the next prompt. A prompt opens the next turn. Cancelling a turn does not discard what is queued behind it.
 
 ### Distributing work to child agents
 
@@ -397,11 +404,11 @@ tool calls within one turn run sequentially, so collecting with
 `delivery="ask"` waits for one child at a time; reporting avoids the wait
 entirely.
 
-A report also wakes nothing: it sits in the parent's conversation until its next
+A report also wakes nothing: an idle parent reads it on its next
 turn, which normally arrives with the user's next prompt. A child whose parent
 must act on the result right away — an unattended run, nobody waiting to ask —
 can send the report and then a one-line doorbell with `delivery="prompt"`:
-`report sent` is enough. Both are queued in order, so the doorbell's forced turn
+`report sent` is enough. The doorbell's forced turn
 opens with the report already in the parent's conversation and the parent acts
 on it then. Each doorbell still costs the parent one turn, so keep the
 report-only default while a user is around, and write the doorbell rule into
@@ -422,7 +429,7 @@ Runs a long-running shell command and collects its stdout lines, returning them 
 
 ### Return Value
 
-On `ok=true`, returns the collected stdout lines joined by newlines. On timeout, returns `ok=false` with the partial output plus `...[timed out after <N> ms]`.
+On `ok=true`, returns the collected stdout lines joined by newlines. On timeout, returns `ok=false` with the partial output plus `...[timed out after <N> ms]`. The command and everything it started are then ended as with `bash`, also on a cancel and when agent-cli ends; what `run_in_background` started goes on. Output on stderr is discarded.
 
 ## `glob`
 
@@ -457,11 +464,11 @@ Searches file contents for a regex pattern (equivalent to Claude Code `Grep`).
 | `-A` | integer | -- | -- | Lines of context after a match |
 | `-B` | integer | -- | -- | Lines of context before a match |
 | `-C` | integer | -- | -- | Lines of context around a match |
-| `head_limit` | integer | -- | -- | Limit number of result entries |
+| `head_limit` | integer | -- | -- | Limit number of result lines (`content` mode only) |
 
 ### Return Value
 
-`content`: matching lines as `file:line:content`. `files_with_matches`: list of files with matches. `count`: total match count. Binary/non-UTF-8 files are skipped.
+`content`: matching lines as `file:line:content`; `file` is relative to `path`, or `path` as given if that is a file. `files_with_matches`: list of files with matches. `count`: total match count. Binary/non-UTF-8 files are skipped.
 
 ## `websearch`
 
@@ -477,7 +484,7 @@ Runs a web search (equivalent to Claude Code `WebSearch`). Requires `[tools.webs
 
 ### Return Value
 
-Result entries (`- <title>: <url>\n  <snippet>`) in `content`. When unconfigured, returns `ok=false` with a configuration hint.
+Result entries (`- <title>: <url>\n  <snippet>`) in `content`. When unconfigured, returns `ok=false` with a configuration hint. A search is limited to 60 seconds.
 
 ### Configuration
 
@@ -501,7 +508,7 @@ Fetches a URL, converts HTML to readable text, and returns it so the model can a
 
 ### Return Value
 
-Returns `prompt: <prompt>\n\n<converted page text>` in `content`. The main conversation loop feeds this to the LLM, which answers `prompt`. On HTTP failure or non-text content, returns `ok=false`.
+Returns `prompt: <prompt>\n\n<converted page text>` in `content`. The main conversation loop feeds this to the LLM, which answers `prompt`. On HTTP failure or non-text content, returns `ok=false`. The request is limited to 60 seconds, and text over 32,000 bytes is cut with `...[truncated]` at the end.
 
 ## Tool Disabling and Permission Control
 

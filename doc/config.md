@@ -45,8 +45,8 @@ Behavior:
 - Only the **current working directory** is checked for `.agent-cli/config.toml`;
   parent directories are not walked. The path is resolved to an absolute one, so
   a detached agent spawned from here reads the same file.
-- If a file named by `--config` **does not exist**, the process exits with an
-  error. No auto-generation is performed.
+- If **any** file named by `--config` or `AGENT_CLI_CONFIG` **does not exist**,
+  the process exits with an error. No auto-generation is performed.
 - `~/.config/agent-cli/config.toml` is **auto-generated** with default values
   only when **no** configuration file exists at all. A project-local file does
   not cause a user-level one to be created.
@@ -91,6 +91,8 @@ layer you forgot you had.
 A fully commented starting point covering every section below ships with the
 repository as [`example/config.example.toml`](../example/config.example.toml).
 Copy it to the resolved path and edit, or point `--config` at your own copy.
+Unlike the built-in defaults, it switches on `auto_approve_tools` and the `spawn`
+tool: tools then run without a question.
 
 ## 2. Overall Structure and Section Roles
 
@@ -130,22 +132,24 @@ Copy it to the resolved path and edit, or point `--config` at your own copy.
 
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
-| `model` | string | Per-backend default | Yes | Model name to use |
+| `model` | string | Per-backend default | No | Model name to use |
 | `api_key_env` | string | Per-backend default | Cond. | Environment variable name holding the API key (not the value itself). For `opencode`, presence selects cloud (Zen) vs local mode |
 | `base_url` | string | Per-backend default | Cond. | Endpoint URL. Override when using a proxy or compatible server |
-| `thinking` | bool | `true` (only meaningful for claude) | Cond. | Enable thinking blocks (`claude` only) |
+| `thinking` | bool | `true` (only meaningful for claude) | Cond. | Ask for thinking (`claude` only), in the form the model takes. `false` switches it off where the model allows that; a warning in the log output names a Claude model that may think all the same. See [`doc/providers/claude.md`](providers/claude.md#thinking-and-temperature) |
+| `max_tokens` | int | `32000` (`4096` for Claude models before 3.7); `llama.cpp`: the server's default | No | Most output tokens of one answer, thinking included. Used by `claude`, `opencode` with `api = "anthropic"`, and `llama.cpp`. Must not exceed the model's maximum. An answer cut off by it is reported, and the prompt counts as failed unless complete tool calls came with it |
 | `prompt_cache` | bool | `false` (**claude only**) | No | Opt-in Anthropic prompt caching (`cache_control` on system / tools / conversation tail). See §11 |
 | `persistent_session` | bool | `false` (**opencode local only**) | No | Opt-in: reuse one OpenCode server session across turns. See §11 |
 | `api` | string | `"openai"` (**opencode cloud only**) | No | Cloud wire format: `"openai"` → `{base}/chat/completions`; `"anthropic"` → `{base}/messages`. Pair with the matching `base_url` (e.g. `https://opencode.ai/zen/go/v1`) |
 | `session_id` | string | generated per process (**opencode cloud only**) | No | The `x-opencode-session` id sent with every cloud request. OpenCode Go rejects requests without one; agent-cli generates a stable `ses_<ulid>` per agent, so set this only to pin one id across restarts |
 | `request_timeout_secs` | int | `900` | No | Total HTTP timeout incl. streaming |
-| `temperature` | float | Backend default | No | Sampling temperature. When omitted, the field is left out of the request entirely and the backend's own default applies. A persona's `temperature` overrides this for the agent that loads it |
+| `temperature` | float | Backend default | No | Sampling temperature. When omitted, the field is left out of the request entirely and the backend's own default applies. A persona's `temperature` overrides this for the agent that loads it. With `claude` it is not sent where the model refuses it: Claude 4.7 and later, and Claude 3.7 to 4.6 while they are asked for thinking; a warning in the log output says so. The same holds for `opencode` with `api = "anthropic"` in cloud mode, for Claude 4.7 and later |
 | `max_retries` | int | `3` (**ollama only**) | No | Retry count for transient failures (retryable HTTP status, timeout, connection error). Other backends do not retry |
 
 #### `llama.cpp` sampling keys
 
-These are accepted on any `[provider.*]` table but only consumed by the
-`llama.cpp` backend, where they mirror the `llama-cli` flags of the same name.
+These are accepted on any `[provider.*]` table but consumed only by the
+`llama.cpp` backend, except `max_tokens` (see above). They mirror the `llama-cli`
+flags of the same name.
 All are optional — omit a key and the server's own default applies.
 
 | Key | Type | `llama-cli` equivalent | Description |
@@ -162,12 +166,12 @@ Per-backend defaults:
 
 | kind | model default | base_url default | api_key_env default |
 |------|-----------|---------------|-------------------|
-| claude | `claude-opus-5-5` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
-| codex | `gpt-5.6-terra` | `https://api.openai.com/v1` | `OPENAI_API_KEY` (omitting `api_key_env` is now keyless: no header is sent) |
+| claude | `claude-opus-4-7` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| codex | `gpt-4.1` | `https://api.openai.com/v1` | `OPENAI_API_KEY` (omitting `api_key_env` is now keyless: no header is sent) |
 | strata | `strata` | `http://127.0.0.1:8080/v1` | (none — keyless by default) |
-| ollama | `glm-5.3-flash:cloud` | `http://127.0.0.1:11434` | (not needed) |
-| opencode | `claude-sonnet-5-5` | `http://127.0.0.1:4096` (local) / `https://opencode.ai/zen/v1` (when key set) | (none = local; set = cloud, e.g. `OPENCODE_API_KEY`) |
-| opencode-go | `minimax-m3.1-flash` (also defaults `api = "openai"`) | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
+| ollama | `glm-5.1:cloud` | `http://127.0.0.1:11434` | (not needed) |
+| opencode | `claude-sonnet-4-5` | `http://127.0.0.1:4096` (local) / `https://opencode.ai/zen/v1` (when key set) | (none = local; set = cloud, e.g. `OPENCODE_API_KEY`) |
+| opencode-go | `qwen3.8-max` (also defaults `api = "openai"`) | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
 | llama.cpp | `default` | `http://127.0.0.1:8080` | (optional) |
 
 ### `[provider.claude-cli]`
@@ -284,7 +288,7 @@ agent_tools = ["send_to", "list_agents", "stop_agent", "mcp"]
 What is offered by default, who answers the questions and what to consider before
 naming more tools: [`doc/tools.md`](tools.md#tools-of-agent-cli-in-claude-code-and-codex).
 
-`opencode` runs in two modes selected by **API-key presence**: no resolved key → **local** mode against a running `opencode serve` (native session API); key resolved → **cloud** mode against OpenCode Zen (OpenAI-compatible). `opencode-go` is a convenience alias that sets `base_url` to the Go endpoint, `api` to `"openai"`, `model` to one the Go endpoint serves, and `api_key_env` to `"OPENCODE_API_KEY"`. It still uses `[provider.opencode]` for overrides. See [`doc/providers/opencode.md`](providers/opencode.md).
+`opencode` runs in two modes selected by **API-key presence**: no resolved key → **local** mode against a running `opencode serve` (native session API); key resolved → **cloud** mode against OpenCode Zen (OpenAI-compatible). `opencode-go` is a convenience alias that fills in `base_url` with the Go endpoint, `api` with `"openai"`, `model` with one the Go endpoint serves, and `api_key_env` with `"OPENCODE_API_KEY"`, wherever `[provider.opencode]` leaves them unset or still has the local values of the generated file (`http://127.0.0.1:4096`, `claude-sonnet-4-5`). See [`doc/providers/opencode.md`](providers/opencode.md).
 
 `strata` runs the same OpenAI Chat Completions wire as `codex` against the **Strata** local engine with no key: `kind = "strata"` keeps its kind — sessions, the startup banner, the registry and provider errors all display **`strata`** — and builds from `[provider.strata]` with `base_url` `http://127.0.0.1:8080/v1` and `model` `strata` prefilled; `api_key_env` stays unset, so no `Authorization` header is sent (keyless). A `[provider.strata]` table, if present, overrides field by field; keyless defaults fill only the fields it leaves unset, and a `[provider.codex]` table in the same file is never consulted. Strata binds to loopback by default, and the server must be running before the session starts — a down engine surfaces as a connection error on the first request. See [`doc/providers/strata.md`](providers/strata.md).
 
@@ -297,7 +301,7 @@ naming more tools: [`doc/tools.md`](tools.md#tools-of-agent-cli-in-claude-code-a
 | `registry_dir` | string | empty | Location of the agent registry. When empty, uses `$XDG_RUNTIME_DIR/agent-cli` or `/tmp/agent-cli` |
 | `agents_dir` | string | `~/.config/agent-cli/agents` | Directory to search for persona files (`<agents_dir>/<name>.md`). See [`doc/personas.md`](personas.md) for details |
 | `persona_file` | string | empty | Explicit persona file path. When empty, falls back to `<agents_dir>/<name>.md`, then the project-local `.agent-cli/persona.md`, then the built-in default. Being explicit, a value here **outranks the project-local persona** — a user-level setting hides every project's own role. See [`doc/personas.md`](personas.md) for details |
-| `max_tool_iterations` | u32 | `24` | Upper limit for tool_use iterations within a single turn. Minimum is 1 (`0` or negative values are clamped to `1` internally), maximum is `u32::MAX = 4,294,967,295`. This is a safeguard to prevent infinite loops. See "Tuning `max_tool_iterations`" below for details |
+| `max_tool_iterations` | u32 | `24` | Upper limit for tool_use iterations within a single turn. Minimum is 1 (`0` counts as `1`; a negative value is an error at startup), maximum is `u32::MAX = 4,294,967,295`. This is a safeguard to prevent infinite loops. See "Tuning `max_tool_iterations`" below for details |
 | `commands_dir` | string | `.agent-cli/commands` | Directory scanned for user-defined custom slash commands (`*.md`). Relative paths resolve against the working directory; `~` and env-style paths are expanded. An empty string falls back to the default, and a directory that does not exist is not an error — the REPL simply runs with built-in commands only. See [`doc/usage.md`](usage.md) "Custom Slash Commands" |
 | `group` | string | unset | Default group id for agents this config launches. The `--group` command-line flag overrides it; with neither, agents are ungrouped. Detached children inherit their launcher's effective group. See [`doc/usage.md`](usage.md) "Groups" |
 
@@ -314,9 +318,9 @@ This is the upper limit for the loop where the AI repeats `tool_use -> tool resu
 
 **Boundary value behavior:**
 
-- `0` or negative values: Treated as `1` iteration via `.max(1)` in the implementation.
+- `0`: Treated as `1` iteration via `.max(1)` in the implementation.
 - `1` to `u32::MAX`: Used as-is.
-- Values exceeding `u32::MAX`: Cause an overflow error during TOML parsing, and startup fails.
+- Negative values and values exceeding `u32::MAX`: Cause an error during TOML parsing, and startup fails.
 
 **Recommended ranges (by use case):**
 
@@ -844,6 +848,7 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 
 ### Symptom: `provider conn : FAIL` appears in `doctor`
 
+- Where: `FAIL: …` stands on the line below `[doctor] provider conn   :`.
 - Cause: API key is incorrect / local server is stopped / `base_url` is wrong.
 - Diagnosis: Try `curl -s $base_url/health` manually.
 - Resolution: Verify the URL, key, and server status.
@@ -870,6 +875,8 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 ## 11. Context-efficiency Features (opt-in)
 
 agent-cli replays the full conversation history to the provider on every send.
+The exceptions are `claude-cli` and `codex-cli`, which send only new messages
+while the program keeps the session.
 For long sessions this grows cost/latency. Three **opt-in** features mitigate
 this; all default OFF, and with every flag off behavior is byte-for-byte
 unchanged.
@@ -901,7 +908,7 @@ session and reuses its `session_id` across turns, sending only the new
 user/tool turns instead of re-flattening the whole history (the server retains
 prior context). The session is recreated when history is cleared (`/clear`) or
 the system prompt changes; a stale-session server error triggers one
-transparent recreate + resend.
+transparent recreate + resend. A new session is given the whole conversation.
 
 ### 11.3 Hybrid history-window management — `[history]`
 
@@ -992,7 +999,7 @@ Each tool has exactly one argument a pattern is matched against:
 | `webfetch` | the host of `url` |
 | `send_to` | `peer` |
 | `stop_agent` | `agent` |
-| `websearch`, `list_agents`, `spawn`, `mcp__*` | none — only the bare `tool` form applies |
+| `websearch`, `list_agents`, `spawn`, every MCP tool | none — only the bare `tool` form applies |
 
 `glob` and `grep` are gated on `path` and **never** on their `pattern`, which is
 a *search* pattern: `grep(secret)` would otherwise mean "may not search for the
@@ -1011,12 +1018,18 @@ because `write` and `edit` create files.
 Names are matched **case-insensitively and ignoring `_`**, so `Bash` ≡ `bash`,
 `WebFetch` ≡ `webfetch` and `SendTo` ≡ `send_to`. Rules copied from a Claude
 Code `settings.json` therefore work unedited. agent-cli's own spelling —
-lowercase, `snake_case` — is the canonical one and is what `/permissions`
-prints.
+lowercase, `snake_case` — is the canonical one. `/permissions` prints each rule
+as you wrote it.
 
 A rule naming a tool agent-cli does not have (Claude Code's `MultiEdit`, for
 instance) is **inert and reported**, not fatal: a configuration that refused to
 start would be a worse failure, and the warning is what stops it being silent.
+This holds for `deny` and `allow` alike. The name of an MCP tool is not checked.
+
+A `*` works only inside the parentheses. In the **tool name** it matches no tool:
+`*` and `mcp__*` cover nothing, and a `deny` written so refuses nothing. This is
+reported as well. Name each tool in a rule of its own, an MCP tool as
+`mcp__<server>__<tool>`.
 
 ### 12.4 Precedence
 
@@ -1086,7 +1099,8 @@ around it, run agent-cli in a container.
 
 `/permissions` in the REPL prints the config chain, the merged `deny` and
 `allow` lists, the effective `default_mode`, and every warning. `agent-cli
-doctor` reports the same from outside a session. Rules are read at startup;
+doctor` reports the config chain, the number of rules, `default_mode` and the
+warnings from outside a session. Rules are read at startup;
 changing them takes a restart.
 
 Remember that `deny` and `allow` **union** across config layers (see
