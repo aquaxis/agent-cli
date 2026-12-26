@@ -59,7 +59,7 @@ impl Identity {
 
 /// SIGINT, SIGTERM and SIGHUP. None ends the process by itself any more once this is
 /// made, so it comes before anything that would be left behind.
-pub(super) struct Termination {
+pub(crate) struct Termination {
     interrupt: Option<Signal>,
     terminate: Option<Signal>,
     /// `None` also where it is ignored, as under `nohup`: it stays so.
@@ -67,7 +67,7 @@ pub(super) struct Termination {
 }
 
 impl Termination {
-    pub(super) fn listen() -> Self {
+    pub(crate) fn listen() -> Self {
         let listen = |kind: SignalKind, name: &str| {
             signal(kind)
                 .inspect_err(|e| tracing::warn!(error = %e, "failed to install {name} handler"))
@@ -85,7 +85,7 @@ impl Termination {
     }
 
     /// Wait for one of them. Dropping this future loses nothing.
-    pub(super) async fn received(&mut self) -> SignalKind {
+    pub(crate) async fn received(&mut self) -> SignalKind {
         async fn next(signal: &mut Option<Signal>) {
             let came = match signal {
                 Some(signal) => signal.recv().await,

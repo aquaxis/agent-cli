@@ -1,6 +1,11 @@
 //! Reading the configuration, and the file that is written when there is none.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use tempfile::{NamedTempFile, PersistError};
 
 use super::layers::{canonicalize_aliases, merge, ConfigSource};
 use super::Config;
@@ -11,7 +16,7 @@ pub(super) const DEFAULT_CONFIG: &str = r#"# agent-cli configuration
 [provider]
 # Backend to use: "claude" | "claude-cli" | "codex" | "codex-cli" |
 # "strata" | "ollama" | "opencode" | "opencode-go" | "llama.cpp"
-kind = "claude"
+kind = "claude-cli"
 
 [provider.claude]
 model       = "claude-opus-4-7"
@@ -264,6 +269,59 @@ keep_recent_turns  = 6
 # # api_key_env = "REMOTE_MCP_TOKEN"          # -> Authorization: Bearer <value>
 "#;
 
+/// Write `DEFAULT_CONFIG` to `path` unless something is there, be it a link that
+/// leads nowhere. Returns whether it was written. The file appears complete or
+/// not at all, where the file system can do that, and one that another process puts
+/// there meanwhile is kept.
+pub fn write_default(path: &Path) -> std::io::Result<bool> {
+    write_default_by(path, |file, path| file.persist_noclobber(path))
+}
+
+/// [`write_default`] with the step that gives the complete file its name.
+pub(super) fn write_default_by(
+    path: &Path,
+    persist: impl FnOnce(NamedTempFile, &Path) -> std::result::Result<File, PersistError>,
+) -> std::io::Result<bool> {
+    if path.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::Builder::new()
+        // What an ordinary new file gets; the umask applies.
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)?;
+    file.write_all(DEFAULT_CONFIG.as_bytes())?;
+    match persist(file, path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => {
+            // Some file systems have neither hard links nor a rename that replaces
+            // nothing. Any other cause stops this attempt as well.
+            drop(e);
+            create_new(path, |file| file.write_all(DEFAULT_CONFIG.as_bytes()))
+        }
+    }
+}
+
+/// Create `path` and have `write` fill it, unless something is there. A file that
+/// could not be filled is removed again.
+pub(super) fn create_new(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let mut file = match File::create_new(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = write(&mut file) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
 /// Read and merge every layer of `source`.
 ///
 /// The merge happens on `toml::Value`, before `Config` is deserialized, so
@@ -290,10 +348,14 @@ pub fn load(source: &ConfigSource) -> Result<Config> {
             .first()
             .cloned()
             .ok_or_else(|| AppError::config("no configuration path to generate"))?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+        if !write_default(&target)? {
+            if target.exists() {
+                // Another process was faster.
+                return load(source);
+            }
+            // A link to a file that is not there yet: it is written through.
+            std::fs::write(&target, DEFAULT_CONFIG)?;
         }
-        std::fs::write(&target, DEFAULT_CONFIG)?;
         tracing::info!(target: "agent_cli::config", path = %target.display(), "default config generated");
         let cfg: Config = toml::from_str(DEFAULT_CONFIG)?;
         return Ok(cfg);

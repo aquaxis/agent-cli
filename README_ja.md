@@ -7,7 +7,7 @@
 ## 特長
 
 - スタンドアロン — tmux 不要。`agent-cli` を実行するだけです（引数なしは `agent-cli run` と等価）。
-- ゼロから実装した Claude Code 相当の REPL。組み込みツールと思考機能を備えます（REPL とツール自体は `claude` CLI を呼び出しません）。なお `claude` CLI を駆動する方法は、後述の `claude-cli` バックエンドとして別途選択できます。
+- ゼロから実装した Claude Code 相当の REPL。組み込みツールと思考機能を備えます（REPL とツール自体は `claude` CLI を呼び出しません）。`claude` CLI を駆動するのは後述の `claude-cli` バックエンドで、自動生成される設定はこれを選択します。
 - メインエージェントとサブエージェント — 端末で起動すると、入力先のエージェントはすべてのプロンプトをサブエージェントに渡し、回答がそろった時点で報告します。プロンプトは空いたままなので、複数のプロンプトを同時に進められます。ツール呼び出しの承認はこれまでどおり利用者が行います。[メインエージェントとサブエージェント](#メインエージェントとサブエージェント)を参照してください。
 - 9 つのバックエンド: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`。
 - マルチエージェント連携 — 別々のプロセスが `/send <peer> <text>` でプロンプトを交換します（`--report` でターンなしのレポート、`--ask` で回答を待つ ask も指定可能）。
@@ -32,6 +32,7 @@
 - 確実なシャットダウン — `/quit`、`/exit`、`Ctrl+D`、`Ctrl+C`、`SIGTERM`、`SIGHUP`（端末を閉じたとき）のいずれでも終了し、IPC ソケットとレジストリのメタデータを自動的に後始末します。実行中の作業がなければ約 1 秒以内です。作業中のサブエージェントには停止のために 1 秒の猶予があり、その後は強制的に終了されます。
 - `agent-cli doctor` による自己診断と、`agent-cli selftest` による 5 段階のスモークテスト（Provider OK / bash ツール / IPC / 子プロセス登録 / 子プロセスの AI 応答）。
 - `agent-cli update` による自己アップデート — インストール先へソースからビルドし直します。既定は `main`、`--ref` で任意のタグ/ブランチを指定できます。`--check` は変更を加えずに最新リリースとの比較だけを報告します。
+- `agent-cli --setup-aiprj[=DIR]` による [aiprj](https://github.com/aquaxis/aiprj) のセットアップ — aiprj のインストーラーを実行します。既存の設定ファイルを置き換える前には確認します。[aiprj のセットアップ](#aiprj-のセットアップ) を参照してください。
 - MCP クライアント — 外部の Model Context Protocol サーバーを `[[mcp.servers]]` に宣言すると、起動時（対話式の起動では各サブエージェントの起動時）に **stdio**（サブプロセス）または **http**（URL への Streamable HTTP）でツールが検出され、`mcp__<server>__<tool>` としてエージェントに提供されます。`agent-cli mcp list` で確認できます。
 - `[runtime] max_tool_iterations` でツール使用ループ上限を設定可能（デフォルト 24、最大 `u32::MAX`）。下記「[info] max tool-use iterations reached」を参照。
 - Ollama の `message.thinking` フィールドは、`glm-5.3-flash:cloud` のような思考対応モデル向けに `[thinking]` としてデコードされます（表示されるのはパイプ入力の場合です）。
@@ -189,17 +190,22 @@ cargo install --path . --root "$HOME/.local"
 ## クイックスタート
 
 ```bash
-# 1. 初回起動時にデフォルト設定が作成されます。
-agent-cli config path
+# 1. デフォルト設定を作成します。既存のファイルは変更されません。
+agent-cli setup
 # => ~/.config/agent-cli/config.toml
 
-# 2. 使用するバックエンドの API キーを設定します（Claude の例）。
-export ANTHROPIC_API_KEY=sk-ant-...
+# 2. この設定は `claude-cli` を選択します。インストール済みの Claude Code を駆動するため、
+#    API キーは不要です。Claude Code をインストールし、一度ログインしてください。
+claude                          # 求められたらログインし、/exit で終了
+agent-cli doctor                # Claude Code が見つかるかを確認（ログイン状態は確認しません）
+# 別のプロバイダーを使う場合は、設定の `kind` を変更するか、下記の --provider を使います。
+agent-cli config edit
 
 # 3. REPL を起動します（引数なしは `agent-cli run` と等価）。
 agent-cli                       # 設定の provider.kind を使用
 # または
-agent-cli run --provider claude # コマンドラインで上書き
+export ANTHROPIC_API_KEY=sk-ant-...
+agent-cli run --provider claude # 今回だけ別のものを使用（Anthropic API）
 
 # 4. 別のターミナルで Ollama を使う 2 つ目のエージェントを起動します。
 agent-cli run --provider ollama --model glm-5.3-flash:cloud --name bob
@@ -218,8 +224,9 @@ agent-cli run --provider ollama --model glm-5.3-flash:cloud --name bob
 # 質問をパイプで渡すと、応答が表示され EOF でプロセスが終了します。
 echo "Rust の所有権を 3 行で説明して" | agent-cli run
 
-# 無人実行でツールも使わせる場合。
-echo "src 配下の .rs ファイル数を bash で数えて" | agent-cli run --auto-approve-tools
+# 無人実行でツールも使わせる場合。このオプションは agent-cli のツールが対象です。
+# Claude Code（claude-cli）は自身の `permission_mode` と `allowed_tools` に従います。
+echo "src 配下の .rs ファイル数を bash で数えて" | agent-cli run --provider claude --auto-approve-tools
 
 # 稼働中のエージェントに問い合わせ、応答テキストだけを受け取る場合。
 agent-cli ask bob "現在の設計上のリスクをまとめて"
@@ -238,7 +245,7 @@ agent-cli ask bob "現在の設計上のリスクをまとめて"
 
 1 または 2 を指定すると、ほかはすべて置き換えられます。どちらもなければ 4 を土台とし、3 をキー単位で上書きします。
 
-明示指定したパスは存在している必要があります（自動生成しません）。カレントディレクトリに `.agent-cli/config.toml` があれば自動的に使用されます（自動生成はされず、親ディレクトリは辿らずカレントディレクトリのみを確認します）。デフォルトパスは初回起動時に適切なテンプレートを自動生成します。全セクションにコメントを付けた雛形として [`example/config.example.toml`](example/config.example.toml) も利用できます。この雛形は組み込みの既定値と異なり、`auto_approve_tools` と `spawn` ツールを有効にしているため、ツールは確認なしで実行されます。
+明示指定したパスは存在している必要があります（自動生成しません）。カレントディレクトリに `.agent-cli/config.toml` があれば自動的に使用されます（自動生成はされず、親ディレクトリは辿らずカレントディレクトリのみを確認します）。デフォルトパスは、プロジェクトローカルの設定もない場合に限り、初回起動時に適切なテンプレートを自動生成します。まだ何もなければ、プロジェクトローカルの設定があっても `agent-cli setup` で作成できます。全セクションにコメントを付けた雛形として [`example/config.example.toml`](example/config.example.toml) も利用できます。この雛形は、自動生成される設定と同じく、インストール済みの Claude Code を必要とする `claude-cli` を選択します。自動生成される設定と異なり、`auto_approve_tools` と `spawn` ツールを有効にしているため、ツールは確認なしで実行されます。
 
 `[provider] kind` でアクティブなバックエンドを選択します。埋める必要があるのはそのバックエンドの `[provider.*]` テーブルだけですが、複数のテーブルを 1 つのファイルに残しておき、`kind`（または `--provider`）で切り替えることもできます。
 
@@ -391,10 +398,12 @@ keep_recent_turns  = 6
 | `agent-cli doctor` | 設定 / API キー / 接続性 / レジストリ / `bash` を健全性チェック |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | `main`（または `--ref`）から再ビルドして置き換え（`cargo` でソースビルド） |
 | `agent-cli selftest [--provider <kind>]` | 5 段階のスモークテスト |
+| `agent-cli setup` | `~/.config/agent-cli/config.toml` がなければ、デフォルト値で作成 |
 | `agent-cli config show` | 現在の設定を表示 |
 | `agent-cli config edit` | `$EDITOR` で設定を開く |
 | `agent-cli config path` | 解決済みの設定パスを表示 |
 | `agent-cli mcp list` | 設定済みの MCP サーバーへ接続し、ツール一覧を表示 |
+| `agent-cli --setup-aiprj[=DIR]` | ディレクトリに aiprj をセットアップ。サブコマンドではなくオプション。[aiprj のセットアップ](#aiprj-のセットアップ) を参照 |
 
 `agent-cli run` 内の REPL コマンド:
 
@@ -512,6 +521,27 @@ agent-cli update --ref v0.11.0 # 特定のタグ（または別ブランチ）�
 `agent-cli update` は `agent-cli update --ref main` と同等です。
 
 詳細は [`doc/usage.md`](doc/usage.md) の "Updating" を参照してください。
+
+### aiprj のセットアップ
+
+[aiprj](https://github.com/aquaxis/aiprj) は、AI 支援開発のためのルールと、`/setup_ai`
+や `/ai` などのコマンドをプロジェクトに追加します。
+
+```bash
+agent-cli --setup-aiprj            # カレントディレクトリに
+agent-cli --setup-aiprj=my-project # 別のディレクトリに（等号は必須）
+```
+
+- aiprj のインストーラーを `main` ブランチからダウンロードして実行します。署名の検証は
+  行いません。`curl` と `tar` が必要です。
+- `.agent-cli/config.toml` と `.claude/settings.json` を置き換えます。どちらかがすでに
+  存在する場合は、先に確認します。
+- **インストールされる `.agent-cli/config.toml` は、そのディレクトリでツール呼び出しの
+  自動承認と `spawn` ツールを有効にします。**
+- このファイルに `[provider]` はありません。ユーザー自身の設定から読み込まれます。まだ
+  ない場合は `agent-cli setup` で作成してください。
+
+削除方法を含む詳細は [`doc/usage.md`](doc/usage.md) の "Setting up aiprj" を参照してください。
 
 ### MCP サーバー
 

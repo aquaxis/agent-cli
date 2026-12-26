@@ -81,18 +81,19 @@ src/
 │   ├── cancel.rs           ... CancelToken
 │   ├── compaction.rs       ... maybe_compact_history (`[history]`)
 │   └── hosted.rs           ... calls that Claude Code or Codex make while their answer goes on
-├── commands.rs             ... providers / config / mcp list
+├── commands.rs             ... providers / setup / config / mcp list
 ├── commands/
 │   ├── launch.rs           ... starting other processes: spawn_detached / start_sub_agent
 │   ├── peers.rs            ... list / groups / send / ask / stop
 │   ├── doctor.rs           ... `doctor` and its checks
 │   └── selftest.rs         ... `selftest` and its five stages
 ├── update.rs               ... `update` self-update (GitHub lookup + cargo install)
+├── aiprj.rs                ... `--setup-aiprj`: question / download and run of the aiprj installer / notice
 ├── config.rs               ... Config / what the start adds to it: overrides, provider aliases, paths
 ├── config/
 │   ├── sections.rs         ... the sections of the file with their defaults
 │   ├── layers.rs           ... ConfigSource, the chain of files / merge / legacy spellings
-│   └── load.rs             ... load / DEFAULT_CONFIG, the generated file
+│   └── load.rs             ... load / DEFAULT_CONFIG, the generated file / write_default
 ├── id.rs                   ... AgentId
 ├── history.rs              ... opt-in history-window mgmt (estimate_tokens/old_span/render_transcript)
 ├── persona.rs              ... persona (YAML + body)
@@ -206,7 +207,7 @@ stdin -> run_input_loop -> mpsc -> Agent loop -> Provider -> ProviderEvent strea
 
 - **Permission rules**: `permissions.rs` is the second gate on a tool call, and the finer one — the first (`ToolRegistry::build`, `[tools] enabled` ∩ persona lists) decides which tools exist at all, once, at startup. It reads no file, except that `decide_call` looks up an agent in the registry: `parse_rule` turns `tool` / `tool(pattern)` into a canonical tool name plus one of four `Pattern`s (`Any`, a `Command` for bash/monitor — leading words, a glob over the whole command, or either —, a URL `Domain`, or a `Glob` over `globset`), `subject_of` names the single argument each tool is gated on (`command` for bash/monitor, `file_path` for read/write/edit, `path` — never the *search* `pattern` — for glob/grep, the host of `url` for webfetch, `peer` for send_to, `agent` for stop_agent, and `None` for the rest), and `Ruleset::decide` scans deny, then allow, then `default_mode`. A rule has to read an argument as the tool reads it; where the two could differ, a deny matches more spellings and an allow fewer. Path subjects are matched both as written and as a lexically resolved absolute path, for a deny also against the pattern made absolute (and, for glob/grep, with the directory counted among its own contents), so `read(.env*)` is defeated neither by `./.env` nor by the full path; an allow ignores the written form of a path with `..` or a variable. Resolution is lexical rather than `canonicalize` because `write` and `edit` create files, so symbolic links are not followed. In a command only the path of the program is treated in this way (`matches_command`); what follows it is compared as text. A deny with a pattern also matches a subject that is missing or not a text. `decide_call` adds the lookup by which a deny for `send_to` or `stop_agent` holds for an agent's name and its id. The one impure edge is in `agent/call.rs`, which first refuses arguments that are not a JSON object; the decision sits immediately **before** the `auto_approve` check in the tool loop: a `Deny` refuses without consulting `auto_approve` at all — which is what makes the rules usable for `run_headless`, whose agent auto-approves unconditionally — an `Allow` skips the prompt, and `Ask`, which an unconfigured section always returns, falls through to the pre-existing approval flow untouched. Rules are compiled once at startup and shared with `ReplState` so `/permissions` shows exactly what the agent is deciding with; anything the configuration said that could not be honoured (an unknown tool name, a `*` in the tool name, a pattern on a tool with no gated argument, a `webfetch` rule that names more than a host or a scheme, a `~` inside braces, an unparseable rule, a `default_mode` agent-cli has no equivalent for) becomes a warning printed at startup rather than a silent no-op.
 
-- **Layered configuration**: `ConfigSource` carries an ordered chain of files rather than one path — `~/.config/agent-cli/config.toml` as the base and `./.agent-cli/config.toml` as the overlay, or the files given by a repeatable `--config`, which replaces the chain entirely. `config::merge` combines them as `toml::Value` *before* `Config` is deserialized, so every section is layered without its own merge code: tables merge recursively, scalars and arrays are replaced, and `permissions.deny` / `permissions.allow` union — the one exception, because otherwise a project file could delete a machine-wide deny rule by redefining the list. `DEFAULT_CONFIG` is generated only when no layer exists at all, so a project file never conjures a user-level one. `spawn_detached` passes **every** layer to the child, one `--config` each: handing it only the top layer would drop the base and with it any machine-wide `deny`, leaving a detached agent running under weaker rules than its parent with nothing on screen to say so.
+- **Layered configuration**: `ConfigSource` carries an ordered chain of files rather than one path — `~/.config/agent-cli/config.toml` as the base and `./.agent-cli/config.toml` as the overlay, or the files given by a repeatable `--config`, which replaces the chain entirely. `config::merge` combines them as `toml::Value` *before* `Config` is deserialized, so every section is layered without its own merge code: tables merge recursively, scalars and arrays are replaced, and `permissions.deny` / `permissions.allow` union — the one exception, because otherwise a project file could delete a machine-wide deny rule by redefining the list. `DEFAULT_CONFIG` is generated only when no layer exists at all, so a project file never conjures a user-level one; `agent-cli setup` writes it on request, whatever else exists. Both use `write_default`, which never replaces a file and lets it appear complete, or, where the file system has neither hard links nor a rename that replaces nothing, creates it in place. `spawn_detached` passes **every** layer to the child, one `--config` each: handing it only the top layer would drop the base and with it any machine-wide `deny`, leaving a detached agent running under weaker rules than its parent with nothing on screen to say so.
 
 - **Mouse selection of the log**: because reporting is on for the whole session, a drag never reaches the terminal — so `select.rs` provides the one agent-cli makes itself. It is pure: a `Selection` is two `Point`s in viewport coordinates, `row_span` says which columns of a given row the range covers, `highlight` re-emits a styled row with that span in reverse video while preserving the row's own SGR state, and `selected_text` reduces the covered rows to plain text, dropping every SGR sequence and **undoing the wrap** (a row that continues the line above it is concatenated rather than newline-joined), so a line pastes as the line it was. `app/raw_loop/events.rs` owns only the gesture and the screen: `Down(Left)` on the body begins a drag — entering the alternate screen even at offset 0, since the live screen cannot be repainted with a highlight on it — `Drag` extends it and sets the same dirty flag a wheel burst uses (one repaint per drain), `Up` extracts the text and hands it to `clip.rs`. The selection lives on `ScrollOverlay` beside the view offset, which is what lets `draw_scroll_overlay` paint it without a signature change, and it is dropped when the view moves, since a range made at one offset does not describe the rows at another. `body_slice_at` produces the padded slice both the drawing and the copy read, so the highlight and the clipboard can never disagree about which row is which. `clip.rs` delivers: OSC 52 by default (a ~20-line base64, wrapped in tmux's passthrough when `TMUX` is set) so the text lands on the clipboard of whoever is looking at the session — over SSH included — or piped to `[ui] copy_command` when one is configured. OSC 52 is fire-and-forget, so an over-sized selection is refused with its limit named rather than truncated into a silent half-copy, and the reported line says which route was used.
 - At startup, `display_task` resolves `ShowThinkingMode { Hidden, Collapsed, Expanded }` from `config.ui.show_thinking_mode()` and branches `AgentEvent::Thinking` rendering across 3 modes. `Hidden` skips rendering, `Collapsed` truncates to "first 80 chars + line 1" via `collapse_thinking_text()`, and `Expanded` shows full text. Setting changes take effect on restart; there is no runtime toggle.
@@ -642,6 +643,20 @@ dir and moves the binary into place, so the self-replace is atomic; success is
 claimed only after the new binary answers `--version`. The command needs `cargo`
 on `PATH` and is Linux-only, like the installer. `--check` performs only the
 lookup/compare and writes nothing.
+
+`src/aiprj.rs` implements `--setup-aiprj` in a similar way. `main` calls it before the
+configuration is resolved, so a missing or broken file does not stop it. It looks for
+the files the installer of aiprj would replace and asks, fetches `install.sh` of the
+branch in `AIPRJ_BRANCH` (default `main`) with `reqwest`, and runs `sh <script> --
+<DIR>` with an empty stdin. The script lies alone in a temporary directory, because
+beside a checkout of aiprj it would install that one. The installer has a process group
+of its own: on `Ctrl-C` or another signal, and at every other end, the whole group is
+ended, so no `curl`, `tar` or `cp` goes on writing into the project. The directory is
+removed after that. The copying is left to the installer, so that its rules are in
+one place. Afterwards the installed `config.toml` is read for the notice about
+`auto_approve_tools` and `spawn`, and a second notice says what to do
+if there is no user-level configuration: `agent-cli setup`, or first the repair of a
+link that leads nowhere.
 
 ### 8.3 MCP access (`mcp`)
 

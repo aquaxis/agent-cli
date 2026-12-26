@@ -2,6 +2,35 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.78.0]
+
+### Added
+
+- **`agent-cli --setup-aiprj[=DIR]` sets up [aiprj](https://github.com/aquaxis/aiprj)** in the current directory or in `DIR`. It needs no configuration.
+  - It downloads the installer of aiprj from its `main` branch and runs it, without a signature check. `AIPRJ_BRANCH` names another branch. `curl` and `tar` are needed.
+  - The installer replaces `.agent-cli/config.toml` and `.claude/settings.json`. If one of them exists, agent-cli asks first; without a terminal it stops and changes nothing.
+  - **The installed `.agent-cli/config.toml` turns on automatic approval of tool calls and the `spawn` tool in that directory.** A notice says so after the setup.
+  - The installed file has no `[provider]`; it comes from your own configuration. If you have none yet, a notice says how to create it.
+  - To remove aiprj, use its own installer. See "Setting up aiprj" in `doc/usage.md`.
+- **`agent-cli setup` creates `~/.config/agent-cli/config.toml`** with the defaults if it does not exist. An existing file is never changed. It also works where agent-cli does not generate the file by itself: in a directory with a `.agent-cli/config.toml`, commands ended with ``missing field `provider` ``.
+
+### Changed
+
+- **The generated configuration selects `claude-cli` instead of `claude`.** This is the file that `agent-cli setup` or a first start without a configuration writes. Existing files are unchanged.
+  - A first start now uses Claude Code. It needs the installed and logged-in `claude` program instead of `ANTHROPIC_API_KEY`.
+  - **Claude Code's own tools run without the approval and the `[permissions]` of agent-cli.** Restrict them with the keys of `[provider.claude-cli]`; see `doc/providers/claude-cli.md`.
+  - For the Anthropic API as before, set `kind = "claude"` or start with `--provider claude`.
+- **`example/config.example.toml` selects `claude-cli` instead of `claude`.** If you copy it, agent-cli needs the installed Claude Code; for the Anthropic API set `kind = "claude"`.
+  - The sections of `claude-cli`, `codex-cli`, `strata`, `ollama`, `opencode` and `llama.cpp` are switched on with their default values. To use one of them, change `kind`. Defaults that act differently once they are written stay switched off, with the reason beside them: `agent_tools`, `transport` and `approval_policy` of `codex-cli`, and `max_tokens` of `opencode`.
+  - There is one `[provider.opencode]` section instead of two. It holds the values of `opencode-go`; those for a local `opencode serve` and for Zen stand in it switched off.
+  - The model of `ollama` is the default, `glm-5.1:cloud`.
+
+### Fixed
+
+- **The quick start in the READMEs names the right command for creating the configuration**: `agent-cli setup`. `agent-cli config path` only prints the path.
+
+Docs updated: README.md, README_ja.md, doc/architecture.md, doc/config.md, doc/troubleshooting.md, doc/usage.md, doc/providers/claude.md, doc/providers/claude-cli.md, doc/providers/opencode.md, example/config.example.toml.
+
 ## [0.77.0]
 
 ### Security

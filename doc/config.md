@@ -50,6 +50,12 @@ Behavior:
 - `~/.config/agent-cli/config.toml` is **auto-generated** with default values
   only when **no** configuration file exists at all. A project-local file does
   not cause a user-level one to be created.
+- `agent-cli setup` creates that file with the same default values whenever it is
+  missing, also beside a project-local one. It never changes an existing file, and
+  `--config` and `AGENT_CLI_CONFIG` do not change the path.
+- The generated file selects `claude-cli`, which needs the installed and logged-in
+  Claude Code. Claude Code runs its own tools, without the approval and the
+  `[permissions]` of agent-cli.
 - A **detached agent inherits the whole chain**, not just the top layer, so it
   runs under the same configuration — and the same `[permissions]` rules — as
   the agent that spawned it.
@@ -91,8 +97,10 @@ layer you forgot you had.
 A fully commented starting point covering every section below ships with the
 repository as [`example/config.example.toml`](../example/config.example.toml).
 Copy it to the resolved path and edit, or point `--config` at your own copy.
-Unlike the built-in defaults, it switches on `auto_approve_tools` and the `spawn`
-tool: tools then run without a question.
+Like the generated file, it selects `claude-cli`, which needs the installed
+Claude Code. Unlike that file, it switches on `auto_approve_tools` and the `spawn` tool: tools then
+run without a question. The sections of the other backends are filled in, except for
+`[provider.codex]`; to use one of them, change `kind`.
 
 ## 2. Overall Structure and Section Roles
 
@@ -126,7 +134,7 @@ tool: tools then run without a question.
 
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
-| `kind` | string | `"claude"` | Yes | Backend to use: `"claude"` / `"claude-cli"` / `"codex"` / `"codex-cli"` / `"strata"` / `"ollama"` / `"opencode"` / `"opencode-go"` / `"llama.cpp"` |
+| `kind` | string | none; the generated file has `"claude-cli"` | Yes | Backend to use: `"claude"` / `"claude-cli"` / `"codex"` / `"codex-cli"` / `"strata"` / `"ollama"` / `"opencode"` / `"opencode-go"` / `"llama.cpp"` |
 
 ### `[provider.claude]` / `[provider.codex]` / `[provider.strata]` / `[provider.ollama]` / `[provider.opencode]` / `[provider."llama.cpp"]`
 
@@ -861,7 +869,7 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 ### Symptom: Exits with `config file not found`
 
 - Cause: A non-existent path was specified via `--config` or `AGENT_CLI_CONFIG` (explicit paths are not auto-generated).
-- Resolution: Verify the path, or use the default path (which is auto-generated).
+- Resolution: Verify the path, or use the default path (`agent-cli setup` creates the file).
 
 ## 10. Applying Configuration Changes and Restarting
 

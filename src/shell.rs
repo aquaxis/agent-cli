@@ -379,7 +379,7 @@ pub(crate) async fn next_line(
 /// Give the command its own process group, so that ending it can signal the
 /// whole job. `bash -lc` usually forks for the command rather than exec'ing it,
 /// and signalling only the shell would leave the real work orphaned and running.
-fn own_group(cmd: &mut Command) {
+pub(crate) fn own_group(cmd: &mut Command) {
     unsafe {
         cmd.pre_exec(|| {
             // Failure here is not fatal: the group simply stays agent-cli's, and
@@ -411,7 +411,7 @@ fn tool_command(command: &str) -> Command {
 /// the command it was given, so signalling the shell alone would leave the real
 /// work running with no parent. A job without a group of its own is signalled
 /// process by process instead; what has lost its parent by then is missed.
-async fn terminate(child: &mut tokio::process::Child) {
+pub(crate) async fn terminate(child: &mut tokio::process::Child) {
     let pid = child.id().map(|p| p as libc::pid_t);
     let own_group = unsafe { libc::getpgrp() };
     let shares_group = |pid: libc::pid_t| unsafe { libc::getpgid(pid) } == own_group;

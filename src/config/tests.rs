@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::layers::{canonicalize_aliases, local_path_in};
-use super::load::DEFAULT_CONFIG;
+use super::load::{create_new, write_default_by, DEFAULT_CONFIG};
 use super::*;
 use crate::theme::ColorMode;
 
@@ -258,7 +258,77 @@ fn the_default_config_is_written_only_when_no_layer_exists() {
     };
     let cfg = load(&source).unwrap();
     assert!(user.exists(), "the first run still gets a config file");
-    assert_eq!(cfg.provider.kind, "claude");
+    assert_eq!(cfg.provider.kind, "claude-cli");
+}
+
+#[test]
+fn the_default_config_is_written_through_a_link_that_leads_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("config.toml");
+    let elsewhere = dir.path().join("elsewhere.toml");
+    std::os::unix::fs::symlink(&elsewhere, &user).unwrap();
+    let source = ConfigSource {
+        layers: vec![user.clone()],
+        from_explicit: false,
+        absent_base: false,
+    };
+    load(&source).unwrap();
+    assert!(user.is_symlink());
+    let written = std::fs::read_to_string(&elsewhere).unwrap();
+    assert_eq!(written, DEFAULT_CONFIG);
+}
+
+#[test]
+fn write_default_leaves_whatever_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a/b/config.toml");
+    assert!(write_default(&path).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    std::fs::write(&path, "mine").unwrap();
+    assert!(!write_default(&path).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+
+    let link = dir.path().join("a/b/link.toml");
+    std::os::unix::fs::symlink("absent.toml", &link).unwrap();
+    assert!(!write_default(&link).unwrap());
+    let names = std::fs::read_dir(dir.path().join("a/b")).unwrap();
+    assert_eq!(names.count(), 2, "nothing else may be left there");
+}
+
+#[test]
+fn write_default_does_without_hard_links_and_a_rename_that_replaces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let refuse = |file, _: &Path| {
+        let error = std::io::Error::from_raw_os_error(libc::EPERM);
+        Err(tempfile::PersistError { error, file })
+    };
+    assert!(write_default_by(&path, refuse).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    let names = std::fs::read_dir(dir.path()).unwrap();
+    assert_eq!(names.count(), 1, "nothing else may be left there");
+
+    // One that another process puts there at the last moment is kept.
+    std::fs::remove_file(&path).unwrap();
+    let too_late = |file, path: &Path| {
+        std::fs::write(path, "theirs").unwrap();
+        refuse(file, path)
+    };
+    assert!(!write_default_by(&path, too_late).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+}
+
+#[test]
+fn a_file_that_cannot_be_filled_is_removed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let full = |file: &mut std::fs::File| {
+        std::io::Write::write_all(file, b"half")?;
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+    };
+    let error = create_new(&path, full).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    assert!(!path.exists());
 }
 
 #[test]
@@ -315,7 +385,7 @@ fn permissions_default_to_an_empty_section() {
 #[test]
 fn parse_default_config() {
     let cfg: Config = toml::from_str(DEFAULT_CONFIG).expect("default config must parse");
-    assert_eq!(cfg.provider.kind, "claude");
+    assert_eq!(cfg.provider.kind, "claude-cli", "needs no API key");
     assert!(cfg.provider.claude.is_some());
     assert!(cfg.provider.ollama.is_some());
     assert!(cfg.provider.llamacpp.is_some());
@@ -1252,7 +1322,7 @@ api_key_env = "STRATA_API_KEY"
 #[test]
 fn apply_opencode_go_defaults_noop_for_opencode() {
     let mut cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
-    assert_eq!(cfg.provider.kind, "claude");
+    cfg.apply_overrides(Some("claude"), None);
     let kind_before = cfg.provider.kind.clone();
     cfg.apply_opencode_go_defaults();
     assert_eq!(
@@ -1472,36 +1542,77 @@ fn is_header(setting: &str) -> bool {
     name.starts_with('[') && name.ends_with(']')
 }
 
-/// The settings of the example that are switched off, as one block of line
-/// numbers for each section, with the header of that section.
-fn example_blocks(text: &str) -> Vec<(String, Vec<usize>)> {
-    let mut blocks: Vec<(String, Vec<usize>)> = Vec::new();
+/// The key that a line sets, if it does.
+fn key_of(setting: &str) -> Option<String> {
+    let (key, _) = setting.split_once('=')?;
+    let key = key.trim();
+    let bare = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (!key.is_empty() && key.chars().all(bare)).then(|| key.to_string())
+}
+
+/// Settings of the example that are switched off and belong together.
+struct Block {
+    /// The header of their section.
+    header: String,
+    lines: Vec<usize>,
+    /// The active lines whose keys they set again, and so take the place of.
+    /// Only the block of an alternative has any.
+    replaces: Vec<usize>,
+}
+
+/// The switched-off settings, as one block for each section, and one more for each
+/// alternative to what is active there. An alternative begins with a key that
+/// stands in the section already.
+fn example_blocks(text: &str) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
     let mut header = String::new();
+    let mut active: Vec<(String, usize)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     let mut fresh = true;
     for (n, line) in text.lines().enumerate() {
         let off = switched_off(line);
         let setting = off.as_deref().unwrap_or(line);
         if is_header(setting) {
             header = setting.trim().to_string();
+            active.clear();
             fresh = true;
         }
-        if off.is_some() {
-            if fresh {
-                blocks.push((header.clone(), Vec::new()));
-                fresh = false;
-            }
-            blocks.last_mut().unwrap().1.push(n);
+        let key = key_of(setting);
+        if off.is_none() {
+            active.extend(key.map(|key| (key, n)));
+            continue;
         }
+        let replaced = active
+            .iter()
+            .find(|(k, _)| Some(k) == key.as_ref())
+            .map(|(_, line)| *line);
+        let again = key.as_ref().is_some_and(|key| keys.contains(key))
+            || replaced.is_some() && blocks.last().is_some_and(|b| b.replaces.is_empty());
+        if fresh || again {
+            keys.clear();
+            blocks.push(Block {
+                header: header.clone(),
+                lines: Vec::new(),
+                replaces: Vec::new(),
+            });
+            fresh = false;
+        }
+        let block = blocks.last_mut().unwrap();
+        block.lines.push(n);
+        block.replaces.extend(replaced);
+        keys.extend(key);
     }
     blocks
 }
 
-/// `text` with the settings on `lines` switched on.
-fn switch_on(text: &str, lines: &[usize]) -> String {
+/// `text` with the settings of `blocks` switched on, and without those whose place
+/// they take.
+fn switch_on(text: &str, blocks: &[&Block]) -> String {
     let mut out = String::new();
     for (n, line) in text.lines().enumerate() {
         match switched_off(line) {
-            Some(setting) if lines.contains(&n) => out.push_str(&setting),
+            Some(setting) if blocks.iter().any(|b| b.lines.contains(&n)) => out.push_str(&setting),
+            _ if blocks.iter().any(|b| b.replaces.contains(&n)) => {}
             _ => out.push_str(line),
         }
         out.push('\n');
@@ -1510,29 +1621,27 @@ fn switch_on(text: &str, lines: &[usize]) -> String {
 }
 
 /// Every case the example describes: as shipped, each block on its own, and all
-/// blocks together, once for each of the two modes of opencode.
+/// blocks together, once for each of the two alternatives of opencode.
 fn example_cases(text: &str) -> Vec<(String, String)> {
     let blocks = example_blocks(text);
     let mut cases = vec![("as shipped".to_string(), text.to_string())];
-    for (header, lines) in &blocks {
+    for block in &blocks {
         cases.push((
-            format!("{header} at line {}", lines[0] + 1),
-            switch_on(text, lines),
+            format!("{} at line {}", block.header, block.lines[0] + 1),
+            switch_on(text, &[block]),
         ));
     }
-    let modes: Vec<usize> = (0..blocks.len())
-        .filter(|&i| blocks[i].0 == "[provider.opencode]")
-        .collect();
-    assert_eq!(modes.len(), 2, "local and cloud mode of opencode");
-    for left_out in modes {
-        let lines: Vec<usize> = (0..blocks.len())
-            .filter(|&i| i != left_out)
-            .flat_map(|i| blocks[i].1.clone())
-            .collect();
+    let (alternatives, mut together): (Vec<&Block>, Vec<&Block>) =
+        blocks.iter().partition(|b| !b.replaces.is_empty());
+    let headers: Vec<&str> = alternatives.iter().map(|b| b.header.as_str()).collect();
+    assert_eq!(headers, ["[provider.opencode]"; 2], "local mode and Zen");
+    for alternative in alternatives {
+        together.push(alternative);
         cases.push((
-            format!("all but the block at line {}", blocks[left_out].1[0] + 1),
-            switch_on(text, &lines),
+            format!("all with that of line {}", alternative.lines[0] + 1),
+            switch_on(text, &together),
         ));
+        together.pop();
     }
     cases
 }
@@ -1621,6 +1730,53 @@ fn check_example(text: &str) -> std::result::Result<Config, String> {
     Ok(cfg)
 }
 
+/// What a request of an HTTP backend depends on, from the section `entry`.
+fn http_backend(kind: &str, entry: ProviderEntry) -> String {
+    let mut cfg: Config = toml::from_str(&format!("[provider]\nkind = \"{kind}\"\n")).unwrap();
+    *cfg.provider_entry_mut(kind).unwrap() = entry;
+    // As `ai::build` does.
+    cfg.apply_opencode_go_defaults();
+    cfg.apply_strata_defaults();
+    let source = ConfigSource::default();
+    match kind {
+        "strata" => {
+            let p = crate::ai::codex::CodexProvider::from_config(&cfg, &source).unwrap();
+            format!(
+                "{} {} {:?} {:?}",
+                p.base_url, p.model, p.api_key, p.temperature
+            )
+        }
+        "ollama" => {
+            let p = crate::ai::ollama::OllamaProvider::from_config(&cfg, &source).unwrap();
+            format!(
+                "{} {} {} {:?}",
+                p.base_url, p.model, p.max_retries, p.temperature
+            )
+        }
+        "llama.cpp" => {
+            // All it adds to a request is optional and read from the section.
+            let p = crate::ai::llamacpp::LlamaCppProvider::from_config(&cfg, &source).unwrap();
+            let mut entry = cfg.provider.llamacpp.unwrap();
+            entry.model = None;
+            entry.base_url = None;
+            format!("{} {} {:?} {entry:?}", p.base_url, p.model, p.api_key)
+        }
+        _ => {
+            let p = crate::ai::opencode::OpenCodeProvider::from_config(&cfg, &source).unwrap();
+            format!(
+                "{} {} {:?} {:?} {:?} {} {}",
+                p.base_url,
+                p.model,
+                p.api_key,
+                p.cloud_api,
+                p.temperature,
+                p.max_tokens,
+                p.persistent_session
+            )
+        }
+    }
+}
+
 /// The first case of the example that is refused.
 fn check_all_cases(text: &str) -> std::result::Result<(), String> {
     for (name, case) in example_cases(text) {
@@ -1632,8 +1788,24 @@ fn check_all_cases(text: &str) -> std::result::Result<(), String> {
 #[test]
 fn example_config_loads_as_shipped_with_defaults_but_for_the_samples() {
     let shipped = check_example(EXAMPLE).unwrap();
-    let mut bare: Config = toml::from_str("[provider]\nkind = \"claude\"\n").unwrap();
-    // The only active section of a backend. Its model is marked as a sample.
+    let mut bare: Config = toml::from_str("[provider]\nkind = \"claude-cli\"\n").unwrap();
+    let on = |kind: &&str| shipped.provider_entry(kind).is_some();
+    let kinds: Vec<&str> = crate::ai::SUPPORTED.iter().copied().filter(on).collect();
+    assert_eq!(
+        kinds,
+        [
+            "claude",
+            "claude-cli",
+            "codex-cli",
+            "ollama",
+            "opencode",
+            "opencode-go",
+            "strata",
+            "llama.cpp"
+        ]
+    );
+    // The model of this one is marked as a sample. That the others act like empty
+    // sections is tested below, and for the two programs with their settings.
     let claude = shipped.provider.claude.clone().unwrap();
     assert_eq!(
         claude.base_url.as_deref(),
@@ -1641,7 +1813,8 @@ fn example_config_loads_as_shipped_with_defaults_but_for_the_samples() {
     );
     assert_eq!(claude.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
     assert_eq!(claude.thinking, Some(true));
-    bare.provider.claude = Some(claude);
+    bare.provider = shipped.provider.clone();
+    bare.provider.kind = "claude-cli".to_string();
     // Two more samples: calls run without a question, and `spawn` is offered.
     bare.runtime.auto_approve_tools = true;
     bare.tools.enabled.push("spawn".to_string());
@@ -1652,15 +1825,87 @@ fn example_config_loads_as_shipped_with_defaults_but_for_the_samples() {
 }
 
 #[test]
+fn example_config_sections_of_http_backends_act_like_empty_ones() {
+    for kind in ["strata", "ollama", "llama.cpp"] {
+        let (example, empty) = tests_example_entry(kind, "");
+        assert_eq!(http_backend(kind, example), http_backend(kind, empty));
+    }
+    let (example, empty) = tests_example_entry("opencode", "");
+    let resolved = |entry: ProviderEntry| {
+        let mut cfg: Config = toml::from_str("[provider]\nkind = \"opencode-go\"\n").unwrap();
+        cfg.provider.opencode = Some(entry);
+        cfg.apply_opencode_go_defaults();
+        toml::Value::try_from(&cfg).unwrap()
+    };
+    assert_eq!(resolved(example), resolved(empty));
+}
+
+/// The section and its alternatives with a key and without one, as the example
+/// says. PATH stands in for a variable that is set.
+#[test]
+fn example_config_opencode_does_what_its_comments_say() {
+    let with_key = |entry: &ProviderEntry, set: bool| {
+        let name = if set { "PATH" } else { "AGENT_CLI_TEST_UNSET" };
+        ProviderEntry {
+            api_key_env: Some(name.to_string()),
+            ..entry.clone()
+        }
+    };
+    let (shipped, empty) = tests_example_entry("opencode", "");
+    let key = format!("{:?}", std::env::var("PATH").ok());
+
+    // Both kinds do the same: Go with the key, and without it local mode at Go.
+    for set in [true, false] {
+        let entry = with_key(&shipped, set);
+        let go = http_backend("opencode-go", entry.clone());
+        assert_eq!(http_backend("opencode", entry), go);
+        assert!(go.starts_with("https://opencode.ai/zen/go/v1 qwen3.8-max "));
+        assert_eq!(go.contains(&key), set, "{go}");
+        assert_eq!(go.contains("None OpenAi"), !set, "{go}");
+    }
+
+    // The alternatives are the defaults of kind = "opencode" in its two modes.
+    let blocks = example_blocks(EXAMPLE);
+    let entries: Vec<ProviderEntry> = blocks
+        .iter()
+        .filter(|b| !b.replaces.is_empty())
+        .map(|b| {
+            let cfg: Config = toml::from_str(&switch_on(EXAMPLE, &[b])).unwrap();
+            cfg.provider.opencode.unwrap()
+        })
+        .collect();
+    let [local, zen] = &entries[..] else {
+        panic!("{entries:?}");
+    };
+    assert_eq!(local.persistent_session, Some(true));
+    let local = ProviderEntry {
+        api_key_env: None,
+        persistent_session: None,
+        ..local.clone()
+    };
+    let backend = http_backend("opencode", local);
+    assert!(backend.starts_with("http://127.0.0.1:4096 "), "{backend}");
+    assert_eq!(backend, http_backend("opencode", empty.clone()));
+    let backend = http_backend("opencode", with_key(zen, true));
+    assert!(
+        backend.starts_with("https://opencode.ai/zen/v1 "),
+        "{backend}"
+    );
+    assert_eq!(backend, http_backend("opencode", with_key(&empty, true)));
+}
+
+#[test]
 fn example_config_loads_with_each_block_switched_on() {
-    let headers: Vec<String> = example_blocks(EXAMPLE).into_iter().map(|b| b.0).collect();
+    let headers: Vec<String> = example_blocks(EXAMPLE)
+        .into_iter()
+        .map(|b| b.header)
+        .collect();
     for section in [
         "[provider.claude]",
         "[provider.claude-cli]",
         "[provider.codex-cli]",
         "[provider.codex]",
-        "[provider.strata]",
-        "[provider.ollama]",
+        "[provider.opencode]",
         "[provider.\"llama.cpp\"]",
         "[runtime]",
         "[tools.websearch]",
@@ -1749,10 +1994,26 @@ fn example_config_checks_find_mistakes() {
             "provider.claude.prompt_cash",
         ),
         ("[history]", "[histroy]", "histroy"),
-        ("#[provider.ollama]", "#[provider.olama]", "provider.olama"),
+        (
+            "\n[provider.ollama]",
+            "\n[provider.olama]",
+            "provider.olama",
+        ),
+        ("#[provider.codex]", "#[provider.codx]", "provider.codx"),
         // The wrong type, active and switched off.
         ("= 2000 ", "= \"2000\" ", "invalid type"),
-        ("#max_retries = 3 ", "#max_retries = \"3\" ", "invalid type"),
+        (
+            "\nmax_retries = 3 ",
+            "\nmax_retries = \"3\" ",
+            "invalid type",
+        ),
+        ("#top_k          = 80", "#top_k = \"80\"", "invalid type"),
+        // In an alternative.
+        (
+            "#persistent_session = true",
+            "#persistent_sesion = true",
+            "provider.opencode.persistent_sesion",
+        ),
         // Older keys: one that is gone, one that has another name now.
         (
             "\ntimeout_ms    = 120000   ",
@@ -1762,11 +2023,15 @@ fn example_config_checks_find_mistakes() {
         ("[tools.bash]", "[tools.shell]", "tools.shell"),
         // Values the backends, the rules and the tools do not know.
         (
-            "#mode               = \"delegation\"",
-            "#mode = \"delegate\"",
+            "\nmode               = \"delegation\"",
+            "\nmode = \"delegate\"",
             "claude-cli",
         ),
-        ("= \"app-server\" ", "= \"oneshot\" ", "codex-cli"),
+        (
+            "#transport           = \"app-server\"",
+            "#transport = \"oneshot\"",
+            "codex-cli",
+        ),
         (
             "#default_mode = \"ask\"",
             "#default_mode = \"asks\"",

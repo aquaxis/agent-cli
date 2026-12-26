@@ -8,17 +8,19 @@
 #
 # How to read it:
 # - "# text" is a comment, "#key = value" a setting that is switched off. Remove
-#   the "#" to switch it on, together with that of the [section] line above it.
+#   the "#" to switch it on, together with that of the [section] line above it, if
+#   that has one.
 # - A value is the built-in default unless it is marked "sample".
 
 # ---- Provider ---------------------------------------------------------------
 # kind: "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "ollama" |
 #       "opencode" | "opencode-go" | "llama.cpp"
-# Only the section of the selected kind is used ("opencode-go": that of opencode).
+# Only the section of the selected kind is used ("opencode-go": that of opencode);
+# the others have no effect. `--provider KIND` selects another one for one start.
 # The backends reached over HTTP also take request_timeout_secs and temperature
 # (opencode in local mode: no temperature).
 [provider]
-kind = "claude"
+kind = "claude-cli"                        # as `agent-cli setup` writes it
 
 # Anthropic Messages API: doc/providers/claude.md
 [provider.claude]
@@ -33,43 +35,48 @@ thinking    = true
 # Claude Code, the installed `claude` program, with its own login:
 # doc/providers/claude-cli.md
 # Its own tools run without the approval and the [permissions] of agent-cli.
-#[provider.claude-cli]
-#bin                = "claude"             # name on PATH, or a path
+[provider.claude-cli]
+bin                = "claude"              # name on PATH, or a path
 #model              = "opus"               # sample; default: that of Claude Code
-#mode               = "delegation"         # or "gateway": no tools of its own
-#transport          = "stream"             # or "oneshot"
-#session            = "persistent"         # or "ephemeral"
-#turn_timeout_secs  = 900
+mode               = "delegation"          # or "gateway": no tools of its own
+transport          = "stream"              # or "oneshot"
+session            = "persistent"          # or "ephemeral"
+turn_timeout_secs  = 900
 #tools              = ["Bash", "Read"]     # sample; [] = none; default: its own set
 #allowed_tools      = ["Bash(git *)"]      # sample
 #disallowed_tools   = ["WebFetch"]         # sample
 #permission_mode    = "auto"               # sample
 #max_budget_usd     = 1.0                  # sample; default: no limit
-#system_prompt_mode = "append"             # or "replace"
-#extra_args         = []
+system_prompt_mode = "append"              # or "replace"
+extra_args         = []
 # Tools of agent-cli it may call; also "mcp", "all", or [] for none. This is the
 # default in the interactive start; elsewhere, and with "gateway" or tools = [],
-# the default is none.
+# the default is none. Off, because a written list applies everywhere: also in
+# `one-shot`, `serve` and piped runs, where nobody is asked about the calls.
 #agent_tools        = ["send_to", "list_agents", "stop_agent"]
 
 # Codex, the installed `codex` program, with its own login:
 # doc/providers/codex-cli.md
-#[provider.codex-cli]
-#bin                 = "codex"             # name on PATH, or a path
+[provider.codex-cli]
+bin                 = "codex"              # name on PATH, or a path
 #model               = "gpt-5.6-terra"     # sample; default: that of Codex
-#transport           = "app-server"        # or "items", "oneshot"
-#app_server          = true                # sample; older spelling of the line above
-#session             = "persistent"        # or "ephemeral"
-#sandbox             = "workspace-write"   # or "read-only", "danger-full-access"
-#add_dir             = []                  # further directories it may write to
-#approval_policy     = "never"             # what it asks for is refused anyway
-#skip_git_repo_check = true                # false needs "items" or "oneshot"
-#turn_timeout_secs   = 900
-#extra_args          = []                  # "app-server" takes only a few
+session             = "persistent"         # or "ephemeral"
+sandbox             = "workspace-write"    # or "read-only", "danger-full-access"
+add_dir             = []                   # further directories it may write to
+skip_git_repo_check = true                 # false needs "items" or "oneshot"
+turn_timeout_secs   = 900
+extra_args          = []                   # "app-server" takes only a few
 # DANGEROUS when true: no sandbox and no approvals, whatever is set above.
-#bypass_sandbox_and_approvals = false
-# As for claude-cli. These tools run OUTSIDE the sandbox of Codex, under
-# [permissions]. "items" and "oneshot" cannot offer any.
+bypass_sandbox_and_approvals = false
+# The default, or "items", "oneshot". Off, because agent-cli changes to "items" for
+# a setting that needs it only if no transport is written; else that is an error.
+#transport           = "app-server"
+#app_server          = true                # sample; older spelling of the line above
+# What it asks for is refused anyway. Off, because with "items" and "oneshot" the
+# written value replaces the one in the configuration of Codex.
+#approval_policy     = "never"
+# As for claude-cli, and off for the same reason. These tools run OUTSIDE the
+# sandbox of Codex, under [permissions]. "items" and "oneshot" cannot offer any.
 #agent_tools         = ["send_to", "list_agents", "stop_agent"]
 
 # OpenAI Chat Completions, or a compatible server: doc/providers/codex.md
@@ -79,38 +86,44 @@ thinking    = true
 #base_url    = "https://api.openai.com/v1"
 
 # Strata, a local engine: doc/providers/strata.md
-#[provider.strata]
-#model    = "strata"
-#base_url = "http://127.0.0.1:8080/v1"
+[provider.strata]
+model    = "strata"
+base_url = "http://127.0.0.1:8080/v1"
 
 # Ollama: doc/providers/ollama.md
-#[provider.ollama]
-#model       = "glm-5.3-flash:cloud"       # sample; default "glm-5.1:cloud"
-#base_url    = "http://127.0.0.1:11434"
-#max_retries = 3                           # transient errors; 0 = no retry
+[provider.ollama]
+model       = "glm-5.1:cloud"              # any model the server has, e.g. "glm-5.3-flash:cloud"
+base_url    = "http://127.0.0.1:11434"
+max_retries = 3                            # transient errors; 0 = no retry
 
 # OpenCode: doc/providers/opencode.md
-# Local and cloud mode exclude each other: switch on ONE of the two sections.
-# Local mode: a running `opencode serve`.
-#[provider.opencode]
-#model              = "claude-sonnet-5-5"  # sample; default "claude-sonnet-4-5"
+# One section for "opencode" and "opencode-go". The values are those that
+# "opencode-go" fills in by itself: the cloud service OpenCode Go.
+# With the variable of api_key_env set, kind = "opencode" does the same with them.
+# Without it, both kinds take base_url for a local `opencode serve`, and every
+# request fails. For another service put the lines below in the place of the same
+# keys here, and select kind = "opencode".
+[provider.opencode]
+model       = "qwen3.8-max"                # what is served: GET {base_url}/models
+base_url    = "https://opencode.ai/zen/go/v1"
+api         = "openai"                     # or "anthropic"
+api_key_env = "OPENCODE_API_KEY"           # name of the variable, not the key
+# Used with api = "anthropic" only. Off, because the default depends on the model:
+# 4096 for Claude before 3.7.
+#max_tokens  = 32000                       # most output tokens of one answer
+#session_id  = "ses_my_stable_id"          # sample; default: a new one per process
+# Local mode, a running `opencode serve`. Remove api_key_env above as well:
+#model              = "claude-sonnet-4-5"
 #base_url           = "http://127.0.0.1:4096"
 #persistent_session = true                 # sample; default false
-
-# Cloud mode (Zen or Go): selected by api_key_env, if that variable is set.
-# kind = "opencode-go" fills in what is unset here for the Go endpoint.
-#[provider.opencode]
-#model       = "minimax-m3.1-flash"        # sample; what is served: GET {base_url}/models
-#api_key_env = "OPENCODE_API_KEY"          # sample; default: unset = local mode
-#base_url    = "https://opencode.ai/zen/go/v1"  # sample; default ".../zen/v1"
-#api         = "openai"                    # or "anthropic"
-#max_tokens  = 32000                       # api = "anthropic" only: most output tokens of one answer
-#session_id  = "ses_my_stable_id"          # sample; default: a new one per process
+# OpenCode Zen:
+#model    = "claude-sonnet-4-5"
+#base_url = "https://opencode.ai/zen/v1"
 
 # llama.cpp server: doc/providers/llamacpp.md
-#[provider."llama.cpp"]
-#model          = "default"
-#base_url       = "http://127.0.0.1:8080"
+[provider."llama.cpp"]
+model          = "default"
+base_url       = "http://127.0.0.1:8080"
 # Sampling, all samples: what is unset is left to the server.
 #max_tokens     = 1024
 #temperature    = 0.2

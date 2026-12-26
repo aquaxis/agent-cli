@@ -9,6 +9,9 @@ This backend uses the Anthropic Claude API (Messages, SSE). It is the reference 
 
 ## Configuration
 
+The generated configuration selects [`claude-cli`](./claude-cli.md). For this backend,
+set `kind`, or start with `agent-cli run --provider claude`.
+
 ```toml
 [provider]
 kind = "claude"

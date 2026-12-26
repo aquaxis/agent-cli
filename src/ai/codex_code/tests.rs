@@ -47,6 +47,70 @@ fn plan(session: SessionAction) -> TurnPlan {
     }
 }
 
+/// What example/config.example.toml writes out acts as if it was not there, also
+/// beside other settings.
+#[test]
+fn the_example_section_acts_like_an_empty_one() {
+    // The settings, the arguments of `codex exec` and the parameters of the
+    // app-server; or the error.
+    let resolved = |entry: &ProviderEntry, at_prompt: bool| {
+        let start = crate::config::Start {
+            at_prompt,
+            ..Default::default()
+        };
+        let entry = start.cli_entry(Some(entry));
+        let bin = entry.bin.as_deref().unwrap_or(DEFAULT_BIN).into();
+        match Settings::from_entry(&entry, bin) {
+            Ok(s) => format!(
+                "{s:?}\n{:?}\n{}",
+                build_args(&s, &plan(s.session_action(None))),
+                thread_params(&s, Path::new("/work"))
+            ),
+            Err(e) => e.to_string(),
+        }
+    };
+    for changes in [
+        "",
+        "model = \"m\"",
+        "transport = \"items\"",
+        "transport = \"oneshot\"",
+        "app_server = true",
+        "app_server = false",
+        "session = \"ephemeral\"",
+        "sandbox = \"read-only\"",
+        "add_dir = [\"/data\"]",
+        "bypass_sandbox_and_approvals = true",
+        // Only `codex exec` can carry these out: agent-cli changes to it.
+        "skip_git_repo_check = false",
+        "extra_args = [\"--search\"]",
+        "extra_args = [\"-c\", \"approval_policy=on-request\"]",
+        "agent_tools = [\"send_to\"]",
+    ] {
+        let (example, plain) = crate::config::tests_example_entry("codex-cli", changes);
+        for at_prompt in [true, false] {
+            assert_eq!(
+                resolved(&example, at_prompt),
+                resolved(&plain, at_prompt),
+                "{changes}"
+            );
+        }
+    }
+    // Why the example leaves these defaults switched off.
+    for (default, beside) in [
+        ("transport = \"app-server\"", "skip_git_repo_check = false"),
+        ("approval_policy = \"never\"", "transport = \"items\""),
+        (
+            "agent_tools = [\"send_to\", \"list_agents\", \"stop_agent\"]",
+            "",
+        ),
+    ] {
+        let written = format!("{default}\n{beside}");
+        let (_, written) = crate::config::tests_example_entry("codex-cli", &written);
+        let (_, absent) = crate::config::tests_example_entry("codex-cli", beside);
+        assert_ne!(resolved(&written, false), resolved(&absent, false));
+    }
+}
+
 #[test]
 fn new_leg_args_are_probe_verifyable() {
     let args = build_args(&settings(), &plan(SessionAction::New));

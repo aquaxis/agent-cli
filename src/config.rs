@@ -11,7 +11,7 @@ mod load;
 mod sections;
 
 pub use layers::*;
-pub use load::load;
+pub use load::{load, write_default};
 pub use sections::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +268,21 @@ impl Config {
 #[cfg(test)]
 pub(crate) fn tests_default_config() -> &'static str {
     load::DEFAULT_CONFIG
+}
+
+/// The section of `kind` in example/config.example.toml with the settings of
+/// `changes` laid over it, and `changes` alone. Where the example writes defaults
+/// only, a backend has to treat both alike.
+#[cfg(test)]
+pub(crate) fn tests_example_entry(kind: &str, changes: &str) -> (ProviderEntry, ProviderEntry) {
+    let example: toml::Value =
+        toml::from_str(include_str!("../example/config.example.toml")).unwrap();
+    let changes: toml::Value = toml::from_str(changes).unwrap();
+    let section = example["provider"][kind].clone();
+    (
+        merge(section, changes.clone()).try_into().unwrap(),
+        changes.try_into().unwrap(),
+    )
 }
 
 #[cfg(test)]

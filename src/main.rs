@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 mod agent;
 mod ai;
+mod aiprj;
 mod app;
 mod cli;
 mod clip;
@@ -36,7 +37,7 @@ use crate::error::Result;
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse().checked().unwrap_or_else(|e| e.exit());
     init_tracing(matches!(
         cli.command,
         Some(Command::OneShot { quiet: true, .. })
@@ -97,9 +98,21 @@ async fn run(cli: Cli) -> Result<()> {
         return app::run_sub_agent(&cli.config, cli.run_args).await;
     }
 
+    // It sets up a directory, whatever the state of the configuration.
+    if let Some(dir) = &cli.setup_aiprj {
+        return aiprj::run(dir).await;
+    }
+
+    let command = cli.command.unwrap_or(Command::Run);
+    // It is there for when the configuration is missing, so none is read.
+    if matches!(command, Command::Setup) {
+        return commands::setup(&cli.config);
+    }
+
     let source = config::resolve_path(&cli.config)?;
 
-    match cli.command.unwrap_or(Command::Run) {
+    match command {
+        Command::Setup => unreachable!("handled above"),
         Command::Run => {
             let cfg = config::load(&source)?;
             app::run(cfg, source, cli.run_args).await

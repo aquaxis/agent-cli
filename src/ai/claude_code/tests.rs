@@ -38,6 +38,44 @@ fn plan() -> TurnPlan {
     }
 }
 
+/// What example/config.example.toml writes out acts as if it was not there, also
+/// beside other settings.
+#[test]
+fn the_example_section_acts_like_an_empty_one() {
+    let resolved = |entry: &ProviderEntry, at_prompt: bool| {
+        let start = crate::config::Start {
+            at_prompt,
+            ..Default::default()
+        };
+        let entry = start.cli_entry(Some(entry));
+        let bin = entry.bin.as_deref().unwrap_or(DEFAULT_BIN).into();
+        Settings::from_entry(&entry, bin).unwrap()
+    };
+    for changes in [
+        "",
+        "model = \"opus\"",
+        "mode = \"gateway\"",
+        "mode = \"gateway\"\nagent_tools = [\"all\"]",
+        "transport = \"oneshot\"",
+        "session = \"ephemeral\"",
+        "tools = []",
+        "extra_args = [\"--debug\"]",
+    ] {
+        let (example, plain) = crate::config::tests_example_entry("claude-cli", changes);
+        for at_prompt in [true, false] {
+            let (example, plain) = (resolved(&example, at_prompt), resolved(&plain, at_prompt));
+            assert_eq!(format!("{example:?}"), format!("{plain:?}"), "{changes}");
+            assert_eq!(build_args(&example, &plan()), build_args(&plain, &plan()));
+        }
+    }
+    // Why the example leaves this default switched off.
+    let (example, _) = crate::config::tests_example_entry("claude-cli", "");
+    assert!(!resolved(&example, false).may_offer());
+    let written = "agent_tools = [\"send_to\", \"list_agents\", \"stop_agent\"]";
+    let (example, _) = crate::config::tests_example_entry("claude-cli", written);
+    assert!(resolved(&example, false).may_offer());
+}
+
 #[test]
 fn resident_only_for_delegation_stream_persistent() {
     let mut s = settings();

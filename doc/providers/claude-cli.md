@@ -43,7 +43,7 @@ turn_timeout_secs = 900
 # extra_args         = []                # passed through verbatim
 ```
 
-Every key is optional. The whole section may be omitted, in which case the
+The configuration that agent-cli generates selects this backend. Every key is optional. The whole section may be omitted, in which case the
 defaults above apply.
 
 | Key | Default | Effect |

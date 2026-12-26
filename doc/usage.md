@@ -11,6 +11,7 @@ agent-cli [--config <path>] <subcommand>
 | Option | Description |
 |--------|-------------|
 | `--config <path>` | Config file to use. The `AGENT_CLI_CONFIG` environment variable is also accepted. When neither is set, `~/.config/agent-cli/config.toml` is read and a project-local `./.agent-cli/config.toml` (if it exists) is laid over it key by key. `--config` can be repeated. See [`doc/config.md`](config.md) §1 |
+| `--setup-aiprj[=DIR]` | Set up aiprj in `DIR`, or in the current directory, and exit. It cannot be combined with a subcommand or the `run` options. See [Setting up aiprj](#setting-up-aiprj) |
 
 ### Subcommands
 
@@ -29,6 +30,7 @@ agent-cli [--config <path>] <subcommand>
 | `agent-cli doctor` | Sanity-check config, permissions, clipboard route, MCP servers, API key or CLI binary, registry and log directories, `bash`, and the connection to the provider, which it tries with a short request |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild agent-cli from `main` (or `--ref`) via `cargo`. See [Updating](#updating) |
 | `agent-cli selftest [--provider <name>]` | Run smoke test |
+| `agent-cli setup` | Create `~/.config/agent-cli/config.toml` with the defaults if it does not exist. See [Creating the configuration](#creating-the-configuration) |
 | `agent-cli config show` | Print current configuration |
 | `agent-cli config edit` | Open config in `$EDITOR` |
 | `agent-cli config path` | Print resolved config path |
@@ -240,6 +242,86 @@ agent-cli update --force          # skip the prompt and reinstall unconditionall
 - The install is delegated to `cargo install`, which builds to a temporary
   location and moves the binary into place; success is reported only after the
   new binary answers `--version`.
+
+## Creating the configuration
+
+`agent-cli setup` writes the default configuration to
+`~/.config/agent-cli/config.toml` (or below `XDG_CONFIG_HOME`), if there is none. It
+prints the path and the provider the file selects, `claude-cli`; it asks nothing.
+
+`claude-cli` drives the installed Claude Code: install it and run `claude` once to log in.
+No API key is needed. `agent-cli doctor` checks that the program is found, but not the
+login. Claude Code runs its own tools,
+without the approval and the `[permissions]` of agent-cli; see
+[`doc/providers/claude-cli.md`](providers/claude-cli.md). For another provider, change
+`kind` with `agent-cli config edit`, or give `--provider` for one start.
+
+- An existing file is never changed, whatever it holds. The command says that it
+  exists and exits 0. A link at that path that leads nowhere is an error.
+- The file is the one that agent-cli generates by itself at a first start. That
+  happens only if the current directory has no `.agent-cli/config.toml`. With such a
+  file and no configuration of your own, commands end with ``missing field
+  `provider` ``; `setup` works there too.
+- `--config` and `AGENT_CLI_CONFIG` do not change the path, and the `run` options have
+  no effect.
+
+On a new machine, with aiprj:
+
+```text
+agent-cli --setup-aiprj    # the project: .aiprj/, .agent-cli/, .claude/, .agents/
+agent-cli setup            # your own configuration
+agent-cli config show      # both together
+```
+
+## Setting up aiprj
+
+[aiprj](https://github.com/aquaxis/aiprj) gives a project rules and commands for
+AI-assisted development, for agent-cli, Claude Code and Codex CLI.
+
+```text
+agent-cli --setup-aiprj              # in the current directory
+agent-cli --setup-aiprj=my-project   # in another one, created if needed
+```
+
+The equals sign is required: `--setup-aiprj my-project` is an error. No
+configuration is read, so this also works before agent-cli is configured; `--config`
+and `AGENT_CLI_CONFIG` have no effect on it.
+
+- **What runs.** agent-cli downloads `install.sh` of aiprj from its `main` branch and
+  runs it with `sh`; the script downloads the rest. You get what is on that branch at
+  that moment, and **no signature is checked**. Set `AIPRJ_BRANCH` to use another
+  branch. `curl` and `tar` are needed.
+- **What is installed.** `.aiprj/` (rules and `instructions.md`), `.agent-cli/`
+  (`config.toml` and the commands `/setup_ai`, `/ai`, `/update_ai`, `/next_ai` and
+  `/close_ai`), the same commands in `.claude/`, with a `settings.json`, and as Codex
+  skills in `.agents/skills/`. Missing entries are added to `.gitignore`, among them
+  `.agent-cli`, `.agents` and `.aiprj`.
+- **What is replaced.** `.agent-cli/config.toml` and `.claude/settings.json`. If one
+  of them exists, agent-cli names it and asks before it downloads anything; without a
+  terminal it stops with an error instead. Files with the names of aiprj's own rules,
+  commands and skills are replaced without a question. An existing
+  `.aiprj/instructions.md` is kept.
+- **What it switches on.** The installed `.agent-cli/config.toml` sets
+  `auto_approve_tools = true` and has `"spawn"` in `[tools] enabled`. **When you start
+  agent-cli in that directory, tools run without a question**; only `[permissions]
+  deny` rules stop them. A notice says so after the setup. Edit the file to change it.
+- **What is still needed.** The installed file has no `[provider]`; it comes from your
+  own `~/.config/agent-cli/config.toml`. If that does not exist yet, a second notice
+  says so: create it with [`agent-cli setup`](#creating-the-configuration).
+
+If the installer fails, agent-cli reports its exit status and exits 1. Files may have
+been copied by then; run the command again when the cause is gone.
+
+agent-cli has no option to remove aiprj. The installer of aiprj does that:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/aquaxis/aiprj/main/install.sh
+sh install.sh --uninstall my-project
+```
+
+It lists what it removes and asks. All of `.aiprj/` goes, your instructions and
+project documents included. `.agent-cli/config.toml` and `.claude/settings.json` stay,
+**and with them the automatic approval**: delete or edit them yourself.
 
 ## MCP servers
 
@@ -823,6 +905,10 @@ from the *same* stdin, which is workable but fragile:
   are read afterwards as ordinary prompts and sent to the model.
 - If input ends while an approval is still pending, the call is denied as part
   of shutdown.
+
+All this is about the tools `agent-cli` runs itself. With `claude-cli`, which the
+generated configuration selects, Claude Code runs its own: allow them with
+`permission_mode` or `allowed_tools` in `[provider.claude-cli]`.
 
 Since the number of tool calls is not predictable, prefer `--auto-approve-tools`
 for scripted runs, and restrict what the agent may do up front rather than by

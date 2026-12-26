@@ -64,6 +64,7 @@ use self::prompt::*;
 use self::pump::*;
 use self::raw_loop::*;
 pub(crate) use self::runners::*;
+pub(crate) use self::session::Termination;
 use self::session::*;
 use self::slash::*;
 pub(crate) use self::sub_agent::run_sub_agent;

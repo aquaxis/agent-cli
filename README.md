@@ -7,7 +7,7 @@
 ## Highlights
 
 - Standalone — no tmux required. Just run `agent-cli` (the no-arg form is equivalent to `agent-cli run`).
-- Claude Code-equivalent REPL with built-in tools and thinking, implemented from scratch — the REPL and tools never call out to the `claude` CLI. (Driving that CLI is available separately, as the opt-in `claude-cli` backend below.)
+- Claude Code-equivalent REPL with built-in tools and thinking, implemented from scratch — the REPL and tools never call out to the `claude` CLI. (Driving that CLI is what the separate `claude-cli` backend below does; the generated configuration selects it.)
 - Main agent and sub-agents — on a terminal, the agent you type to gives every prompt to a sub-agent and reports the answer when it is complete. The prompt stays free, several prompts can run at the same time, and tool calls are still approved by you. See [Main agent and sub-agents](#main-agent-and-sub-agents).
 - Nine backends: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`.
 - Multi-agent coordination — separate processes exchange prompts via `/send <peer> <text>` (a report that costs the peer no turn, or an ask that waits for its answer, with `--report` / `--ask`).
@@ -32,6 +32,7 @@
 - Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, `SIGTERM`, or `SIGHUP` (a closed terminal) exits and cleans up the IPC socket and registry metadata automatically, within about a second when nothing runs. Working sub-agents get one second to stop and are then ended.
 - Self-diagnostics with `agent-cli doctor` and a 5-stage smoke test with `agent-cli selftest` (Provider OK / bash tool / IPC / subprocess registration / subprocess AI response).
 - Self-update with `agent-cli update` — rebuilds from source into your install prefix, from `main` by default or from any tag/branch with `--ref`; `--check` reports the latest release without changing anything.
+- Set up [aiprj](https://github.com/aquaxis/aiprj) in a project with `agent-cli --setup-aiprj[=DIR]` — runs the installer of aiprj, and asks before settings of yours are replaced. See [Setting up aiprj](#setting-up-aiprj).
 - MCP client — declare external Model Context Protocol servers in `[[mcp.servers]]`; their tools are discovered at startup (by each sub-agent in the interactive start) over **stdio** (a subprocess) or **http** (Streamable HTTP to a URL) and offered to the agent as `mcp__<server>__<tool>`. Inspect them with `agent-cli mcp list`.
 - Configurable tool-use loop cap via `[runtime] max_tool_iterations` (default 24, max `u32::MAX`) — see "[info] max tool-use iterations reached" below.
 - Ollama `message.thinking` field is decoded as `[thinking]` (shown with piped input) for thinking-capable models such as `glm-5.3-flash:cloud`.
@@ -190,17 +191,22 @@ cargo install --path . --root "$HOME/.local"
 ## Quick start
 
 ```bash
-# 1. Default config is created on first run.
-agent-cli config path
+# 1. Create the default config. An existing one is left as it is.
+agent-cli setup
 # => ~/.config/agent-cli/config.toml
 
-# 2. Set the API key for your backend (Claude example).
-export ANTHROPIC_API_KEY=sk-ant-...
+# 2. The file selects `claude-cli`: agent-cli drives the installed Claude Code and
+#    needs no API key. Install Claude Code and log in once.
+claude                          # log in when asked, then leave with /exit
+agent-cli doctor                # checks that it is found, not that you are logged in
+# For another provider, change `kind` in the file, or use --provider as below.
+agent-cli config edit
 
 # 3. Start the REPL (the no-arg form is equivalent to `agent-cli run`).
 agent-cli                       # uses provider.kind from config
 # or
-agent-cli run --provider claude # override at the command line
+export ANTHROPIC_API_KEY=sk-ant-...
+agent-cli run --provider claude # another one for this start: the Anthropic API
 
 # 4. In another terminal, start a second agent on Ollama.
 agent-cli run --provider ollama --model glm-5.3-flash:cloud --name bob
@@ -219,8 +225,9 @@ No terminal session required — a question can be answered straight from the co
 # Pipe the question in; the answer is printed and the process exits on EOF.
 echo "Explain Rust ownership in three lines" | agent-cli run
 
-# Let the agent use tools while unattended.
-echo "Count the .rs files under src with bash" | agent-cli run --auto-approve-tools
+# Let the agent use tools while unattended. The option is for the tools of agent-cli;
+# Claude Code (claude-cli) follows its own `permission_mode` and `allowed_tools`.
+echo "Count the .rs files under src with bash" | agent-cli run --provider claude --auto-approve-tools
 
 # Or ask an already-running agent and get only the response text back.
 agent-cli ask bob "Summarize the current design risks"
@@ -239,7 +246,7 @@ Config files are TOML. Resolution order:
 
 1 or 2 replaces the others. Without them, 4 is the base and 3 is laid over it key by key.
 
-Explicit paths must exist (no auto-creation). A project-local `.agent-cli/config.toml` in the current directory is picked up automatically when present (never auto-created; only the current directory is checked, not parents). The default path auto-generates a sensible template on first run, and [`example/config.example.toml`](example/config.example.toml) is a fully commented starting point covering every section. Unlike the built-in defaults, it switches on `auto_approve_tools` and the `spawn` tool: tools then run without a question.
+Explicit paths must exist (no auto-creation). A project-local `.agent-cli/config.toml` in the current directory is picked up automatically when present (never auto-created; only the current directory is checked, not parents). The default path auto-generates a sensible template on first run if there is no project-local file either; `agent-cli setup` creates it whenever nothing is there yet. As a fuller starting point, [`example/config.example.toml`](example/config.example.toml) is fully commented and covers every section. Like the generated file, it selects `claude-cli`, which needs the installed Claude Code. Unlike that file, it switches on `auto_approve_tools` and the `spawn` tool: tools then run without a question.
 
 `[provider] kind` selects the active backend; only that backend's `[provider.*]` table needs to be filled in, but you can keep several tables in one file and switch with `kind` (or `--provider`).
 
@@ -392,10 +399,12 @@ See [`doc/config.md`](doc/config.md) for the full reference and [`doc/troublesho
 | `agent-cli doctor` | Sanity-check config / API keys / connectivity / registry / `bash` |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild and replace the binary from `main` (source build via `cargo`), or from `--ref` |
 | `agent-cli selftest [--provider <kind>]` | Smoke test in 5 stages |
+| `agent-cli setup` | Create `~/.config/agent-cli/config.toml` with the defaults if it does not exist |
 | `agent-cli config show` | Print current config |
 | `agent-cli config edit` | Open config in `$EDITOR` |
 | `agent-cli config path` | Print resolved config path |
 | `agent-cli mcp list` | Connect to the configured MCP servers and list their tools |
+| `agent-cli --setup-aiprj[=DIR]` | Set up aiprj in a directory. An option, not a subcommand; see [Setting up aiprj](#setting-up-aiprj) |
 
 REPL commands inside `agent-cli run`:
 
@@ -510,6 +519,27 @@ Without `--ref` the update builds from **`main`** — a bare `agent-cli update` 
 exactly `agent-cli update --ref main`.
 
 See [`doc/usage.md`](doc/usage.md) "Updating".
+
+### Setting up aiprj
+
+[aiprj](https://github.com/aquaxis/aiprj) gives a project rules and commands such
+as `/setup_ai` and `/ai` for AI-assisted development.
+
+```bash
+agent-cli --setup-aiprj            # in the current directory
+agent-cli --setup-aiprj=my-project # in another one; the equals sign is required
+```
+
+- This downloads the installer of aiprj from its `main` branch and runs it. There
+  is no signature check. It needs `curl` and `tar`.
+- It replaces `.agent-cli/config.toml` and `.claude/settings.json`. If one of them
+  exists, agent-cli asks first.
+- **The installed `.agent-cli/config.toml` turns on automatic approval of tool calls
+  and the `spawn` tool in that directory.**
+- It has no `[provider]`: that comes from your own configuration. If you have none
+  yet, create it with `agent-cli setup`.
+
+See [`doc/usage.md`](doc/usage.md) "Setting up aiprj", also for removing it.
 
 ### MCP servers
 

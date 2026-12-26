@@ -222,5 +222,6 @@ means the backend is healthy.
 | `ModelError: Model ... is not supported` (arrives as 401) | The id is not in that endpoint's catalogue — e.g. a `claude-*` model on the Go endpoint | Pick an id from `GET {base_url}/models`. Ignore any "API key invalid" hint on this one; the `detail:` body is authoritative |
 | Connection refused (local) | `opencode serve` not running | Start the server; verify `base_url` / port |
 | `HTTP 401` (cloud) | Key missing/expired | Set/refresh the `api_key_env` variable |
+| Every request fails although the cloud address is in `base_url` | The variable named by `api_key_env` is not set, so the address is taken for a local `opencode serve` (also with `opencode-go`) | Set the variable |
 | Unexpectedly using cloud | `api_key_env` resolves to a value | Unset it (or omit) for local mode |
 | Model not found | `model` not served by your endpoint | Set `model` to one the local server / Zen serves |

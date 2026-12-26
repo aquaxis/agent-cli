@@ -7,7 +7,7 @@ The first commands to try when something goes wrong are `agent-cli doctor` and `
 ### Exiting immediately with `env var ANTHROPIC_API_KEY not set`
 
 - The environment variable specified by `api_key_env` in your config is not set.
-- Run `export ANTHROPIC_API_KEY=...` and try again.
+- Run `export ANTHROPIC_API_KEY=...` and try again. Without a key you can use the installed Claude Code: `kind = "claude-cli"`.
 - If using `direnv`, check that `.envrc` has been `direnv allow`ed.
 
 ### Getting `HTTP 401: ...` responses
@@ -276,6 +276,9 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
   with a non-zero status when it does not.
 - This backend has no `api_key_env`: authentication belongs to Claude Code
   itself, so a missing API key is never the cause here.
+- The configuration that agent-cli generates selects this backend. To use another one,
+  change `kind` with `agent-cli config edit`, or start with `--provider`, for example
+  `agent-cli run --provider claude` for the Anthropic API.
 
 ### The turn ends with `claude-cli: turn timed out`
 
@@ -802,7 +805,16 @@ For detailed troubleshooting, see [`doc/personas.md`](personas.md) section 11 "T
 
 - Every explicit path specified via `--config` or `AGENT_CLI_CONFIG` must exist; it will not be auto-generated.
 - A project-local `./.agent-cli/config.toml` is used only when it already exists; it is never auto-generated (its absence falls through to the default path).
-- The default path (`~/.config/agent-cli/config.toml`) is auto-generated on first run.
+- The default path (`~/.config/agent-cli/config.toml`) is auto-generated on first run, unless a project-local file exists. `agent-cli setup` creates it whenever nothing is there yet.
+
+### ``missing field `provider` ``
+
+- No configuration file in use has a `[provider]` section. Often the current directory has a `.agent-cli/config.toml`, for example from aiprj, and your own `~/.config/agent-cli/config.toml` does not exist: a project-local file keeps it from being generated.
+- Run `agent-cli setup`, which creates it, and set your provider there. If the file exists, `setup` leaves it alone: add the section yourself.
+
+### `... is a link to ..., which cannot be read` (`agent-cli setup`)
+
+- `~/.config/agent-cli/config.toml` is a link that leads nowhere. Create the file it leads to, or remove the link and run `agent-cli setup` again.
 
 ### `provider error (claude): [provider.claude] missing`
 
@@ -852,6 +864,28 @@ For detailed troubleshooting, see [`doc/personas.md`](personas.md) section 11 "T
 ### Updating from a build tree
 
 - The install prefix is derived from the running binary's path (`<prefix>/bin/agent-cli`). If you run `agent-cli` from `target/debug`, the resolved prefix shown in the confirmation may be unexpected — abort and run the installed binary, or pass an explicit prefix by reinstalling with `cargo install --root <prefix>`.
+
+## aiprj Setup Issues (`agent-cli --setup-aiprj`)
+
+### `refusing to set up aiprj without a TTY`
+
+- `.agent-cli/config.toml` or `.claude/settings.json` exists in the directory and would be replaced, and without a terminal nobody can be asked. Nothing was changed. Run the command on a terminal, or move the named files away first.
+
+### `cannot download the aiprj installer from ...`
+
+- The end of the message gives the reason. With `404 Not Found`, `AIPRJ_BRANCH` names a branch that aiprj does not have; unset it to use `main`. Otherwise check the network; `https_proxy` is honoured. Nothing was changed.
+
+### `the aiprj installer failed (exit status: ...)`
+
+- The installer prints its own reason above this line, for example `curl not found` or a failed download. It needs `curl` and `tar`. Some files may have been copied already; run the command again when the cause is gone.
+
+### ``missing field `provider` `` after the setup
+
+- The installed `.agent-cli/config.toml` has no `[provider]`; it is meant to lie over your own `~/.config/agent-cli/config.toml`. Create that one with `agent-cli setup` and set your provider there.
+
+### Tools run without a question in that directory
+
+- The installed `.agent-cli/config.toml` sets `auto_approve_tools = true`. Set it to `false` there, and take `"spawn"` out of `[tools] enabled` if agents are not to create agents. Removing aiprj with its installer leaves this file in place.
 
 ## MCP Issues
 

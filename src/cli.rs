@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -18,12 +19,41 @@ pub struct Cli {
     #[arg(long, global = true, env = "AGENT_CLI_CONFIG", value_delimiter = None, num_args = 1)]
     pub config: Vec<PathBuf>,
 
+    /// Set up aiprj (https://github.com/aquaxis/aiprj) in DIR, or in the
+    /// current directory, and exit. Downloads the installer of aiprj and runs
+    /// it; asks before an existing .agent-cli/config.toml or
+    /// .claude/settings.json is replaced. Needs `curl` and `tar`, and no
+    /// configuration. Not to be combined with a subcommand or startup options.
+    #[arg(
+        long,
+        value_name = "DIR",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ".",
+        conflicts_with = "RunArgs"
+    )]
+    pub setup_aiprj: Option<PathBuf>,
+
     /// REPL startup options (available even when subcommand is omitted).
     #[command(flatten)]
     pub run_args: RunArgs,
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Refuse a subcommand beside `--setup-aiprj`, for which clap has no rule.
+    pub fn checked(self) -> Result<Self, clap::Error> {
+        if self.setup_aiprj.is_some() && self.command.is_some() {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "--setup-aiprj cannot be used with a subcommand; \
+                 to name a directory, write --setup-aiprj=DIR",
+            ));
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -127,6 +157,11 @@ pub enum Command {
         provider: Option<String>,
     },
 
+    /// Write the default configuration to ~/.config/agent-cli/config.toml if
+    /// there is none. An existing file is left as it is. `--config` and
+    /// AGENT_CLI_CONFIG do not change the path.
+    Setup,
+
     /// Configuration operations
     Config {
         #[command(subcommand)]
@@ -195,7 +230,6 @@ pub enum McpAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn cli_leads_help_with_usage_link() {
@@ -236,6 +270,7 @@ mod tests {
             "doctor",
             "update",
             "selftest",
+            "setup",
             "config",
             "ask",
             "mcp",
@@ -296,6 +331,36 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_setup_aiprj() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["agent-cli"], args].concat()).and_then(Cli::checked)
+        };
+        let dir = |args: &[&str]| parse(args).expect("parse --setup-aiprj").setup_aiprj;
+        assert_eq!(dir(&[]), None);
+        assert_eq!(dir(&["--setup-aiprj"]), Some(".".into()));
+        assert_eq!(dir(&["--setup-aiprj=a b"]), Some("a b".into()));
+        assert_eq!(dir(&["--setup-aiprj=-x"]), Some("-x".into()));
+
+        // The configuration is not read, and AGENT_CLI_CONFIG counts as this.
+        assert!(parse(&["--config", "/tmp/x.toml", "--setup-aiprj"]).is_ok());
+
+        for args in [
+            &["--setup-aiprj="][..],
+            &["--setup-aiprj", "some/dir"],
+            &["--setup-aiprj", "list"],
+            &["--setup-aiprj", "run"],
+            &["--setup-aiprj", "setup"],
+            &["--setup-aiprj=x", "one-shot", "hi"],
+            &["run", "--setup-aiprj"],
+            &["--setup-aiprj", "--provider", "ollama"],
+            &["--auto-approve-tools", "--setup-aiprj=x"],
+            &["--setup-aiprj", "--exit-when-idle"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} must be refused");
+        }
+    }
+
+    #[test]
     fn cli_parses_send_subcommand() {
         let cli =
             Cli::try_parse_from(["agent-cli", "send", "alice", "hello world"]).expect("parse send");
@@ -306,6 +371,13 @@ mod tests {
             }
             other => panic!("expected Send, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_setup() {
+        let cli = Cli::try_parse_from(["agent-cli", "setup"]).expect("parse setup");
+        assert!(matches!(cli.command, Some(Command::Setup)));
+        assert!(Cli::try_parse_from(["agent-cli", "setup", "some/dir"]).is_err());
     }
 
     #[test]

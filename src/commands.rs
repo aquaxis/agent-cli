@@ -1,7 +1,9 @@
 //! The subcommands that are not a session of their own.
 
+use std::path::PathBuf;
+
 use crate::ai;
-use crate::config::{Config, ConfigSource};
+use crate::config::{self, Config, ConfigSource};
 use crate::error::{AppError, Result};
 
 mod doctor;
@@ -121,6 +123,43 @@ fn print_provider_error(indent: &str, e: &AppError) {
 pub fn config_show(cfg: &Config) -> Result<()> {
     let s = toml::to_string_pretty(cfg)?;
     println!("{s}");
+    Ok(())
+}
+
+/// Write the user-level configuration file if there is none. `explicit` are the
+/// files of `--config`; they only matter for what `config edit` would open.
+pub fn setup(explicit: &[PathBuf]) -> Result<()> {
+    let path = config::default_path()?;
+    let shown = path.display();
+    let created = config::write_default(&path)
+        .map_err(|e| AppError::config(format!("cannot create {shown}: {e}")))?;
+    if !created {
+        // Only a link can be there and lead nowhere.
+        let there = std::fs::metadata(&path).map_err(|e| {
+            let to = std::fs::read_link(&path).unwrap_or_default();
+            AppError::config(format!(
+                "{shown} is a link to {}, which cannot be read: {e}",
+                to.display()
+            ))
+        })?;
+        if there.is_dir() {
+            return Err(AppError::config(format!("{shown} is a directory")));
+        }
+        println!("{shown} exists already; it was not changed.");
+        return Ok(());
+    }
+    let written = config::load(&ConfigSource {
+        layers: vec![path.clone()],
+        from_explicit: true,
+        absent_base: false,
+    })?;
+    println!("created {shown}");
+    println!("provider: {}", written.provider.kind);
+    if explicit.is_empty() && config::local_path().is_none() {
+        println!("to change it, run `agent-cli config edit`");
+    } else {
+        println!("to change it, edit that file (`agent-cli config edit` opens another one here)");
+    }
     Ok(())
 }
 
