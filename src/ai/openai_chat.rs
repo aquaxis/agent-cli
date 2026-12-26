@@ -4,9 +4,9 @@
 
 use serde_json::{json, Value};
 
-use crate::ai::pairing::paired;
+use crate::ai::pairing::{as_object, paired};
 use crate::ai::stream::FrameOutcome;
-use crate::ai::{length_notice, Message, ProviderEvent};
+use crate::ai::{ended_early, length_notice, stream_error, tool_use, Message, ProviderEvent};
 
 /// Chat-completions message mapping without the reasoning of earlier answers.
 pub(crate) fn to_plain_openai_messages(messages: &[Message]) -> Vec<Value> {
@@ -54,8 +54,9 @@ pub(crate) fn to_openai_messages(messages: &[Message], reasoning: bool) -> Vec<V
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                // OpenAI requires `arguments` as a JSON string.
-                                "arguments": tc.arguments.to_string(),
+                                // OpenAI requires `arguments` as a JSON string, and
+                                // servers want an object in it.
+                                "arguments": as_object(&tc.arguments).to_string(),
                             }
                         })
                     });
@@ -106,6 +107,8 @@ pub(crate) struct OpenAiParseState {
     refusal: String,
     /// The end of the answer has been reported; some servers repeat it.
     ended: bool,
+    /// A finish reason has arrived.
+    finished: bool,
 }
 
 impl OpenAiParseState {
@@ -201,19 +204,32 @@ impl OpenAiParseState {
     fn flush(&mut self) -> impl Iterator<Item = ProviderEvent> {
         let mut calls = std::mem::take(&mut self.calls);
         calls.sort_by_key(|c| c.index);
-        calls
-            .into_iter()
-            .filter(|c| !c.name.is_empty())
-            .map(|c| ProviderEvent::ToolUse {
-                id: if c.id.is_empty() {
-                    format!("call_{}", ulid::Ulid::new())
-                } else {
-                    c.id
-                },
-                name: c.name,
-                args: serde_json::from_str(&c.arguments)
-                    .unwrap_or(Value::Object(Default::default())),
-            })
+        calls.into_iter().filter(|c| !c.name.is_empty()).map(|c| {
+            let id = if c.id.is_empty() {
+                format!("call_{}", ulid::Ulid::new())
+            } else {
+                c.id
+            };
+            tool_use(id, c.name, &c.arguments)
+        })
+    }
+
+    /// The body has ended without `[DONE]`. Without a finish reason either, the
+    /// calls may be incomplete, and none may run.
+    pub(crate) fn body_ended(&mut self) -> FrameOutcome {
+        let mut events: Vec<_> = self.flush().collect();
+        if !self.finished && !events.is_empty() {
+            let names = events.iter().filter_map(|e| match e {
+                ProviderEvent::ToolUse { name, .. }
+                | ProviderEvent::UnreadableCall { name, .. } => Some(name.as_str()),
+                _ => None,
+            });
+            events = vec![ended_early(self.kind, &names.collect::<Vec<_>>())];
+        }
+        FrameOutcome {
+            events,
+            done: self.finished,
+        }
     }
 }
 
@@ -243,6 +259,11 @@ pub(crate) fn handle_openai_frame(
             }
         }
     };
+    // The service gave up. Nothing after it counts, and no call runs.
+    if let Some(error) = stream_error(state.kind, &v) {
+        events.push(error);
+        return FrameOutcome { events, done: true };
+    }
     let choice = v
         .get("choices")
         .and_then(|c| c.get(0))
@@ -274,6 +295,7 @@ pub(crate) fn handle_openai_frame(
         }
     }
     if let Some(reason) = choice.get("finish_reason").and_then(|s| s.as_str()) {
+        state.finished |= !reason.is_empty();
         if !state.ended {
             events.extend(state.refused(reason));
         }

@@ -144,6 +144,15 @@ fn calls(events: &[ProviderEvent]) -> Vec<(String, String, Value)> {
     calls.collect()
 }
 
+/// The ids of the calls whose arguments are not JSON.
+fn unreadable(events: &[ProviderEvent]) -> Vec<&str> {
+    let ids = events.iter().filter_map(|e| match e {
+        ProviderEvent::UnreadableCall { id, .. } => Some(id.as_str()),
+        _ => None,
+    });
+    ids.collect()
+}
+
 fn user(content: &str) -> Message {
     Message::User {
         content: content.into(),
@@ -322,6 +331,168 @@ async fn a_call_without_arguments_runs_when_the_answer_is_complete() {
 }
 
 #[tokio::test]
+async fn an_error_in_the_middle_of_a_stream_is_reported_and_no_call_runs() {
+    let call = || piece(0, Some(("t1", "bash")), "{\"command\":\"ls\"}");
+    for (kind, extra) in CHAT {
+        for (error, shown) in [
+            (json!({"message": "overloaded", "code": 503}), "overloaded"),
+            (json!("overloaded"), "overloaded"),
+            (json!({"code": 503}), "{\"code\":503}"),
+        ] {
+            for rest in [vec![], vec![finish("tool_calls"), json!(DONE)]] {
+                let failure = json!({ "error": error });
+                let frames = [vec![says("so far"), call(), failure], rest].concat();
+                let stub = Stub::new(vec![sse(&frames)]);
+                let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+                assert_eq!(text(&events), "so far");
+                assert_eq!(
+                    errors(&events),
+                    [format!("[provider.{kind}] error: {shown}")]
+                );
+                assert!(calls(&events).is_empty(), "{kind}: {events:?}");
+            }
+        }
+        // Some services send the field with every event.
+        for nothing in [Value::Null, json!(false), json!(""), json!({}), json!([])] {
+            let mut fine = says("fine");
+            fine["error"] = nothing;
+            let stub = Stub::new(vec![sse(&[fine, finish("stop"), json!(DONE)])]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!((text(&events).as_str(), errors(&events).len()), ("fine", 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_error_in_the_middle_of_a_stream_is_reported_ollama() {
+    let call = json!({"function": {"name": "bash", "arguments": {"command": "ls"}}});
+    let answer = json!({"message": {"content": "so far", "tool_calls": [call]}, "error": ""});
+    let failure = json!({"error": "model runner has unexpectedly stopped"});
+    let end = json!({"message": {"content": "more"}, "done": true});
+    let body = format!("{answer}\n{failure}\n{end}\n");
+    let stub = Stub::new(vec![(200, JSON, body)]);
+    let events = ask(&*provider("ollama", &stub.url, ""), &[user("go")]).await;
+    assert_eq!(text(&events), "so far");
+    assert_eq!(
+        errors(&events),
+        ["[provider.ollama] error: model runner has unexpectedly stopped"]
+    );
+}
+
+/// A summary of the history is used only then.
+#[tokio::test]
+async fn only_a_complete_answer_ends_with_done() {
+    let done = |events: &[ProviderEvent]| matches!(events.last(), Some(ProviderEvent::Done));
+    for (kind, extra) in CHAT {
+        for (frames, complete) in [
+            (vec![says("a")], false),
+            (vec![says("a"), finish("stop")], true),
+            (vec![says("a"), json!(DONE)], true),
+        ] {
+            let stub = Stub::new(vec![sse(&frames)]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!(done(&events), complete, "{kind}: {events:?}");
+        }
+    }
+    for (kind, extra) in ANTHROPIC {
+        let whole = message(&[text_block("a")], "end_turn");
+        let mut half = whole.clone();
+        half.2.truncate(half.2.find("message_delta").unwrap() - 30);
+        for (reply, complete) in [(whole, true), (half, false)] {
+            let stub = Stub::new(vec![reply]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!(done(&events), complete, "{kind}: {events:?}");
+        }
+    }
+    for complete in [true, false] {
+        let line = json!({"message": {"content": "a"}, "done": complete});
+        let stub = Stub::new(vec![(200, JSON, format!("{line}\n"))]);
+        let events = ask(&*provider("ollama", &stub.url, ""), &[user("go")]).await;
+        assert_eq!(done(&events), complete, "{events:?}");
+    }
+}
+
+/// The service would refuse the whole request because of it.
+#[tokio::test]
+async fn arguments_that_are_no_object_go_back_as_an_empty_one() {
+    for (kind, extra) in CHAT {
+        for arguments in [json!(["ls"]), json!("ls"), json!(1)] {
+            let mut calls = called("", &["t1"]);
+            if let Message::Assistant { tool_calls, .. } = &mut calls {
+                tool_calls[0].arguments = arguments;
+            }
+            let stub = Stub::new(vec![sse(&[says("a"), json!(DONE)])]);
+            let messages = [user("go"), calls, result("t1")];
+            ask(&*provider(kind, &stub.url, extra), &messages).await;
+            let sent = &stub.body(0)["messages"][1]["tool_calls"][0]["function"];
+            assert_eq!(sent["arguments"], "{}", "{kind}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_with_unreadable_arguments_does_not_arrive_as_one_to_run() {
+    for (kind, extra) in CHAT {
+        for reason in ["tool_calls", "stop"] {
+            let stub = Stub::new(vec![sse(&[
+                piece(0, Some(("t1", "bash")), "{\"command\":\"rm"),
+                piece(1, Some(("t2", "bash")), "{\"command\":\"ls\"}"),
+                finish(reason),
+                json!(DONE),
+            ])]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            let ids: Vec<_> = calls(&events).into_iter().map(|c| c.0).collect();
+            assert_eq!(ids, ["t2"], "{kind}");
+            assert_eq!(unreadable(&events), ["t1"], "{kind}");
+        }
+    }
+    for (kind, extra) in ANTHROPIC {
+        let blocks = [
+            tool_block("t1", "{\"command\":\"rm"),
+            tool_block("t2", "{\"command\":\"ls\"}"),
+            tool_block("t3", "{\"command\":"),
+        ];
+        let stub = Stub::new(vec![message(&blocks, "tool_use")]);
+        let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+        let ids: Vec<_> = calls(&events).into_iter().map(|c| c.0).collect();
+        assert_eq!(ids, ["t2"], "{kind}");
+        assert_eq!(unreadable(&events), ["t1", "t3"], "{kind}");
+    }
+}
+
+/// A body that ends without `[DONE]`: only a finish reason shows that the calls
+/// are complete.
+#[tokio::test]
+async fn calls_of_a_stream_that_ends_early_are_reported_and_not_run() {
+    let call = || piece(0, Some(("t1", "bash")), "{\"command\":\"ls\"}");
+    for (kind, extra) in CHAT {
+        let stub = Stub::new(vec![
+            sse(&[says("so far"), call()]),
+            sse(&[call(), finish("stop")]),
+            sse(&[says("so far")]),
+        ]);
+        let p = provider(kind, &stub.url, extra);
+        let events = ask(&*p, &[user("go")]).await;
+        assert_eq!(text(&events), "so far");
+        assert!(calls(&events).is_empty(), "{kind}: {events:?}");
+        assert_eq!(
+            errors(&events),
+            [format!(
+                "[provider.{kind}] the stream ended before the answer was complete; \
+                 not run: bash"
+            )]
+        );
+
+        let events = ask(&*p, &[user("go")]).await;
+        assert_eq!(calls(&events).len(), 1, "{kind}: {events:?}");
+        assert!(errors(&events).is_empty());
+
+        let events = ask(&*p, &[user("go")]).await;
+        assert!(errors(&events).is_empty(), "{kind}: {events:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_answer_that_ends_with_length_is_reported_ollama() {
     for (reason, notices) in [("length", 1), ("stop", 0)] {
         let answer = json!({"message": {"content": "so far"}, "done": false});
@@ -330,6 +501,26 @@ async fn an_answer_that_ends_with_length_is_reported_ollama() {
         let events = ask(&*provider("ollama", &stub.url, ""), &[user("go")]).await;
         assert_eq!(text(&events), "so far");
         assert_eq!(cut_off(&events).len(), notices, "{events:?}");
+    }
+}
+
+/// The last line or frame counts without the line break behind it.
+#[tokio::test]
+async fn an_answer_whose_last_line_is_not_ended_is_read_to_its_end() {
+    let answer = json!({"message": {"content": "so "}, "done": false});
+    let end = json!({"message": {"content": "far"}, "done": true, "done_reason": "length"});
+    let stub = Stub::new(vec![(200, JSON, format!("{answer}\n{end}"))]);
+    let events = ask(&*provider("ollama", &stub.url, ""), &[user("go")]).await;
+    assert_eq!(text(&events), "so far");
+    assert_eq!(cut_off(&events).len(), 1);
+
+    for (kind, extra) in CHAT {
+        for line_break in ["", "\n"] {
+            let body = format!("data: {}\n\ndata: {}{line_break}", says("so "), says("far"));
+            let stub = Stub::new(vec![(200, SSE, body)]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!(text(&events), "so far", "{kind}");
+        }
     }
 }
 
@@ -645,6 +836,47 @@ async fn a_refused_answer_is_an_error_and_its_half_call_does_not_arrive() {
                 assert!(calls(&events).is_empty(), "{events:?}");
             }
         }
+    }
+}
+
+/// The body ends without `message_stop`: only a stop reason shows that the
+/// answer is complete.
+#[tokio::test]
+async fn calls_of_a_stream_that_ends_early_are_reported_and_not_run_claude() {
+    let whole = || tool_block("t1", "{\"command\":\"ls\"}");
+    let half = || tool_block("t2", "{\"command\":\"rm");
+    let stop = json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}});
+    for (kind, extra) in ANTHROPIC {
+        for (blocks, names) in [
+            (vec![text_block("so far"), whole()], "bash"),
+            (vec![whole(), half()], "bash, bash"),
+            (vec![half()], "bash"),
+        ] {
+            let stub = Stub::new(vec![sse(&blocks.concat())]);
+            let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+            assert_eq!(
+                errors(&events),
+                [format!(
+                    "[provider.{kind}] the stream ended before the answer was complete; \
+                     not run: {names}"
+                )]
+            );
+        }
+        let failure = json!({"type": "error", "error": {"message": "overloaded"}});
+        let stub = Stub::new(vec![sse(&[whole(), half(), vec![failure]].concat())]);
+        let events = ask(&*provider(kind, &stub.url, extra), &[user("go")]).await;
+        assert_eq!(errors(&events), ["overloaded"]);
+
+        let complete = [whole(), vec![stop.clone()]].concat();
+        let stub = Stub::new(vec![sse(&complete), sse(&text_block("so far"))]);
+        let p = provider(kind, &stub.url, extra);
+        let events = ask(&*p, &[user("go")]).await;
+        assert_eq!((calls(&events).len(), errors(&events).len()), (1, 0));
+        let events = ask(&*p, &[user("go")]).await;
+        assert_eq!(
+            (text(&events).as_str(), errors(&events).len()),
+            ("so far", 0)
+        );
     }
 }
 

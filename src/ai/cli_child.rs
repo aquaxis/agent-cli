@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -24,6 +24,7 @@ use tokio::time::Instant;
 
 use crate::ai::HostedResult;
 use crate::error::{AppError, Result};
+use crate::shell::next_line;
 
 /// Lines of a child's stderr retained for error messages.
 const STDERR_TAIL_LINES: usize = 20;
@@ -105,7 +106,17 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// The output of a child, line by line.
-pub(crate) type StdoutLines = Lines<BufReader<ChildStdout>>;
+pub(crate) struct StdoutLines {
+    stdout: BufReader<ChildStdout>,
+    begun: Vec<u8>,
+}
+
+impl StdoutLines {
+    /// Dropping this future loses nothing.
+    pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        next_line(&mut self.stdout, &mut self.begun).await
+    }
+}
 
 /// Start `cmd` with its three standard streams piped. `what` names it in the
 /// error.
@@ -136,7 +147,10 @@ pub(crate) fn take_stdout(child: &mut Child, provider: &'static str) -> Result<S
         .stdout
         .take()
         .ok_or_else(|| AppError::provider(provider, "child stdout unavailable"))?;
-    Ok(BufReader::new(stdout).lines())
+    Ok(StdoutLines {
+        stdout: BufReader::new(stdout),
+        begun: Vec::new(),
+    })
 }
 
 /// Hand every line of the child's stderr to `each`, in a task of its own, until
@@ -148,8 +162,8 @@ pub(crate) fn drain_stderr(
 ) -> Option<JoinHandle<()>> {
     let stderr = child.stderr.take()?;
     Some(tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let (mut stderr, mut begun) = (BufReader::new(stderr), Vec::new());
+        while let Ok(Some(line)) = next_line(&mut stderr, &mut begun).await {
             if !each(line) {
                 break;
             }
@@ -231,5 +245,44 @@ impl TurnClock {
     /// Ends when the time is up.
     pub(crate) async fn expired(&self) {
         tokio::time::sleep_until(self.deadline()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child that gets nothing but its output read.
+    fn child(script: &str) -> Child {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        spawn_piped(cmd, "test", "sh").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_output() {
+        let mut child = child("printf 'a\\n\\377b\\nc\\n'; printf 'a\\n\\377b\\nc\\n' >&2");
+        let (tx, mut errors) = tokio::sync::mpsc::unbounded_channel();
+        drain_stderr(&mut child, move |line| tx.send(line).is_ok()).unwrap();
+        let mut stdout = take_stdout(&mut child, "test").unwrap();
+        for expected in ["a", "\u{fffd}b", "c"] {
+            assert_eq!(errors.recv().await.as_deref(), Some(expected));
+            let line = stdout.next_line().await.unwrap();
+            assert_eq!(line.as_deref(), Some(expected));
+        }
+        assert_eq!(errors.recv().await, None);
+        assert_eq!(stdout.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_was_read_in_part_is_not_lost() {
+        let mut child = child("printf half; read -r go; echo ' and half'");
+        let mut stdout = take_stdout(&mut child, "test").unwrap();
+        let limit = Duration::from_millis(300);
+        let read = tokio::time::timeout(limit, stdout.next_line()).await;
+        assert!(read.is_err(), "the line has not ended");
+        drop(child.stdin.take());
+        let line = stdout.next_line().await.unwrap();
+        assert_eq!(line.as_deref(), Some("half and half"));
     }
 }

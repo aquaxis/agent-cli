@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 
@@ -311,8 +311,9 @@ async fn run_command(
         }
     };
 
-    let mut out = BufReader::new(child.stdout.take().expect("piped")).lines();
-    let mut err = BufReader::new(child.stderr.take().expect("piped")).lines();
+    let mut out = BufReader::new(child.stdout.take().expect("piped"));
+    let mut err = BufReader::new(child.stderr.take().expect("piped"));
+    let (mut out_begun, mut err_begun) = (Vec::new(), Vec::new());
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut out_done = false;
@@ -335,11 +336,11 @@ async fn run_command(
                 terminate(&mut child).await;
                 break ShellStatus::TimedOut { after_ms: timeout.as_millis() as u64 };
             }
-            line = out.next_line(), if !out_done => match line {
+            line = next_line(&mut out, &mut out_begun), if !out_done => match line {
                 Ok(Some(l)) => { if tx.send(ShellLine::Out(l)).await.is_err() { break ShellStatus::Cancelled; } }
                 _ => out_done = true,
             },
-            line = err.next_line(), if !err_done => match line {
+            line = next_line(&mut err, &mut err_begun), if !err_done => match line {
                 Ok(Some(l)) => { if tx.send(ShellLine::Err(l)).await.is_err() { break ShellStatus::Cancelled; } }
                 _ => err_done = true,
             },
@@ -354,6 +355,25 @@ async fn run_command(
         }
     };
     let _ = tx.send(ShellLine::End(status)).await;
+}
+
+/// The next line, without its end, or `None` after the last one. What is not
+/// UTF-8 in it is replaced. `begun` keeps the part that was read when this
+/// future is dropped.
+pub(crate) async fn next_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    begun: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    reader.read_until(b'\n', begun).await?;
+    if begun.is_empty() {
+        return Ok(None);
+    }
+    let line = std::mem::take(begun);
+    let line = match line.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => &line,
+    };
+    Ok(Some(String::from_utf8_lossy(line).into_owned()))
 }
 
 /// Give the command its own process group, so that ending it can signal the
@@ -428,6 +448,7 @@ async fn terminate(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn a_leading_bang_is_a_shell_command() {
@@ -593,6 +614,30 @@ mod tests {
         assert_eq!(out.command, "echo one; echo two 1>&2; exit 3");
         assert!(out.output.contains("one") && out.output.contains("two"));
         assert!(!out.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_output() {
+        let command = "printf 'a\\n\\377b\\r\\n\\nc'";
+        for redirect in ["", " 1>&2"] {
+            let mut run = ShellRun::spawn(&format!("{command}{redirect}"), &cfg(5_000, 64));
+            let (lines, status) = drain(&mut run).await;
+            assert_eq!(lines, ["a", "\u{fffd}b", "", "c"]);
+            assert_eq!(status, ShellStatus::Exited(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_that_was_read_in_part_is_not_lost() {
+        let (mut command, output) = tokio::io::duplex(64);
+        let (mut reader, mut begun) = (BufReader::new(output), Vec::new());
+        command.write_all(b"half").await.unwrap();
+        let read = next_line(&mut reader, &mut begun);
+        let read = tokio::time::timeout(Duration::from_millis(50), read).await;
+        assert!(read.is_err(), "the line has not ended");
+        command.write_all(b" and half\n").await.unwrap();
+        let line = next_line(&mut reader, &mut begun).await.unwrap();
+        assert_eq!(line.as_deref(), Some("half and half"));
     }
 
     #[tokio::test]

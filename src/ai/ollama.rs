@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use crate::ai::pairing::{as_object, paired};
 use crate::ai::tool_bridge::to_ollama_tools;
 use crate::ai::{
-    http_error, length_notice, Capabilities, EventStream, Message, Provider, ProviderContext,
-    ProviderEvent, ToolCall, ToolSpec,
+    http_error, length_notice, stream_error, Capabilities, EventStream, Message, Provider,
+    ProviderContext, ProviderEvent, ToolCall, ToolSpec,
 };
 use crate::config::{Config, ConfigSource};
 use crate::error::{AppError, Result};
@@ -296,7 +296,11 @@ impl Provider for OllamaProvider {
                     }
                 }
             }
-            yield ProviderEvent::Done;
+            // The last line may lack its newline.
+            let outcome = parse_ndjson_line(&buffer);
+            for ev in outcome.events {
+                yield ev;
+            }
         };
         Ok(Box::pin(stream))
     }
@@ -325,6 +329,13 @@ pub(crate) fn parse_ndjson_line(line: &str) -> OllamaLineOutcome {
             }
         }
     };
+    // The service gave up. Nothing after it counts, and no call runs.
+    if let Some(error) = stream_error("ollama", &v) {
+        return OllamaLineOutcome {
+            events: vec![error],
+            done: true,
+        };
+    }
     let mut events = Vec::new();
     if let Some(msg) = v.get("message") {
         // Emission order is Thinking -> Text -> ToolUse (consistent with Anthropic spec).

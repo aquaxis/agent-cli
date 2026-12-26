@@ -150,6 +150,13 @@ half is not run; complete ones run, and the turn goes on. An answer that the
 service refuses or withholds is an error (`refusal:` or `content_filter:`), and none
 of its tool calls run.
 
+A tool call whose arguments are not valid JSON is not run. The model gets an error
+as its result and can call again. If the stream ends before the service says that the
+answer is complete, its tool calls may be incomplete. None is run, and the prompt
+fails with
+`[provider.opencode] the stream ended before the answer was complete`. An error that
+the service reports in the middle of an answer fails the prompt as well.
+
 With `api = "anthropic"` a configured `temperature` is not sent to Claude 4.7 and
 later, which refuse it; a warning in the log output says so.
 

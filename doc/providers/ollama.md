@@ -52,6 +52,10 @@ When a thinking-capable model like `glm-5.3-flash:cloud` returns the `message.th
 
 If thinking output is noisy, set `[ui] show_thinking = "hidden"`. See [`doc/config.md`](../config.md) §8 "UI Display Mode" for details. The interactive start shows no thinking, whatever the setting.
 
+## Errors in the Middle of an Answer
+
+If the server reports an error after the answer has begun, the prompt fails with `[provider.ollama] error: ...`, and none of the tool calls of that answer runs. What has arrived of the text stays visible.
+
 ## Verification
 
 ```bash

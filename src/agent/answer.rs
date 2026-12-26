@@ -1,6 +1,6 @@
 //! Reading one answer of the provider, and running the hosted calls in it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use futures::stream::StreamExt;
 use serde_json::Value;
@@ -30,6 +30,8 @@ pub(super) struct Answer {
     pub(super) reasoning: String,
     /// The calls that are left to the agent.
     pub(super) tools: Vec<(String, String, Value)>,
+    /// The result of those that cannot be run, by their place in `tools`.
+    pub(super) unreadable: HashMap<usize, String>,
     /// The first one is the cause; what follows it is a consequence.
     pub(super) error: Option<String>,
     /// Why the answer is not complete although nothing failed.
@@ -161,17 +163,19 @@ impl Answer {
                 let _ = scope.event_tx.send(AgentEvent::Text { delta }).await;
             }
             ProviderEvent::ToolUse { id, name, args } => {
-                self.tools.push((id, name, args));
+                self.tools.push((id, name, or_empty(args)));
+            }
+            ProviderEvent::UnreadableCall { id, name, error } => {
+                let why = format!("arguments are not valid JSON: {error}; the tool was not run");
+                self.unreadable.insert(self.tools.len(), why);
+                // An object, because every backend can send that back.
+                self.tools.push((id, name, serde_json::json!({})));
             }
             ProviderEvent::HostedCall { name, args, reply } => {
                 self.waiting.push_back(HostedCall {
                     id: format!("hosted-{}", ulid::Ulid::new()),
                     name,
-                    args: if args.is_null() {
-                        serde_json::json!({})
-                    } else {
-                        args
-                    },
+                    args: or_empty(args),
                     reply,
                     text: std::mem::take(&mut self.text),
                     reasoning: std::mem::take(&mut self.reasoning),
@@ -188,5 +192,14 @@ impl Answer {
             ProviderEvent::Done => return true,
         }
         false
+    }
+}
+
+/// `null` is how some models call a tool without arguments.
+fn or_empty(args: Value) -> Value {
+    if args.is_null() {
+        serde_json::json!({})
+    } else {
+        args
     }
 }

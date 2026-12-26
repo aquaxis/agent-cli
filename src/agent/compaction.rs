@@ -11,7 +11,9 @@ impl Agent {
     /// estimated context exceeds `max_context_tokens`, summarize the old span
     /// via the LLM into one system message; if still over budget, drop the
     /// oldest old-span messages. Best-effort: any summarization failure
-    /// degrades to drop-only and never fails the turn. The leading
+    /// degrades to drop-only and never fails the turn. A summary that was cut
+    /// off counts as failed: it would replace the whole span, also the part it
+    /// did not get to, while dropping takes only the oldest messages. The leading
     /// system/persona prefix and the most recent `keep_recent_turns` are
     /// always preserved verbatim.
     ///
@@ -45,14 +47,31 @@ impl Agent {
 
         let summarize = async {
             let mut summary = String::new();
+            let mut failure = None;
+            let mut complete = false;
             if let Ok(mut stream) = self.provider.complete_stream(&summ_msgs, &[]).await {
                 while let Some(ev) = stream.next().await {
                     match ev {
                         ProviderEvent::Text { delta } => summary.push_str(&delta),
-                        ProviderEvent::Done | ProviderEvent::Error { .. } => break,
+                        ProviderEvent::CutOff { message } => failure = Some(message),
+                        ProviderEvent::Error { message } => {
+                            failure = Some(message);
+                            break;
+                        }
+                        ProviderEvent::Done => {
+                            complete = true;
+                            break;
+                        }
                         _ => {}
                     }
                 }
+                if !complete {
+                    failure.get_or_insert("the stream ended early".to_string());
+                }
+            }
+            if let Some(why) = failure {
+                tracing::warn!("the summary of the history is not used: {why}");
+                summary.clear();
             }
             summary
         };

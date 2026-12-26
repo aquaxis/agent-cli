@@ -38,6 +38,10 @@ pub enum IpcMessage {
         /// How the turn ended. Absent from an agent older than the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<TurnOutcome>,
+        /// Notices about answers that were cut off while the turn went on.
+        /// Not in `text`; an agent older than the field sends none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cut_off: Vec<String>,
     },
     /// Acknowledgment of successful receipt.
     Ack {
@@ -115,6 +119,15 @@ pub fn reply_result(
         None | Some(TurnOutcome::Answered) => Ok(text),
         Some(TurnOutcome::Failed { .. } | TurnOutcome::Cancelled) => Err(text),
     }
+}
+
+/// A reply for a reader that gets a single text: the notices stand before it.
+pub fn with_notices(cut_off: &[String], text: String) -> String {
+    if cut_off.is_empty() {
+        return text;
+    }
+    let notices: String = cut_off.iter().map(|n| format!("warning: {n}\n")).collect();
+    format!("{notices}reply:\n{text}")
 }
 
 #[cfg(test)]
@@ -199,6 +212,7 @@ mod tests {
                     from: id.clone(),
                     text: "r".into(),
                     outcome: None,
+                    cut_off: Vec::new(),
                 },
                 r#"{"kind":"prompt_reply","from":"agent-01ABC","text":"r"}"#,
             ),
@@ -233,6 +247,7 @@ mod tests {
             from: AgentId::new(),
             text: "response text".into(),
             outcome: None,
+            cut_off: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(
@@ -249,6 +264,7 @@ mod tests {
             outcome: Some(TurnOutcome::Failed {
                 message: "no key".into(),
             }),
+            cut_off: vec!["at the limit".into()],
         };
         let json = serde_json::to_string(&msg).unwrap();
         let deserialized: IpcMessage = serde_json::from_str(&json).unwrap();
@@ -257,8 +273,10 @@ mod tests {
                 from,
                 text,
                 outcome,
+                cut_off,
             } => {
                 assert_eq!(text, "roundtrip text");
+                assert_eq!(cut_off, ["at the limit"]);
                 assert_eq!(
                     outcome,
                     Some(TurnOutcome::Failed {
@@ -278,8 +296,14 @@ mod tests {
     fn a_reply_without_an_outcome_is_an_answer() {
         let old = r#"{"kind":"prompt_reply","from":"agent-01ABC","text":"r"}"#;
         match serde_json::from_str::<IpcMessage>(old).unwrap() {
-            IpcMessage::PromptReply { text, outcome, .. } => {
+            IpcMessage::PromptReply {
+                text,
+                outcome,
+                cut_off,
+                ..
+            } => {
                 assert_eq!(outcome, None);
+                assert!(cut_off.is_empty());
                 assert_eq!(reply_result(text, outcome), Ok("r".to_string()));
             }
             other => panic!("expected PromptReply, got {other:?}"),

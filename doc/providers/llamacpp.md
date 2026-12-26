@@ -88,6 +88,9 @@ Any OpenAI-compatible chat model that runs on llama.cpp (e.g. `llama3`, `qwen2.5
 - Even with the same OpenAI-compatible API, different servers may have slight differences in `tool_calls` format or role representation. If tools don't work, try setting `[tools] enabled` to empty and verify text-only responses first.
 - Tool calling requires `--jinja` at server startup to work correctly.
 - An answer that ends with the finish reason `length` (output limit, or the context window is full) is reported as `[provider.llama.cpp] length: the answer was cut off …`. The prompt then counts as failed, and `one-shot` exits 1. A tool call cut in half is not run; complete ones run, and the turn goes on.
+- If the stream ends without a finish reason and without `[DONE]`, its tool calls may be incomplete. None is run, and the prompt fails with `[provider.llama.cpp] the stream ended before the answer was complete`.
+- An error that the service reports in the middle of an answer fails the prompt with `[provider.llama.cpp] error: …`, and none of its tool calls run.
+- A tool call whose arguments are not valid JSON is not run. The model gets an error as its result and can call again.
 
 ## Troubleshooting
 

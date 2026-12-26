@@ -6322,15 +6322,16 @@ fn only_backends_whose_requests_stand_alone_can_move() {
         ("codex", "", true),
         ("claude", "", true),
         ("opencode", "", true),
-        ("claude-cli", "keyless", false),
-        ("codex-cli", "keyless", false),
+        ("claude-cli", "program", false),
+        ("codex-cli", "program", false),
         // No key means a local server, which runs the loop itself.
         ("opencode", "keyless", false),
     ] {
-        let key = if more == "keyless" {
-            ""
-        } else {
-            "api_key_env = \"AGENT_CLI_TEST_BG_KEY\"\n"
+        let key = match more {
+            "keyless" => "",
+            // Only looked up, never started.
+            "program" => "bin = \"sh\"\n",
+            _ => "api_key_env = \"AGENT_CLI_TEST_BG_KEY\"\n",
         };
         let toml = format!(
             "[provider]\nkind = \"{}\"\n[provider.{kind}]\nmodel = \"m\"\n{key}",

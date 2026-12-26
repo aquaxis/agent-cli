@@ -295,7 +295,9 @@ way a persona list cannot. See
   `monitor`, `spawn` if it is enabled, and those of your MCP servers
 - For a dispatcher role that "only delegates to peers", use `allowed_tools: [send_to]` only
 - To keep a tool but narrow what it may do — `bash` for `git` and nothing else —
-  use `[permissions]` rather than removing the tool outright
+  use `[permissions]` rather than removing the tool outright. The rules guard
+  against mistakes; for what they do not cover see
+  [`doc/config.md` §12.6](config.md#126-a-guardrail-not-a-sandbox)
 - For any persona with `auto_approve_tools=false` (the default), each tool execution requires y/N approval from the REPL input loop (see `doc/tools.md`)
 - A `[permissions] deny` is refused even when approval is skipped, which is what
   makes it the gate that works for a headless `agent-cli serve` agent

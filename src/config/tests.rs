@@ -101,7 +101,7 @@ fn the_default_chain_starts_at_the_user_file() {
     // rather than replacing it.
     let src = resolve_path(&[]).unwrap();
     assert!(!src.from_explicit);
-    assert_eq!(src.chain().first(), Some(&default_path().unwrap()));
+    assert_eq!(src.layers.first(), Some(&default_path().unwrap()));
     assert!(!src.chain().is_empty());
 }
 

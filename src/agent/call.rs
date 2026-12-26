@@ -78,15 +78,12 @@ impl Agent {
             Some(&format!("tool {name}")),
         )
         .await;
-        let _ = scope
-            .event_tx
-            .send(AgentEvent::ToolCall {
-                name: name.to_string(),
-                args: args.clone(),
-            })
-            .await;
-        if let Some(l) = scope.log {
-            l.write(LogEvent::ToolCall { name, args }).await.ok();
+        announce(scope, name, args).await;
+
+        // A tool may read a list by position, and the rules look for names.
+        if !args.is_object() {
+            let output = ToolOutput::err("arguments are not a JSON object; the tool was not run");
+            return finish_call(scope, name, output).await;
         }
 
         // `[permissions]` decides before approval does. A `deny` is
@@ -95,7 +92,7 @@ impl Agent {
         // not a deny. An `allow` skips the prompt; `Ask` — which is
         // what an unconfigured section always returns — falls through
         // to exactly the approval flow that was here before.
-        let skip_approval = match self.permissions.decide(name, args) {
+        let skip_approval = match self.permissions.decide_call(&self.registry_dir, name, args) {
             crate::permissions::Decision::Deny(rule) => {
                 let output = ToolOutput::err(format!("denied by permission rule: {}", rule.raw));
                 return finish_call(scope, name, output).await;
@@ -156,6 +153,31 @@ impl Agent {
         crate::shell::commands_ended().await;
         given_up
     }
+}
+
+/// Show and log a tool call.
+async fn announce(scope: &CallScope<'_>, name: &str, args: &Value) {
+    let _ = scope
+        .event_tx
+        .send(AgentEvent::ToolCall {
+            name: name.to_string(),
+            args: args.clone(),
+        })
+        .await;
+    if let Some(l) = scope.log {
+        l.write(LogEvent::ToolCall { name, args }).await.ok();
+    }
+}
+
+/// The whole of a call that cannot be run: it gets `why` as its result.
+pub(super) async fn refuse_call(
+    scope: &CallScope<'_>,
+    name: &str,
+    args: &Value,
+    why: &str,
+) -> CallEnd {
+    announce(scope, name, args).await;
+    finish_call(scope, name, ToolOutput::err(why)).await
 }
 
 /// Log and show the result of a tool call.

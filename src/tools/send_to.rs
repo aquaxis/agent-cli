@@ -382,9 +382,12 @@ async fn ask_peer_once(
     drop(reply_server);
 
     match result {
-        Ok(Some(IpcMessage::PromptReply { text, outcome, .. })) => {
-            crate::ipc::reply_result(text, outcome)
-        }
+        Ok(Some(IpcMessage::PromptReply {
+            text,
+            outcome,
+            cut_off,
+            ..
+        })) => crate::ipc::reply_result(crate::ipc::with_notices(&cut_off, text), outcome),
         Ok(Some(other)) => Err(format!("unexpected reply: {other:?}")),
         Err(_) | Ok(None) => {
             let why = match result {
@@ -478,6 +481,7 @@ mod tests {
         name: &str,
         reply_text: &str,
         outcome: Option<crate::ipc::TurnOutcome>,
+        cut_off: Vec<String>,
     ) -> crate::ipc::registry::RegistryEntry {
         use crate::ipc::registry::RegistryEntry;
         use chrono::Utc;
@@ -499,6 +503,7 @@ mod tests {
                     from: AgentId::new(),
                     text: reply_text,
                     outcome,
+                    cut_off,
                 };
                 let _ = client::send(&reply_socket, &reply).await;
             }
@@ -534,10 +539,19 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let why = outcome.reply_text("");
-            setup_mock_peer_with_reply(dir.path(), "broken", &why, Some(outcome)).await;
+            setup_mock_peer_with_reply(dir.path(), "broken", &why, Some(outcome), Vec::new()).await;
             let got = ask_peer_once(&AgentId::new(), dir.path(), "broken", "hello").await;
             assert_eq!(got, Err(why));
         }
+    }
+
+    #[tokio::test]
+    async fn an_ask_names_the_answers_that_were_cut_off_before_the_reply() {
+        let dir = TempDir::new().unwrap();
+        let notices = vec!["at the limit".to_string()];
+        setup_mock_peer_with_reply(dir.path(), "peer", "done", None, notices).await;
+        let got = ask_peer_once(&AgentId::new(), dir.path(), "peer", "hello").await;
+        assert_eq!(got, Ok("warning: at the limit\nreply:\ndone".to_string()));
     }
 
     /// Create a mock peer that does NOT send a reply (for fire-and-forget test).
@@ -763,8 +777,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let registry_dir = dir.path().to_path_buf();
         std::fs::create_dir_all(&registry_dir).unwrap();
-        let _entry =
-            setup_mock_peer_with_reply(&registry_dir, "mock-peer", "hello from peer", None).await;
+        let _entry = setup_mock_peer_with_reply(
+            &registry_dir,
+            "mock-peer",
+            "hello from peer",
+            None,
+            Vec::new(),
+        )
+        .await;
         let mut ask = PeerAsk::spawn(
             &AgentId::new(),
             registry_dir,
@@ -866,8 +886,14 @@ mod tests {
         let registry_dir = dir.path().to_path_buf();
         std::fs::create_dir_all(&registry_dir).unwrap();
 
-        let _entry =
-            setup_mock_peer_with_reply(&registry_dir, "mock-peer", "hello from peer", None).await;
+        let _entry = setup_mock_peer_with_reply(
+            &registry_dir,
+            "mock-peer",
+            "hello from peer",
+            None,
+            Vec::new(),
+        )
+        .await;
 
         let tool = SendToTool;
         let ctx = build_ctx(&registry_dir);

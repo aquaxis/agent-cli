@@ -84,6 +84,9 @@ agent-cli selftest --provider strata  # 5-stage smoke test against the engine
 - Long prompts are read slowly by the engine itself (~1 minute per 30 000 tokens for the first message of a chat); `request_timeout_secs` (default 900 s) bounds the whole exchange.
 - The OpenAI **Responses API** (`/v1/responses`) and the Anthropic-compatible endpoint (`/v1/messages`) that Strata also serves are not used by agent-cli; the Chat Completions wire covers the connection.
 - An answer that ends with the finish reason `length` (output limit, or the context window is full) is reported as `[provider.strata] length: the answer was cut off …`. The prompt then counts as failed, and `one-shot` exits 1. A tool call cut in half is not run; complete ones run, and the turn goes on.
+- If the stream ends without a finish reason and without `[DONE]`, its tool calls may be incomplete. None is run, and the prompt fails with `[provider.strata] the stream ended before the answer was complete`.
+- An error that the service reports in the middle of an answer fails the prompt with `[provider.strata] error: …`, and none of its tool calls run.
+- A tool call whose arguments are not valid JSON is not run. The model gets an error as its result and can call again.
 - An answer that the service refuses or withholds is an error (`refusal:` or `content_filter:`), and none of its tool calls run.
 
 ## Troubleshooting

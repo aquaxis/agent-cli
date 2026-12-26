@@ -138,6 +138,7 @@ impl Rig {
             max_children,
             max_context_tokens: 24_000,
             permissions: Arc::default(),
+            registry_dir: "/nonexistent".into(),
             auto_approve: auto.clone(),
             reuse_after_cancel: true,
             show_tool_calls: true,
@@ -711,6 +712,41 @@ fn the_number_that_waits_survives_a_narrow_terminal() {
     assert!(rows[0].contains("tool bash"));
 }
 
+#[tokio::test]
+async fn the_rule_about_an_agent_holds_when_a_sub_agent_uses_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("w.sock");
+    std::fs::write(&socket, "").unwrap();
+    let entry = crate::ipc::registry::testing::entry(std::process::id(), &socket);
+    let _registered = crate::ipc::registry::RegistryHandle::register(dir.path(), &entry)
+        .await
+        .unwrap();
+    let rules = Ruleset::from_config(&crate::config::PermissionsConfig {
+        deny: vec!["send_to(test)".into()],
+        ..Default::default()
+    });
+    let mut rig = Rig::with(1, |setup| {
+        setup.permissions = Arc::new(rules);
+        setup.registry_dir = dir.path().to_path_buf();
+    });
+    rig.prompt("one").await;
+    let mut a = rig.sub(1).await;
+    let (job, _) = a.run().await;
+    a.to_main
+        .send(ToMain::Ask {
+            request: 1,
+            job,
+            tool: "send_to".into(),
+            args: serde_json::json!({ "peer": entry.id.as_str(), "text": "hi" }),
+        })
+        .unwrap();
+    match a.from_main.recv().await {
+        Some(ToSub::Answer { approved, .. }) => assert!(!approved),
+        other => panic!("{other:?}"),
+    }
+    assert!(rig.shown().await[0].contains("denied by permission rule: send_to(test)"));
+}
+
 /// A process this one is not the parent of, so that ending it makes its pid
 /// disappear instead of leaving a zombie.
 fn stray_process(script: &str) -> u32 {
@@ -733,6 +769,36 @@ async fn a_sub_agent_is_asked_to_end_and_killed_if_it_does_not() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(end_process(deaf, Duration::from_millis(300)).await);
     assert!(!pid_alive(deaf));
+}
+
+#[tokio::test]
+async fn a_peer_is_told_of_an_answer_that_was_cut_off_on_the_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("reply.sock");
+    let mut server = IpcServer::bind(socket.clone()).await.unwrap();
+    let mut replies = server.take_rx().unwrap();
+    let mut rig = Rig::new(1);
+    rig.send(AgentInput::PeerPrompt {
+        from: AgentId::new(),
+        from_name: None,
+        text: "go".into(),
+        reply_to: Some(socket),
+    })
+    .await;
+    let mut a = rig.sub(1).await;
+    let (job, _) = a.run().await;
+    let message = "at the limit".to_string();
+    a.to_main.send(ToMain::CutOff { message }).unwrap();
+    a.done(job, TurnOutcome::Answered, "1");
+    match replies.recv().await {
+        Some(IpcMessage::PromptReply { text, cut_off, .. }) => {
+            assert_eq!(
+                (text.as_str(), &cut_off[..]),
+                ("1", &["at the limit".into()][..])
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test(start_paused = true)]

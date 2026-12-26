@@ -456,7 +456,7 @@ Per-call rules for tools the model asks to run. Optional throughout: with no rul
 
 ```toml
 [permissions]
-deny  = ["bash(rm -rf ~/**)", "read(.env*)"]
+deny  = ["bash(rm -rf ~*)", "read(.env*)"]
 allow = ["bash(git status:*)"]
 default_mode = "ask"
 ```
@@ -933,7 +933,8 @@ never summarized or dropped. A summary an earlier compaction left behind
 (`[Summary of N earlier message(s)]`) is not part of that prefix: it belongs to
 the old span, so a later compaction folds it into the new summary or drops it,
 and a long session's history stays within the budget. Summarization is best-effort: a failed
-summarization call degrades to drop-only and never fails the turn. The REPL
+summarization call degrades to drop-only and never fails the turn. A summary that was cut off or
+broke off counts as failed. The REPL
 prints an `[info]` line reporting what was compacted (not in the interactive
 start, where each sub-agent compacts its own conversation). Works with any provider.
 
@@ -961,7 +962,8 @@ existed.
 ```toml
 [permissions]
 deny = [
-  "bash(rm -rf ~/**)",     # unrecoverable
+  "bash(rm -rf ~*)",       # unrecoverable
+  "bash(rm -rf /**)",
   "bash(npm publish:*)",   # a mistaken publish cannot be taken back
   "read(.env*)",           # secrets would land in the conversation log
 ]
@@ -983,9 +985,9 @@ A rule is `tool` — every call of that tool, whatever its arguments — or
 
 | Shape | Example | Matches |
 |---|---|---|
-| Command prefix | `bash(git:*)` | A command whose **leading words** are `git`. Matches `git status`, not `github-cli x` |
-| Domain | `webfetch(domain:github.com)` | The URL's host. `*` is allowed |
-| Glob | `read(.env*)`, `bash(rm -rf ~/**)` | A glob over the tool's gated argument |
+| Command prefix | `bash(git:*)` | A command whose **leading words** are `git`. Matches `git status`, not `github-cli x`. For `bash` and `monitor` only; for other tools a colon is part of the name |
+| Domain | `webfetch(domain:github.com)` | The URL's host, not `api.github.com`. `*` is allowed: `domain:*.github.com` is every subdomain, without `github.com` itself |
+| Glob | `read(.env*)`, `bash(rm -rf ~*)` | A glob over the tool's gated argument. `*` also matches `/`, so `read(src/*)` covers every depth |
 
 ### 12.2 What each tool is gated on
 
@@ -1008,10 +1010,58 @@ word secret".
 A pattern written against a tool that has no gated argument can never match, so
 it is reported as a warning at startup rather than silently doing nothing.
 
-A path pattern is matched against the path as the model wrote it **and** against
-its resolved absolute form, so `read(.env*)` catches `.env`, `./.env` and
-`/home/alice/project/.env` alike. Resolution does not require the file to exist,
-because `write` and `edit` create files.
+**Paths.** A deny rule compares the path as the model wrote it **and** resolved:
+`~`, variables, `.` and `..`, relative to the working directory. The pattern is
+resolved in the same way. In `/home/alice/project`, `read(.env*)` therefore catches
+`.env`, `./.env`, `src/../.env` and `/home/alice/project/.env` alike, but not
+`sub/.env`: for the name in any directory write `read(**/.env*)`. The file need not
+exist, because `write` and `edit` create files.
+
+An allow rule is narrower. A path with `..` or a variable in it counts only as what
+it resolves to, so `read(src/**)` does not allow `src/../.env`. And an allow rule
+such as `read(src/**)` or `read(~/notes/**)` does not cover the same file written as
+an absolute path. Models often write those, so add a rule with the absolute pattern:
+`read(/home/alice/project/src/**)`.
+
+For `grep` and `glob`, a deny rule for the contents of a directory, such as
+`grep(priv/**)`, also stops a search of `priv` itself. It does not stop a search of
+the directory above, which reads `priv` too, and a rule for single files such as
+`grep(**/*.pem)` stops no search of their directory. To be sure, deny the bare
+`grep` and `glob`. A `~` inside braces is not expanded and gives a warning.
+
+**Commands.** A command is compared as text; only a program path or `~` at its very
+beginning is resolved, so `bash(/home/alice/project/**)` covers `./run.sh` there, but
+not `ls`. `bash(rm -rf ~*)` catches `rm -rf ~` and `rm -rf ~/x`, but not
+`rm -rf /home/alice/x`; that takes `bash(rm -rf /**)`.
+
+For a deny rule extra spaces make no difference, nor does the way the path of the
+program is written: `bash(/home/alice/project/run.sh:*)` also stops `./run.sh`.
+
+An allow rule is narrower here too. A program path with `..` in it counts only as what
+it resolves to: `bash(scripts/*)` does not allow `scripts/../../x`. One with a
+variable, quotes or wildcards is allowed only by a rule that names it in the same
+text, or by one such as `bash(*)`; write `~/bin/*` instead of `$HOME/bin/*`. And
+`bash(scripts/*)` does not cover the absolute path of the same program, nor
+`bash(/home/alice/project/run.sh:*)` the short `./run.sh`.
+
+A colon always makes a prefix of the words before it. `bash(npm run build:prod)`
+matches that command, but also every other one that begins with `npm run build`.
+
+**Hosts.** For `webfetch` only the host is compared, never the path or the port. A
+rule that names more, such as `webfetch(https://github.com/**)`, can never match and
+gives a warning. A `file://` address has no host: a deny rule such as
+`webfetch(domain:*)` covers it, an allow rule with a pattern does not. A redirect to
+another host is not followed; it takes a call of its own, which the rules see.
+Capital letters, a final dot and forms such as `127.1` make no difference.
+`localhost` and `127.0.0.1` are different hosts to a rule: name both. No pattern
+covers `file://` addresses alone.
+
+**Agents.** A rule for `send_to` or `stop_agent` may give the agent's name or its id.
+A deny rule holds for both, an allow rule only for the one it gives.
+
+A deny rule with a pattern also applies when the argument it is about is missing or
+not a text; the refusal says so. Arguments that are not a JSON object are refused
+before any rule.
 
 ### 12.3 Tool names
 
@@ -1025,6 +1075,10 @@ A rule naming a tool agent-cli does not have (Claude Code's `MultiEdit`, for
 instance) is **inert and reported**, not fatal: a configuration that refused to
 start would be a worse failure, and the warning is what stops it being silent.
 This holds for `deny` and `allow` alike. The name of an MCP tool is not checked.
+In an allow rule, the `__`
+between server and tool counts: `mcp__me__cho` does not cover `mcp__m__echo`. A deny
+rule ignores every `_`, so it covers both. A rule that begins with `mcp__` and has no
+second `__` is reported as well.
 
 A `*` works only inside the parentheses. In the **tool name** it matches no tool:
 `*` and `mcp__*` cover nothing, and a `deny` written so refuses nothing. This is
@@ -1060,7 +1114,7 @@ A refusal names the rule that caused it to the model and, with piped input, on
 screen. In the interactive start it is in the log of the sub-agent:
 
 ```text
-denied by permission rule: deny "bash(rm -rf ~/**)"
+denied by permission rule: deny "bash(rm -rf ~*)"
 ```
 
 ### 12.5 What the rules do not cover
@@ -1090,7 +1144,30 @@ inspected, so `bash(rm:*)` does not stop:
 sh -c 'rm -rf x'         # rm is not the leading word
 cd x && rm -rf .         # only the first command is inspected
 ./cleanup.sh             # a script that calls rm
+"rm" -rf x               # quoted
+X=1 rm -rf x             # something before it; sudo is the same
 ```
+
+A rule with options in it knows them in one order only: `bash(rm -rf ~*)` does not
+stop `rm -fr ~`, nor `rm -rf "$HOME"`.
+
+An allow rule looks no further either, and there it matters more, because nobody is
+asked:
+
+- What follows the allowed words also runs: `bash(git status:*)` allows
+  `git status && rm -rf .`, and `git status ; rm -rf .` as well.
+- Only the path of the program is resolved, not the paths behind it:
+  `bash(python scripts/*)` also allows `python scripts/../../x.py`.
+
+Nor do the rules cover:
+
+- **the directory above a denied one**: `grep(priv/**)` does not stop a `grep` that
+  starts above `priv`;
+- **symbolic links**: the path is compared, not the file it leads to;
+- **other names of a host**: a rule for `localhost` does not cover `127.0.0.1`;
+- **the same thing done with another tool**: `read(.env*)` stops neither `bash` with
+  `cat .env`, nor `grep` in the directory above, nor `webfetch` with a `file://`
+  address, and `bash(rm:*)` does not cover `monitor`. Write a rule for each tool.
 
 If you need a boundary that holds against something actively trying to get
 around it, run agent-cli in a container.

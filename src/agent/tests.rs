@@ -441,6 +441,7 @@ fn build_test_agent_with_cancel(
         to_main: None,
         history,
         outcome: TurnOutcome::Answered,
+        cut_off: Vec::new(),
     };
     (agent, cancel)
 }
@@ -1199,6 +1200,47 @@ async fn compaction_runs_no_hosted_call() {
     assert!(answer.await.is_err());
     assert!(texts(&agent.history).contains("a summary"));
     assert_valid_request(&agent.history);
+}
+
+/// Dropping loses the oldest messages; half a summary would also replace the
+/// later ones it never got to.
+#[tokio::test]
+async fn an_incomplete_summary_is_not_used() {
+    let broken = ProviderEvent::Error {
+        message: "refusal".into(),
+    };
+    for end in [vec![cut_off(), ProviderEvent::Done], vec![broken], vec![]] {
+        let mut history = Agent::build_initial_history(&Persona::builtin_default());
+        for i in 0..20 {
+            history.push(Message::User {
+                content: format!("question {i} {}", "x".repeat(2000)),
+            });
+        }
+        let mut answer = vec![text("half a summary")];
+        answer.extend(end);
+        let mut agent = build_test_agent(vec![answer], history);
+        agent.config.history.enabled = true;
+        agent.config.history.max_context_tokens = 5000;
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        agent.maybe_compact_history(&ev_tx).await;
+        drop(ev_tx);
+        let mut shown = Vec::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                AgentEvent::Info { message } => shown.push(message),
+                other => panic!("{other:?}"),
+            }
+        }
+        let left = texts(&agent.history);
+        assert!(!left.contains("half a summary"), "{shown:?}");
+        // The six newest are kept anyway; this one belonged to the summary.
+        assert!(left.contains("question 13 "), "{shown:?}");
+        assert!(crate::history::estimate_tokens(&agent.history) <= 5000);
+        assert!(
+            matches!(&shown[..], [line] if line.ends_with("oldest message(s) dropped")),
+            "{shown:?}"
+        );
+    }
 }
 
 /// The quiet exit: a flagged agent whose input channel goes quiet after
@@ -2992,6 +3034,31 @@ async fn the_complete_calls_of_a_cut_off_answer_run_and_the_turn_goes_on() {
     assert_eq!(rig.provider.calls().len(), 2);
 }
 
+/// The model sees what was wrong and can call again; the other call runs.
+#[tokio::test]
+async fn a_call_with_unreadable_arguments_gets_an_error_and_the_turn_goes_on() {
+    let unreadable = ProviderEvent::UnreadableCall {
+        id: "a".into(),
+        name: "bash".into(),
+        error: "EOF".into(),
+    };
+    let calls = vec![unreadable, bash("b", "echo ran"), ProviderEvent::Done];
+    let mut rig = turn_rig(vec![Step::Answer(calls), say("done")], true);
+    rig.ask("go").await;
+    let events = rig.turn().await;
+    assert_eq!(outputs(&events).len(), 2);
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+    assert_eq!(
+        outline(&rig.provider.calls()[1]),
+        [
+            "user go",
+            "assistant [bash,bash]",
+            "error arguments are not valid JSON: EOF; the tool was not run",
+            "ok ran",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn the_provider_is_told_where_a_turn_begins_and_nothing_in_between() {
     let calls = |id| Step::Answer(vec![bash(id, "true"), ProviderEvent::Done]);
@@ -3002,6 +3069,126 @@ async fn the_provider_is_told_where_a_turn_begins_and_nothing_in_between() {
     rig.ask("next").await;
     rig.turn().await;
     assert_eq!(*rig.provider.turns.lock().unwrap(), [0, 3]);
+}
+
+// --- What no rule and no question gets to see ---
+
+/// Counts how often it runs.
+struct CountingTool(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for CountingTool {
+    fn name(&self) -> &str {
+        "mcp__srv__count"
+    }
+    fn description(&self) -> &str {
+        ""
+    }
+    fn schema(&self) -> Value {
+        serde_json::json!({})
+    }
+    async fn invoke(
+        &self,
+        _: Value,
+        _: &crate::tools::ToolCtx,
+    ) -> Result<crate::tools::ToolOutput> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::tools::ToolOutput::ok("counted"))
+    }
+}
+
+/// Nobody answers a question here, so one would stop the turn.
+#[tokio::test]
+async fn arguments_that_are_no_object_reach_neither_rule_nor_question_nor_tool() {
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for args in [
+        serde_json::json!(["echo hi"]),
+        serde_json::json!("echo hi"),
+        serde_json::json!(1),
+    ] {
+        for name in ["bash", "mcp__srv__count"] {
+            let set_up = |agent: &mut Agent| {
+                let tool: Arc<dyn crate::tools::Tool> = Arc::new(CountingTool(ran.clone()));
+                agent.tools.attach(vec![tool], None, None);
+            };
+            let call = ProviderEvent::ToolUse {
+                id: "a".into(),
+                name: name.into(),
+                args: args.clone(),
+            };
+            let steps = vec![Step::Answer(vec![call, ProviderEvent::Done]), say("done")];
+            let mut rig = turn_rig_with(steps, false, 256, set_up);
+            rig.ask("go").await;
+            let events = within(rig.turn()).await;
+            let refused = [(
+                false,
+                "arguments are not a JSON object; the tool was not run".to_string(),
+            )];
+            assert_eq!(outputs(&events), refused, "{name} {args}");
+
+            let (mut rig, backend) = hosted_rig(false, set_up).await;
+            let answer = within(host(&backend, name, args.clone())).await.unwrap();
+            assert!(answer.is_error, "{answer:?}");
+            backend.send(ProviderEvent::Done).unwrap();
+            assert_eq!(outputs(&rig.turn().await), refused, "{name} {args}");
+        }
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+/// A tool without required arguments may be called with none.
+#[tokio::test]
+async fn null_arguments_are_an_empty_object() {
+    let call = ProviderEvent::ToolUse {
+        id: "a".into(),
+        name: "list_agents".into(),
+        args: Value::Null,
+    };
+    let steps = vec![Step::Answer(vec![call, ProviderEvent::Done]), say("done")];
+    let mut rig = turn_rig(steps, true);
+    rig.ask("go").await;
+    let events = rig.turn().await;
+    assert!(outputs(&events)[0].0, "{events:?}");
+    outline(&rig.provider.calls()[1]);
+}
+
+/// Both tools find an agent by its id as well as by its name.
+#[tokio::test]
+async fn a_rule_about_an_agent_holds_for_its_id_and_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("w.sock");
+    std::fs::write(&socket, "").unwrap();
+    let mut entry = crate::ipc::registry::testing::entry(std::process::id(), &socket);
+    entry.name = Some("worker-1".into());
+    let _registered = crate::ipc::registry::RegistryHandle::register(dir.path(), &entry)
+        .await
+        .unwrap();
+    let id = entry.id.to_string();
+    for (tool, field) in [("send_to", "peer"), ("stop_agent", "agent")] {
+        for (pattern, key) in [("worker-*", id.as_str()), (&id, "worker-1")] {
+            let cfg = crate::config::PermissionsConfig {
+                deny: vec![format!("{tool}({pattern})")],
+                ..Default::default()
+            };
+            let call = ProviderEvent::ToolUse {
+                id: "a".into(),
+                name: tool.into(),
+                args: serde_json::json!({ field: key, "text": "hi" }),
+            };
+            let steps = vec![Step::Answer(vec![call, ProviderEvent::Done]), say("done")];
+            let mut rig = turn_rig_with(steps, true, 256, |agent| {
+                agent.registry_dir = dir.path().to_path_buf();
+                agent.permissions = Arc::new(crate::permissions::Ruleset::from_config(&cfg));
+            });
+            rig.ask("go").await;
+            let events = rig.turn().await;
+            let (ok, output) = outputs(&events).remove(0);
+            assert!(
+                !ok && output.starts_with("denied by permission rule"),
+                "{output}"
+            );
+        }
+    }
 }
 
 // --- What a cancel does to a command, and reports during a turn ---

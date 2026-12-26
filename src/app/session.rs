@@ -57,11 +57,13 @@ impl Identity {
     }
 }
 
-/// SIGINT and SIGTERM. Neither ends the process by itself any more once this is
+/// SIGINT, SIGTERM and SIGHUP. None ends the process by itself any more once this is
 /// made, so it comes before anything that would be left behind.
 pub(super) struct Termination {
     interrupt: Option<Signal>,
     terminate: Option<Signal>,
+    /// `None` also where it is ignored, as under `nohup`: it stays so.
+    hangup: Option<Signal>,
 }
 
 impl Termination {
@@ -74,10 +76,15 @@ impl Termination {
         Self {
             interrupt: listen(SignalKind::interrupt(), "SIGINT"),
             terminate: listen(SignalKind::terminate(), "SIGTERM"),
+            hangup: if hangup_ignored() {
+                None
+            } else {
+                listen(SignalKind::hangup(), "SIGHUP")
+            },
         }
     }
 
-    /// Wait for one of the two. Dropping this future loses nothing.
+    /// Wait for one of them. Dropping this future loses nothing.
     pub(super) async fn received(&mut self) -> SignalKind {
         async fn next(signal: &mut Option<Signal>) {
             let came = match signal {
@@ -91,7 +98,17 @@ impl Termination {
         tokio::select! {
             _ = next(&mut self.interrupt) => SignalKind::interrupt(),
             _ = next(&mut self.terminate) => SignalKind::terminate(),
+            _ = next(&mut self.hangup) => SignalKind::hangup(),
         }
+    }
+}
+
+fn hangup_ignored() -> bool {
+    // Safety: sigaction(2) without a new action only reports the present one.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
     }
 }
 

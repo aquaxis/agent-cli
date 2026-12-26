@@ -17,7 +17,7 @@ agent-cli [--config <path>] <subcommand>
 | Form | Purpose |
 |------|---------|
 | `agent-cli run [...]` | Start the REPL (default). On a terminal, sub-agents answer the prompts; see [Main agent and sub-agents](#main-agent-and-sub-agents) |
-| `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, no IPC server. It has a registry entry while it runs, but `list` does not show it and other agents cannot send to it. `--quiet` prints only the answer text; only errors, and warnings about an answer that was cut off, go to stderr. Exits 1 after an error, at the iteration limit, or if the last answer was cut off or refused (what there is of it is printed), 130 after `SIGINT`, 143 after `SIGTERM`. Tool calls run without a question; only a `[permissions]` deny rule stops them |
+| `agent-cli one-shot <prompt>` | Run one prompt to completion, print the answer, exit — no REPL, no IPC server. It has a registry entry while it runs, but `list` does not show it and other agents cannot send to it. `--quiet` prints only the answer text; only errors, and warnings about an answer that was cut off, go to stderr. Exits 1 after an error, at the iteration limit, or if the last answer was cut off or refused (what there is of it is printed), 130 after `SIGINT`, 143 after `SIGTERM`, 129 after `SIGHUP`, 141 if nobody reads its output any more (as with `head -1` behind it). Tool calls run without a question; only a `[permissions]` deny rule stops them |
 | `agent-cli spawn [...]` | Create a **detached** agent that does not depend on this process: it runs headless in its own session, self-registers as a peer, and outlives the launcher. Accepts the same options as `run`. See [Detached agents](#detached-agents) |
 | `agent-cli stop <peer>` | Stop a running peer (id or name) by requesting a graceful shutdown; falls back to `SIGTERM` if the socket is unreachable |
 | `agent-cli serve [...]` | Run headless (register + serve peers over IPC, no REPL). This is the target `spawn` launches; running it directly gives a foreground headless agent |
@@ -33,6 +33,8 @@ agent-cli [--config <path>] <subcommand>
 | `agent-cli config edit` | Open config in `$EDITOR` |
 | `agent-cli config path` | Print resolved config path |
 | `agent-cli mcp list` | Connect to the configured MCP servers and list their tools. See [MCP servers](#mcp-servers) |
+
+A command that prints, such as `list` or `providers`, ends quietly with exit code 141 if nobody reads its output any more, as in `agent-cli list | head -1`.
 
 ### `run` subcommand options
 
@@ -429,8 +431,8 @@ A command that `bash` or `monitor` runs is ended with everything it started; wha
 #### Failures, Leaving and Logs
 
 - A prompt whose sub-agent fails to start, meets a provider error or is killed is reported as `[failed]` and not sent again, since its tools may already have taken effect. The next prompt works as usual. See [Troubleshooting](troubleshooting.md#a-prompt-ends-with-failed).
-- Leaving (`/quit`, `/exit`, `Ctrl+D`, `SIGTERM`) stops running prompts, drops waiting ones and says how many. The sub-agents get one second to end and are killed after that. No sub-agent outlives the session.
-- If the main agent is killed or its terminal is closed, the sub-agents notice the lost connection, cancel their work and end by themselves, after about 11 seconds at the latest. Their answers are lost.
+- Leaving (`/quit`, `/exit`, `Ctrl+D`, `SIGTERM`, or `SIGHUP` when the terminal is closed) stops running prompts, drops waiting ones and says how many. The sub-agents get one second to end and are killed after that. No sub-agent outlives the session.
+- If the main agent is killed with `SIGKILL` or crashes, the sub-agents notice the lost connection, cancel their work and end by themselves, after about 11 seconds at the latest. Their answers are lost.
 - The main agent's log has the prompts, answers, errors and `!` commands. Reasoning, tool calls and results are in the log of the sub-agent. Both are at `<log_dir>/<agent-id>/<timestamp>.jsonl` (`[runtime] log_dir`, default `~/.local/share/agent-cli/logs`). `/list` shows the id of a sub-agent while it runs; afterwards look for the most recently changed directory there.
 
 ### Colours on Screen
@@ -750,6 +752,8 @@ agent-cli ask alice "Run the tests and report the failure count" --timeout 300
 ```bash
 risks=$(agent-cli ask alice "List the top risk in one line")
 ```
+
+If an answer was cut off on the way but the turn went on, `ask` prints `warning: …` on stderr; stdout and the exit status are those of an answer. `/send --ask` shows the same lines before the reply.
 
 Differences from `send`:
 

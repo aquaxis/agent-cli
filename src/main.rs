@@ -1,4 +1,9 @@
+use std::any::Any;
+use std::io::Write;
+use std::panic::AssertUnwindSafe;
+
 use clap::Parser;
+use futures::FutureExt;
 use tracing_subscriber::EnvFilter;
 
 mod agent;
@@ -41,13 +46,35 @@ async fn main() {
     // `tokio::io::stdin()` internal blocking thread remains, runtime drop waits until
     // EOF, delaying termination via SIGINT/SIGTERM.) Only a tool command that is being
     // ended is waited for.
-    match run(cli).await {
-        Ok(()) => shell::exit(0),
-        Err(e) => {
-            eprintln!("error: {e}");
+    quiet_when_unread();
+    match AssertUnwindSafe(run(cli)).catch_unwind().await {
+        Ok(Ok(())) => shell::exit(0),
+        Ok(Err(e)) => {
+            let _ = writeln!(std::io::stderr(), "error: {e}");
             shell::exit(1);
         }
+        Err(panic) if is_unread(&*panic) => shell::exit(128 + libc::SIGPIPE),
+        Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// Whether this is how `println!` ends when nobody reads the output any more, as
+/// in `agent-cli list | true`. The panic is left to clean up on its way.
+fn is_unread(panic: &(dyn Any + Send)) -> bool {
+    panic.downcast_ref::<String>().is_some_and(|message| {
+        message.starts_with("failed printing to std") && message.contains("Broken pipe")
+    })
+}
+
+/// Do not report such a panic of [`run`].
+fn quiet_when_unread() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let in_main = std::thread::current().name() == Some("main");
+        if !(in_main && is_unread(info.payload())) {
+            report(info);
+        }
+    }));
 }
 
 /// Notices go to stderr. `quiet` leaves the errors only, whatever `RUST_LOG` says.

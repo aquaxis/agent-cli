@@ -143,6 +143,9 @@ pub struct Agent {
     /// How the latest turn ended. Every way out of `process_turn` leaves it
     /// set, for whoever has to be told.
     pub outcome: TurnOutcome,
+    /// The notices of the latest turn about answers that were cut off although
+    /// it went on.
+    pub cut_off: Vec<String>,
 }
 
 impl Agent {
@@ -331,6 +334,7 @@ impl Agent {
                 from: self.id.clone(),
                 text: "message not processed: the agent was cancelled".to_string(),
                 outcome: Some(TurnOutcome::Cancelled),
+                cut_off: Vec::new(),
             };
             if let Err(e) = crate::ipc::client::send(&reply_socket, &reply).await {
                 tracing::warn!(
@@ -374,6 +378,7 @@ impl Agent {
                 from: self.id.clone(),
                 text: self.outcome.reply_text(&self.turn_text(&prompt)),
                 outcome: Some(self.outcome.clone()),
+                cut_off: self.cut_off.clone(),
             };
             if let Err(e) = crate::ipc::client::send(&reply_socket, &reply).await {
                 tracing::warn!(

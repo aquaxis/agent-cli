@@ -198,11 +198,15 @@ exit_when_idle = true                      # children end when their work is don
 # bash and monitor, `file_path` for read, write and edit, `path` for glob and
 # grep, the host of `url` for webfetch (`domain:HOST`), `peer` for send_to and
 # `agent` for stop_agent. All other tools take the bare name only.
+# A relative path pattern means the working directory; "read(**/.env*)" covers
+# every directory. A rule covers one tool: "read(.env*)" does not stop `cat .env`
+# in bash, and a rule for bash does not cover monitor. An allow rule for a command
+# also runs what follows it: "bash(git status:*)" allows `git status && ...`.
 #[permissions]
 #default_mode = "ask"                      # or "allow", "deny"
 # Sample:
 #deny = [
-#  "bash(rm -rf ~/**)",
+#  "bash(rm -rf ~*)",
 #  "bash(rm -rf /**)",
 #  "bash(npm publish:*)",
 #  "bash(git remote add:*)",

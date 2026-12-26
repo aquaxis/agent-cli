@@ -159,7 +159,10 @@ impl Provider for CodexProvider {
             resp.bytes_stream(),
             self.kind_label,
             &self.model,
-            move |frame| handle_codex_frame(frame, &mut state),
+            move |frame| match frame {
+                Some(frame) => handle_codex_frame(frame, &mut state),
+                None => state.body_ended(),
+            },
         ))
     }
 }

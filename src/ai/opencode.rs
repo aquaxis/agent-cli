@@ -301,14 +301,16 @@ impl OpenCodeProvider {
         Ok(match self.cloud_api {
             CloudApi::OpenAi => {
                 let mut state = OpenAiParseState::new("opencode");
-                sse_events(bytes, "opencode", &self.model, move |frame| {
-                    handle_opencode_frame(frame, &mut state)
+                sse_events(bytes, "opencode", &self.model, move |frame| match frame {
+                    Some(frame) => handle_opencode_frame(frame, &mut state),
+                    None => state.body_ended(),
                 })
             }
             CloudApi::Anthropic => {
                 let mut state = ClaudeParseState::new("opencode", self.max_tokens, keeper);
-                sse_events(bytes, "opencode", &self.model, move |frame| {
-                    handle_frame(frame, &mut state)
+                sse_events(bytes, "opencode", &self.model, move |frame| match frame {
+                    Some(frame) => handle_frame(frame, &mut state),
+                    None => state.body_ended(),
                 })
             }
         })

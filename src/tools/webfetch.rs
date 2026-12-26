@@ -52,13 +52,57 @@ fn html_to_text(html: &str) -> String {
     s.trim().to_string()
 }
 
+/// Up to five redirects on the same host. The permission rules and the user have
+/// only seen the host of the first address, so another one needs a call of its own.
+fn same_host_redirects() -> reqwest::redirect::Policy {
+    let limited = reqwest::redirect::Policy::limited(5);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let from = attempt.previous().last().and_then(|url| url.host_str());
+        if from == attempt.url().host_str() {
+            limited.redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// What the model is told about a redirect that was not followed.
+fn not_followed(url: &str, to: &reqwest::Url) -> String {
+    let short = |text: &str, max| {
+        let end = text.floor_char_boundary(max);
+        match end < text.len() {
+            true => format!("{}...", &text[..end]),
+            false => text.to_string(),
+        }
+    };
+    let shown = short(to.as_str(), 2_000);
+    let advice = if !matches!(to.scheme(), "http" | "https") {
+        "which is no web address"
+    } else if shown != to.as_str() {
+        "which is another host. The address is too long to be shown in full"
+    } else {
+        "which is another host. Call webfetch with that address if you want it"
+    };
+    let url = short(url, 500);
+    format!("not followed: {url} redirects to {shown}, {advice}")
+}
+
+/// Where a redirect that was not followed leads. The other 3xx answers are none.
+fn redirect_target(resp: &reqwest::Response) -> Option<reqwest::Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let to = resp.headers().get(reqwest::header::LOCATION)?;
+    resp.url().join(to.to_str().ok()?).ok()
+}
+
 /// Fetch one http(s) URL to text, bounded by `timeout` across connect,
 /// response and body read. Errors keep the report texts the tool showed
 /// before ("fetch failed", "read failed", "HTTP <status>", "non-text
 /// content-type") so a caller cannot tell the inline path from this one.
 async fn http_body(url: &str, timeout: Duration) -> Result<String> {
     let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(same_host_redirects())
         // Covers connect, response and the (streamed) body read; a server
         // that accepts and then trickles or stalls forever surfaces here as
         // "timed out" instead of an immortal call.
@@ -71,6 +115,9 @@ async fn http_body(url: &str, timeout: Duration) -> Result<String> {
         .await
         .map_err(|e| crate::error::AppError::Other(format!("fetch failed: {e}")))?;
     let status = resp.status();
+    if let Some(to) = redirect_target(&resp) {
+        return Err(crate::error::AppError::Other(not_followed(url, &to)));
+    }
     let ctype = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -219,6 +266,79 @@ mod tests {
             "expected the bounded fetch to fail, got {message}"
         );
         std::mem::forget(server); // parked; never joined
+    }
+
+    /// The rules and the user have only seen the first address.
+    #[tokio::test]
+    async fn a_redirect_is_followed_on_the_same_host_only() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        // Ends with the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                let path = lines[0].split(' ').nth(1).unwrap().to_string();
+                let (status, to) = match path.as_str() {
+                    "/near" => (302, "/page".to_string()),
+                    "/far" => (302, format!("http://localhost:{port}/secret")),
+                    "/both" => (307, "/far".to_string()),
+                    "/loop" => (302, "/loop".to_string()),
+                    "/file" => (302, "file:///etc/passwd".to_string()),
+                    "/long" => (302, format!("https://x.test/{}", "x".repeat(60_000))),
+                    "/choice" => (300, "/page".to_string()),
+                    "/same" => (304, format!("http://localhost:{port}/secret")),
+                    _ => (200, String::new()),
+                };
+                log.lock().unwrap().push(path);
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} X\r\nlocation: {to}\r\ncontent-type: text/plain\r\n\
+                     content-length: 4\r\nconnection: close\r\n\r\nbody"
+                );
+            }
+        });
+        let get = |path: &str| {
+            let url = format!("http://127.0.0.1:{port}{path}");
+            async move { http_body(&url, Duration::from_secs(10)).await }
+        };
+        assert_eq!(get("/near").await.unwrap(), "body");
+        for path in ["/far", "/both"] {
+            let why = get(path).await.unwrap_err().to_string();
+            assert!(
+                why.contains(&format!("redirects to http://localhost:{port}/secret")),
+                "{why}"
+            );
+        }
+        assert!(get("/loop").await.is_err());
+        for path in ["/file", "/long"] {
+            let why = get(path).await.unwrap_err().to_string();
+            assert!(
+                why.contains("not followed") && !why.contains("Call"),
+                "{why}"
+            );
+            assert!(why.len() < 3_000, "{}", why.len());
+        }
+        let why = get("/choice").await.unwrap_err().to_string();
+        assert!(
+            why.starts_with("HTTP 300") && why.ends_with("body"),
+            "{why}"
+        );
+        let why = get("/same").await.unwrap_err().to_string();
+        assert!(why.starts_with("HTTP 304"), "{why}");
+        let asked = asked.lock().unwrap();
+        assert!(!asked.iter().any(|path| path == "/secret"), "{asked:?}");
     }
 
     #[tokio::test]

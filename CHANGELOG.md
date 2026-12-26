@@ -2,6 +2,52 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.77.0]
+
+### Security
+
+- **`[permissions]` rules let calls through that they should have stopped.** There were two flaws, both since the rules were added in 0.20.0:
+  - **An allow rule for the commands of a directory allowed every command.** With `allow = ["bash(/home/alice/project/**)"]` and agent-cli running in that directory, `curl … | sh` ran without a question; `monitor` was the same. `bash(scripts/*)` also allowed `scripts/../../x`. Such rules now cover only programs whose path leads into that directory, such as `./run.sh`. **If you cannot update yet, remove such rules.**
+  - **A deny rule with a pattern could be bypassed by writing the same call differently**, by accident as well. The call then went on as if no deny rule matched: to your approval, or without a question with `auto_approve_tools`, `serve` and `one-shot`. **If you cannot update yet, deny the whole tool**, as in `deny = ["read"]`: rules with a bare tool name were not affected. A call got through when the model
+    - gave the arguments as a list instead of an object, whatever the pattern;
+    - wrote a path differently: `read(.env*)` did not stop the absolute path of the same file, `src/../.env`, or a path with a variable;
+    - started a program by another path: `bash(/home/alice/project/run.sh:*)` did not stop `./run.sh`;
+    - searched a denied directory itself: `grep(priv/**)` did not stop `grep` in `priv`;
+    - put extra spaces into a command, where the rule is a glob such as `bash(git push --force*)`;
+    - wrote a host as `github.com.` or `git%68ub.com`; a rule with capital letters in the host never matched at all;
+    - named an agent by its id where the rule has its name, or the reverse (`send_to`, `stop_agent`).
+
+  The rules remain a guard against mistakes, not a sandbox. `doc/config.md` §12.6 says what they do not cover.
+
+### Changed
+
+- **Permission rules read an argument as the tool does, so some calls are decided differently.**
+  - Deny rules cover more: other spellings of the same path, host or agent, and calls whose argument is missing or not a text. Arguments that are not a JSON object are refused before any rule.
+  - Allow rules cover less: `read(src/**)` no longer allows `src/../.env`, a domain rule no longer covers an address that leads to another host, no allow rule with a pattern covers `file://`, not even `webfetch(domain:*)`, and no allow rule for a program path covers one with a variable or quotes in it, unless it is written the same way (write `bash(~/bin/*)`, not `bash($HOME/bin/*)`). Such calls now follow `default_mode`. If an unattended agent needs them, allow the path they lead to, or the bare `webfetch`.
+  - Some rules that never matched now do, in `allow` as well: `webfetch` rules with capital letters or an IPv6 address, and rules with a colon such as `read(notes:2026/**)` or `bash(curl https://example.com/*)`. Check your allow list for them: `webfetch(*:*)` now allows every host.
+  - An allow rule for an MCP tool no longer covers a tool of another server with a similar name: `mcp__me__cho` also covered `mcp__m__echo`. A rule without the `__` between server and tool, such as `mcp__m_echo`, gives a warning. It still works in `deny`, but no longer in `allow`.
+- **`webfetch` no longer follows a redirect to another host.** The rules and your approval had only seen the first address. The model is told the new address and has to call again, so `example.com` to `www.example.com` takes two calls, and a list of allowed hosts needs both. Redirects on the same host work as before.
+- **A `webfetch` rule that names more than a host gives a warning at startup**, for example `webfetch(https://github.com/**)`. It never matched. `webfetch(domain:github.com)` covers the whole host. Rules for a scheme, such as `webfetch(file:*)`, give a warning too.
+
+### Fixed
+
+- **A tool call whose arguments are not valid JSON is no longer run without arguments** with `claude`, `codex`, `strata`, `llama.cpp` and the cloud mode of `opencode`. The model gets an error as its result and can call again.
+- **When the stream of an answer ends early, its tool calls no longer vanish without a word** with the same backends. None of them runs, and the prompt fails with a message that names them. If the answer was complete and only the end mark is missing, they run.
+- **An error that the service reports in the middle of an answer is shown, and the prompt fails**, with `codex`, `strata`, `llama.cpp`, `ollama` and `opencode` with `api = "openai"`. It was ignored.
+- **Answers are read whatever ends their lines**: streams with CRLF, from AI services and from MCP servers over HTTP, and a last line without a line break, also with `ollama`.
+- **`agent-cli ask`, `/send --ask` and `send_to` with `delivery="ask"` say when an answer was cut off on the way** although the turn went on. `ask` prints a warning on stderr; stdout is unchanged. Both agents need this version.
+- **`[history]` no longer uses a summary that was cut off or broke off**, also where the stream just ended. The oldest messages are dropped instead, as after any failed summary.
+- **`SIGHUP` ends agent-cli as `SIGTERM` does**, for example when its terminal is closed. The running command, the processes of the backend and the MCP servers, the registry entry and the socket no longer stay behind. `one-shot` exits 129. Where `SIGHUP` is ignored, as under `nohup`, it stays ignored, and detached agents live on as before.
+- **`one-shot` ends quietly when nobody reads its answer any more**, as in `agent-cli one-shot … | head -1`. It went on to the end of the answer and then crashed. It now stops its turn, cleans up and exits 141. If the answer cannot be written for another reason, such as a full disk, it says so and exits 1.
+- **`list`, `providers` and other commands that print end quietly when nobody reads their output**, as in `agent-cli list | head -1`. They crashed. They now exit 141.
+- **A tool call whose arguments are not an object no longer spoils the next request** with `codex`, `strata`, `llama.cpp` and the cloud mode of `opencode`.
+- **A `one-shot` that a command of another agent-cli runs no longer leaves its registry entry behind** when both are ended by a signal.
+- **`monitor` and `!` commands read output that is not UTF-8 to its end.** `monitor` stopped at the first such line, ended the command and reported success; a `!` command lost the rest of its output. The invalid bytes are now replaced, as with `bash`.
+- **A line that is not UTF-8 from an MCP server, `claude` or `codex` no longer cuts the connection**, and a reply of an MCP server over HTTP no longer fails when a character is split between two network packets.
+- **`read` and `grep` no longer crash on a huge `limit`, `-A` or `-C`.**
+
+Docs updated: README.md, README_ja.md, doc/architecture.md, doc/config.md, doc/personas.md, doc/tools.md, doc/troubleshooting.md, doc/usage.md, doc/providers/claude.md, doc/providers/codex.md, doc/providers/llamacpp.md, doc/providers/ollama.md, doc/providers/opencode.md, doc/providers/strata.md, example/config.example.toml.
+
 ## [0.76.0]
 
 ### Changed

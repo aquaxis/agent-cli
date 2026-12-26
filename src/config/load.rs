@@ -215,7 +215,8 @@ exit_when_idle = true
 # does not stop `/bin/rm`, `sh -c rm`, or `cd x && rm -rf /`.
 #
 # deny = [
-#   "bash(rm -rf ~/**)",    # unrecoverable
+#   "bash(rm -rf ~*)",      # unrecoverable
+#   "bash(rm -rf /**)",
 #   "bash(npm publish:*)",  # a mistaken publish cannot be taken back
 #   "read(.env*)",          # secrets would land in the conversation log
 # ]

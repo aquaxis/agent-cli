@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -594,6 +595,20 @@ impl Home {
             .unwrap()
     }
 
+    /// As [`piped`](Self::piped), but nobody reads stdout. Closing it only after the
+    /// start is too late for a command that has already printed.
+    fn unread(&self, args: &[&str]) -> Child {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        self.agent_cli()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
     /// Run a one-shot to its end: the exit code, stdout and stderr.
     fn one_shot(&self, args: &[&str]) -> (Option<i32>, String, String) {
         let mut process = self.piped(args);
@@ -615,9 +630,10 @@ enum End {
     Stop,
 }
 
-const ENDS: [End; 3] = [
+const ENDS: [End; 4] = [
     End::Signal(libc::SIGTERM),
     End::Signal(libc::SIGINT),
+    End::Signal(libc::SIGHUP),
     End::Stop,
 ];
 
@@ -690,6 +706,7 @@ fn a_signal_ends_a_one_shot_and_cleans_up() {
     for (signal, name, code) in [
         (libc::SIGINT, "SIGINT", 130),
         (libc::SIGTERM, "SIGTERM", 143),
+        (libc::SIGHUP, "SIGHUP", 129),
     ] {
         let stopped = format!("error: stopped by {name} before the answer was complete\n");
 
@@ -715,6 +732,34 @@ fn a_signal_ends_a_one_shot_and_cleans_up() {
         assert_eq!(outcome(process), (Some(code), String::new(), stopped));
         assert_eq!(home.registry(), Vec::<PathBuf>::new());
         wait_for(|| !server.exists());
+    }
+}
+
+/// As `nohup` starts it.
+#[test]
+fn an_ignored_sighup_stays_ignored() {
+    let home = Home::new("http://127.0.0.1:9", "");
+    for command in [&["serve"][..], &["run"]] {
+        let mut cmd = home.agent_cli();
+        cmd.args(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Safety: signal(2) may be called between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            })
+        };
+        let mut process = cmd.spawn().unwrap();
+        wait_for(|| home.registry().len() == 2);
+        send_signal(&process, libc::SIGHUP);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(process.try_wait().unwrap().is_none(), "{command:?} ended");
+        send_signal(&process, libc::SIGTERM);
+        assert_eq!(exit_of(&mut process).code(), Some(0));
+        assert_eq!(home.registry(), Vec::<PathBuf>::new());
     }
 }
 
@@ -744,6 +789,89 @@ fn a_signal_to_a_one_shot_ends_the_program_it_runs() {
     assert_eq!(exit_of(&mut process).code(), Some(143));
     wait_for(|| !codex.exists());
     assert_eq!(home.registry(), Vec::<PathBuf>::new());
+}
+
+/// As `agent-cli one-shot … | head -1`.
+#[test]
+fn a_one_shot_ends_when_nobody_reads_the_answer() {
+    let home = Home::new("http://127.0.0.1:9", "");
+    let codex = home.dir.path().join("codex");
+    let script = r#"#!/bin/sh
+say() { echo '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"line"}}'; }
+echo $$ > codex.pid
+say
+while [ ! -e go ]; do sleep 0.05; done
+say
+exec sleep 600
+"#;
+    std::fs::write(&codex, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&codex, mode).unwrap();
+    let layer = home.dir.path().join("codex.toml");
+    let text = format!("[provider.codex-cli]\nbin = {codex:?}\ntransport = \"items\"\n");
+    std::fs::write(&layer, text).unwrap();
+    let mut process = home.piped(&[
+        "--config",
+        layer.to_str().unwrap(),
+        "--provider",
+        "codex-cli",
+        "one-shot",
+        "--quiet",
+        "go",
+    ]);
+    let mut stdout = process.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 4]).unwrap();
+    let codex = home.process_of("codex.pid");
+    assert!(codex.exists());
+    drop(stdout);
+    std::fs::write(home.dir.path().join("go"), "").unwrap();
+    exit_of(&mut process);
+    assert_eq!(outcome(process), (Some(141), String::new(), String::new()));
+    assert_eq!(home.registry(), Vec::<PathBuf>::new());
+    wait_for(|| !codex.exists());
+}
+
+#[test]
+fn a_one_shot_without_readers_does_not_panic() {
+    let model = Model::start(vec![Turn::Says("hi"), Turn::Refuses]);
+    let home = Home::new(&model.url, "");
+    let mut process = home.unread(&["one-shot", "--quiet", "go"]);
+    exit_of(&mut process);
+    assert_eq!(outcome(process), (Some(141), String::new(), String::new()));
+    assert_eq!(home.registry(), Vec::<PathBuf>::new());
+
+    let mut process = home.unread(&["one-shot", "--quiet", "go"]);
+    drop(process.stderr.take());
+    assert_eq!(exit_of(&mut process).code(), Some(1));
+    assert_eq!(home.registry(), Vec::<PathBuf>::new());
+}
+
+/// As `agent-cli list | true`.
+#[test]
+fn a_command_that_prints_ends_quietly_when_nobody_reads_it() {
+    let home = Home::new("http://127.0.0.1:9", "");
+    for args in [
+        &["list"][..],
+        &["providers"],
+        &["config", "path"],
+        &["doctor"],
+    ] {
+        let mut process = home.unread(args);
+        exit_of(&mut process);
+        assert_eq!(
+            outcome(process),
+            (Some(141), String::new(), String::new()),
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["--provider", "zz", "one-shot", "x"][..],
+        &["stop", "nobody"],
+    ] {
+        let mut process = home.unread(args);
+        drop(process.stderr.take());
+        assert_eq!(exit_of(&mut process).code(), Some(1), "{args:?}");
+    }
 }
 
 #[test]
@@ -832,6 +960,27 @@ fn whoever_asked_learns_that_the_answer_was_cut_off() {
     );
     send_signal(&serve, libc::SIGTERM);
     exit_of(&mut serve);
+}
+
+/// The turn went on after the cut and ended well.
+#[test]
+fn whoever_asked_learns_that_an_answer_on_the_way_was_cut_off() {
+    let model = Model::start(vec![
+        Turn::CutOff("first\n", Some("true")),
+        Turn::Says("second"),
+        Turn::Says("third"),
+    ]);
+    let home = Home::new(&model.url, "");
+    let mut serve = home.piped(&["serve", "--name", "peer"]);
+    wait_for(|| home.registry().len() == 2);
+    let first = home.one_shot(&["ask", "peer", "hello"]);
+    let next = home.one_shot(&["ask", "peer", "hello"]);
+    send_signal(&serve, libc::SIGTERM);
+    exit_of(&mut serve);
+    let warning = "warning: [provider.ollama] length: the answer was cut off at the output \
+                   limit or the end of the context window\n";
+    assert_eq!(first, (Some(0), "first\n\nsecond\n".into(), warning.into()));
+    assert_eq!(next, (Some(0), "third\n".into(), String::new()));
 }
 
 /// What `one-shot --help` says about the registry.
@@ -928,6 +1077,7 @@ fn a_process_that_is_ended_ends_the_command_it_runs() {
                 unsafe { libc::kill(pid, signal) };
                 std::thread::sleep(Duration::from_millis(50));
                 unsafe { libc::kill(pid, signal) };
+                unsafe { libc::kill(pid, libc::SIGHUP) };
             }
             End::Stop => {
                 home.agent_cli().args(["stop", "it"]).output().unwrap();
@@ -948,6 +1098,27 @@ fn a_process_that_is_ended_ends_the_command_it_runs() {
             }
         }
     });
+}
+
+/// The outer one kills the inner one before the inner one's command has ended.
+#[test]
+fn a_nested_one_shot_leaves_no_registry_entry() {
+    let program = env!("CARGO_BIN_EXE_agent-cli");
+    let inner = format!("'{program}' --config config.toml one-shot go");
+    let deaf = "trap '' TERM; echo $$ > command.pid; while sleep 0.1; do :; done";
+    let deaf = json!({ "command": deaf, "timeout_ms": 600_000 });
+    let model = Model::start(vec![
+        Turn::Calls("bash", json!({ "command": inner })),
+        Turn::Calls("bash", deaf),
+    ]);
+    let home = Home::new(&model.url, "");
+    let mut outer = home.piped(&["one-shot", "go"]);
+    let command = home.process_of("command.pid");
+    assert_eq!(home.registry().len(), 2);
+    send_signal(&outer, libc::SIGTERM);
+    assert_eq!(exit_of(&mut outer).code(), Some(143));
+    wait_for(|| !runs(&command));
+    assert_eq!(home.registry(), Vec::<PathBuf>::new());
 }
 
 #[test]

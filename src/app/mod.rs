@@ -206,7 +206,7 @@ struct Session {
     input_tx: mpsc::Sender<AgentInput>,
     input_rx: mpsc::Receiver<AgentInput>,
     /// Shutdown coordination channel. Regardless of whether triggered by `/quit`, EOF, SIGINT,
-    /// SIGTERM or another agent, `shutdown_tx.send(true)` propagates to all tasks.
+    /// SIGTERM, SIGHUP or another agent, `shutdown_tx.send(true)` propagates to all tasks.
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     signal_task: tokio::task::JoinHandle<()>,
@@ -329,6 +329,7 @@ impl Session {
             to_main: None,
             history,
             outcome: crate::ipc::TurnOutcome::Answered,
+            cut_off: Vec::new(),
         });
 
         let history_path = config.log_dir()?.join("history.txt");
@@ -543,6 +544,7 @@ impl Session {
             max_children: self.config.spawn.max_children,
             max_context_tokens: self.config.history.max_context_tokens,
             permissions: self.state.permissions.clone(),
+            registry_dir: self.who.registry_dir.clone(),
             auto_approve: self.state.auto_approve.clone(),
             reuse_after_cancel: self.reuse_after_cancel,
             show_tool_calls: self.config.ui.show_tool_results,

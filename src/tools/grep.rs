@@ -147,7 +147,7 @@ impl Tool for GrepTool {
                     file_matched = true;
                     if matches!(parsed.output_mode.as_str(), "content") {
                         let lo = i.saturating_sub(before);
-                        let hi = (i + 1 + after).min(all_lines.len());
+                        let hi = (i + 1).saturating_add(after).min(all_lines.len());
                         for (j, ctx_line) in all_lines[lo..hi].iter().enumerate() {
                             let ln = lo + j + 1;
                             if parsed.line_numbers {
@@ -270,6 +270,24 @@ mod tests {
             .unwrap();
         assert!(out.content.contains("a.txt"));
         assert!(!out.content.contains("b.log"));
+    }
+
+    #[tokio::test]
+    async fn grep_with_huge_numbers() {
+        let dir = setup().await;
+        let file = dir.path().join("a.txt").display().to_string();
+        for (option, expected) in [
+            ("-A", "beta\nGAMMA"),
+            ("-B", "alpha\nbeta"),
+            ("-C", "alpha\nbeta\nGAMMA"),
+            ("head_limit", "beta"),
+        ] {
+            let mut args = json!({"pattern": "beta", "path": file, "-n": false});
+            args[option] = json!(u64::MAX);
+            let out = GrepTool.invoke(args, &ctx()).await.unwrap();
+            let found = out.content.replace(&format!("{file}:"), "");
+            assert_eq!(found, expected, "{option}");
+        }
     }
 
     #[tokio::test]

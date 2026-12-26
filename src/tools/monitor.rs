@@ -3,13 +3,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::agent::AgentEvent;
 use crate::error::Result;
-use crate::shell::ToolJob;
+use crate::shell::{next_line, ToolJob};
 use crate::tools::{Tool, ToolCtx, ToolOutput};
 
 pub struct MonitorTool;
@@ -72,12 +72,13 @@ impl Tool for MonitorTool {
             Err(e) => return Ok(ToolOutput::err(format!("spawn error: {e}"))),
         };
         let stdout = job.child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
         let mut stderr = job.child.stderr.take().expect("piped stderr");
 
         let mut collected: Vec<String> = Vec::new();
         let collect = async {
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut begun = Vec::new();
+            while let Ok(Some(line)) = next_line(&mut reader, &mut begun).await {
                 collected.push(line.clone());
                 if let Some(tx) = &ctx.event_tx {
                     let _ = tx
@@ -199,6 +200,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
             assert!(!late.exists(), "went on running: {command}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_stop_the_command() {
+        let command = "printf 'a\\n\\377b\\r\\n\\nc'";
+        let out = MonitorTool
+            .invoke(json!({"command": command, "timeout_ms": 5_000}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!((out.ok, out.content.as_str()), (true, "a\n\u{fffd}b\n\nc"));
+    }
+
+    #[tokio::test]
+    async fn a_huge_timeout_is_no_error() {
+        let out = MonitorTool
+            .invoke(
+                json!({"command": "echo done", "timeout_ms": u64::MAX}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.ok, out.content.as_str()), (true, "done"));
     }
 
     #[tokio::test]

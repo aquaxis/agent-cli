@@ -141,6 +141,13 @@ pub enum ProviderEvent {
         name: String,
         args: serde_json::Value,
     },
+    /// A call of a complete answer whose arguments are not JSON; `error` says
+    /// why. It is answered with an error, so that the model can repair it.
+    UnreadableCall {
+        id: String,
+        name: String,
+        error: String,
+    },
     /// The backend's own agent loop asks for a tool of agent-cli and goes on
     /// with the same turn once it has the result. Unlike `ToolUse` it does not
     /// end the answer: the stream stays open.
@@ -180,6 +187,7 @@ pub enum ProviderEvent {
     CutOff {
         message: String,
     },
+    /// The answer is complete. A stream that ends without it broke off.
     Done,
     Error {
         message: String,
@@ -297,6 +305,56 @@ pub(crate) fn join_user_since(messages: &[Message], sent: usize) -> String {
 /// "error decoding response body") stays grep-able.
 pub(crate) fn stream_mid_body(provider: &str, model: &str, raw: &str) -> String {
     format!("provider stream ended mid-body (provider {provider}, model {model}): {raw}")
+}
+
+/// The event for a call whose arguments came as text. None at all means that it
+/// is called without arguments.
+pub(crate) fn tool_use(id: String, name: String, arguments: &str) -> ProviderEvent {
+    if arguments.trim().is_empty() {
+        let args = serde_json::json!({});
+        return ProviderEvent::ToolUse { id, name, args };
+    }
+    match serde_json::from_str(arguments) {
+        Ok(args) => ProviderEvent::ToolUse { id, name, args },
+        Err(e) => ProviderEvent::UnreadableCall {
+            id,
+            name,
+            error: e.to_string(),
+        },
+    }
+}
+
+/// The error a service reports in a stream, if this event holds one. Some
+/// services send the field, empty, with every event.
+pub(crate) fn stream_error(kind: &str, event: &serde_json::Value) -> Option<ProviderEvent> {
+    use serde_json::Value;
+    let error = event.get("error")?;
+    let empty = match error {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(text) => text.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    };
+    if empty {
+        return None;
+    }
+    let message = error["message"].as_str().or(error.as_str());
+    let message = message.map_or_else(|| error.to_string(), str::to_string);
+    Some(ProviderEvent::Error {
+        message: format!("[provider.{kind}] error: {message}"),
+    })
+}
+
+/// The error for a stream that ended before it said that the answer is complete.
+/// Its calls may be incomplete, and after an error the agent runs none.
+pub(crate) fn ended_early(kind: &str, calls: &[&str]) -> ProviderEvent {
+    ProviderEvent::Error {
+        message: format!(
+            "[provider.{kind}] the stream ended before the answer was complete; not run: {}",
+            calls.join(", ")
+        ),
+    }
 }
 
 /// The notice for an answer a service ended with the reason `length`: at its

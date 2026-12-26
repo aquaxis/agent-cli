@@ -61,7 +61,7 @@ impl Tool for ReadTool {
         let start = parsed.offset.unwrap_or(1).saturating_sub(1) as usize;
         let start = start.min(lines.len());
         let end = match parsed.limit {
-            Some(l) => (start + l as usize).min(lines.len()),
+            Some(l) => start.saturating_add(l as usize).min(lines.len()),
             None => lines.len(),
         };
         let mut out = String::new();
@@ -119,6 +119,17 @@ mod tests {
         assert!(out.content.contains("3\tc"));
         assert!(!out.content.contains("1\ta"));
         assert!(!out.content.contains("4\td"));
+    }
+
+    #[tokio::test]
+    async fn read_with_a_huge_offset_or_limit() {
+        let f = write_tmp("a\nb\nc");
+        for (offset, expected) in [(2, "     2\tb\n     3\tc\n"), (u64::MAX, "")] {
+            let path = f.path().to_str().unwrap();
+            let args = json!({"file_path": path, "offset": offset, "limit": u64::MAX});
+            let out = ReadTool.invoke(args, &ctx()).await.unwrap();
+            assert_eq!((out.ok, out.content.as_str()), (true, expected));
+        }
     }
 
     #[tokio::test]

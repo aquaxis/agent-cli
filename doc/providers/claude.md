@@ -36,6 +36,13 @@ that the limit cut in half is not run; the message names it. If the answer also
 has complete tool calls, they run and the turn goes on. An answer that fills the
 model's context window is reported in the same way.
 
+A tool call of a complete answer whose input is not valid JSON is not run either. The
+model gets an error as its result and can call again.
+
+If the stream ends without a stop reason, its tool calls may be incomplete. None is
+run, and the prompt fails with
+`[provider.claude] the stream ended before the answer was complete`.
+
 ## Refused Requests
 
 The API can decline a request, or stop an answer halfway (stop reason `refusal`).

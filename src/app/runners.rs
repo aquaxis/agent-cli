@@ -14,7 +14,7 @@ use tokio::signal::unix::SignalKind;
 /// which would kill the agent immediately. With no console to answer tool
 /// approval, serve mode forces `auto_approve = true` and builds the agent with
 /// `approval_tx: None`, so it never blocks on a y/N prompt. Shutdown converges
-/// on `SIGINT` / `SIGTERM` (via the signal task) or an `IpcMessage::Shutdown`.
+/// on `SIGINT` / `SIGTERM` / `SIGHUP` (via the signal task) or an `IpcMessage::Shutdown`.
 pub async fn run_headless(config: Config, source: ConfigSource, args: RunArgs) -> Result<()> {
     serve(config, source, args, None).await
 }
@@ -38,7 +38,7 @@ pub(super) async fn serve(
     let model = provider.model().to_string();
 
     let who = Identity::new(&config, &args)?;
-    // SIGINT / SIGTERM handler. Before the socket: from there on there is
+    // SIGINT / SIGTERM / SIGHUP handler. Before the socket: from there on there is
     // something to clean up.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_task = shut_down_on_signal(shutdown_tx.clone());
@@ -140,6 +140,7 @@ pub(super) async fn serve(
         to_main,
         history,
         outcome: crate::ipc::TurnOutcome::Answered,
+        cut_off: Vec::new(),
     };
 
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(64);
@@ -352,7 +353,7 @@ async fn drain_agent(mut agent_handle: AgentTask) {
 /// stdout as the model produces it (the `Text` deltas, plain), and nothing else
 /// prints (the one-shot's output stays pipe-friendly: the answer alone, errors
 /// to stderr). Without a complete answer it exits non-zero: 1 after an error and
-/// at the iteration limit, 128 + the signal's number after SIGINT and SIGTERM.
+/// at the iteration limit, 128 + the signal's number after SIGINT, SIGTERM and SIGHUP.
 pub async fn run_oneshot(
     mut config: Config,
     source: ConfigSource,
@@ -441,6 +442,7 @@ pub async fn run_oneshot(
         to_main: None,
         history,
         outcome: crate::ipc::TurnOutcome::Answered,
+        cut_off: Vec::new(),
     };
 
     let (input_tx, input_rx) = mpsc::channel::<AgentInput>(8);
@@ -465,13 +467,9 @@ pub async fn run_oneshot(
         let ev = tokio::select! {
             biased;
             signal = termination.received() => {
-                cancel.cancel_own(usize::MAX);
-                // Nobody reads what the agent still says, and it does not wait
-                // for that.
-                drop(event_rx);
-                end_agent(agent_handle).await;
+                end_turn(&registry_handle, &cancel, event_rx, agent_handle).await;
                 if !turn_text.is_empty() && !turn_text.ends_with('\n') {
-                    println!();
+                    let _ = print_answer("\n");
                 }
                 exit_on_signal(signal, &registry_handle);
             }
@@ -480,14 +478,16 @@ pub async fn run_oneshot(
         let Some(ev) = ev else { break };
         match ev {
             AgentEvent::Text { delta } => {
-                print!("{delta}");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if let Err(e) = print_answer(&delta) {
+                    end_turn(&registry_handle, &cancel, event_rx, agent_handle).await;
+                    exit_unread(&e, &registry_handle);
+                }
                 turn_text.push_str(&delta);
             }
             AgentEvent::Error { message } => {
                 turn_errored = Some(message);
             }
-            AgentEvent::CutOff { message } => eprintln!("warning: {message}"),
+            AgentEvent::CutOff { message } => print_notice(&format!("warning: {message}")),
             AgentEvent::Info { message } if message == ITERATION_LIMIT_REACHED => {
                 limit_reached = true;
             }
@@ -500,22 +500,24 @@ pub async fn run_oneshot(
 
     if let Some(message) = turn_errored {
         if !turn_text.is_empty() && !turn_text.ends_with('\n') {
-            println!();
+            let _ = print_answer("\n");
         }
-        eprintln!("error: {message}");
+        print_notice(&format!("error: {message}"));
         registry_handle.cleanup();
         crate::shell::exit(1);
     }
     if !turn_text.ends_with('\n') {
-        println!();
+        if let Err(e) = print_answer("\n") {
+            exit_unread(&e, &registry_handle);
+        }
     }
     registry_handle.cleanup();
     if limit_reached {
-        eprintln!(
+        print_notice(&format!(
             "error: {ITERATION_LIMIT_REACHED}; the answer is incomplete \
              ([runtime] max_tool_iterations = {})",
             config.runtime.max_tool_iterations.max(1)
-        );
+        ));
         crate::shell::exit(1);
     }
     Ok(())
@@ -530,6 +532,22 @@ async fn agent_failure(agent_handle: &mut AgentTask) -> Option<String> {
         Ok(Err(e)) => Some(format!("the agent task failed: {e}")),
         Ok(Ok(Ok(()))) | Err(_) => None,
     }
+}
+
+/// End the turn of a one-shot before it is complete.
+async fn end_turn(
+    registry_handle: &RegistryHandle,
+    cancel: &CancelToken,
+    event_rx: mpsc::Receiver<AgentEvent>,
+    agent_handle: AgentTask,
+) {
+    // Before the wait: an agent-cli that runs this one as a command kills it
+    // 0.3 s after SIGTERM.
+    registry_handle.cleanup();
+    cancel.cancel_own(usize::MAX);
+    // Nobody reads what the agent still says, and it does not wait for that.
+    drop(event_rx);
+    end_agent(agent_handle).await;
 }
 
 /// Wait for the cancelled agent of a one-shot, which ends the programs it
@@ -549,11 +567,39 @@ fn exit_on_signal(signal: SignalKind, registry_handle: &RegistryHandle) -> ! {
     registry_handle.cleanup();
     let name = if signal == SignalKind::interrupt() {
         "SIGINT"
+    } else if signal == SignalKind::hangup() {
+        "SIGHUP"
     } else {
         "SIGTERM"
     };
-    eprintln!("error: stopped by {name} before the answer was complete");
+    print_notice(&format!(
+        "error: stopped by {name} before the answer was complete"
+    ));
     crate::shell::exit(128 + signal.as_raw_value());
+}
+
+/// The end of a one-shot whose answer cannot be written. If nobody reads it any
+/// more (`| head -1`), it ends without a message, with the exit code a shell
+/// gives for SIGPIPE.
+fn exit_unread(error: &std::io::Error, registry_handle: &RegistryHandle) -> ! {
+    registry_handle.cleanup();
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        crate::shell::exit(128 + libc::SIGPIPE);
+    }
+    print_notice(&format!("error: cannot write the answer: {error}"));
+    crate::shell::exit(1);
+}
+
+/// `print!` would panic where nobody reads stdout any more.
+fn print_answer(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
+}
+
+/// `eprintln!` for a stderr that may be closed as well.
+fn print_notice(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 #[cfg(test)]

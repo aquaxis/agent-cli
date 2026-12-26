@@ -29,7 +29,7 @@
 - Colour-coded output — the prompt and tool names in cyan, arguments in grey, tool results in dark yellow, the answer line and the startup banner in magenta, failures and errors in red, the approval prompt in yellow, and the scroll marker (`Message below`, while the log is scrolled back) in reverse video. The answer body itself is left uncoloured. Colour is written only to streams that are terminals, honours `NO_COLOR`, and can be forced or disabled with `[ui] color`.
 - Scriptable — pipe a question straight into `agent-cli run`, or query a running agent with `agent-cli ask <peer> <text>` and get just the answer on stdout. `agent-cli one-shot "<prompt>"` answers one prompt and exits — no REPL, not reachable for other agents — so scripts get exactly one answer per invocation (`--quiet` prints only the answer text, and errors on stderr).
 - Answers and notices are printed above the prompt, which is redrawn with what you had typed.
-- Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, or `SIGTERM` exits and cleans up the IPC socket and registry metadata automatically, within about a second when nothing runs. Working sub-agents get one second to stop and are then ended.
+- Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, `SIGTERM`, or `SIGHUP` (a closed terminal) exits and cleans up the IPC socket and registry metadata automatically, within about a second when nothing runs. Working sub-agents get one second to stop and are then ended.
 - Self-diagnostics with `agent-cli doctor` and a 5-stage smoke test with `agent-cli selftest` (Provider OK / bash tool / IPC / subprocess registration / subprocess AI response).
 - Self-update with `agent-cli update` — rebuilds from source into your install prefix, from `main` by default or from any tag/branch with `--ref`; `--check` reports the latest release without changing anything.
 - MCP client — declare external Model Context Protocol servers in `[[mcp.servers]]`; their tools are discovered at startup (by each sub-agent in the interactive start) over **stdio** (a subprocess) or **http** (Streamable HTTP to a URL) and offered to the agent as `mcp__<server>__<tool>`. Inspect them with `agent-cli mcp list`.
@@ -647,7 +647,7 @@ Any of the following terminates the process and removes the IPC socket (`<regist
 |--------|--------|
 | REPL command | `/quit` or `/exit` |
 | EOF | `Ctrl+D` (stdin close) |
-| Signal | `Ctrl+C` (on an empty line with nothing running) or `kill <pid>` (SIGTERM) |
+| Signal | `Ctrl+C` (on an empty line with nothing running), `kill <pid>` (SIGTERM), or closing the terminal (SIGHUP, unless it is ignored as under `nohup`) |
 
 ## Verification
 

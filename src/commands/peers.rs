@@ -287,7 +287,15 @@ pub async fn ask_and_receive(
     drop(reply_dir);
 
     match result {
-        Ok(Some(IpcMessage::PromptReply { text, outcome, .. })) => {
+        Ok(Some(IpcMessage::PromptReply {
+            text,
+            outcome,
+            cut_off,
+            ..
+        })) => {
+            for notice in cut_off {
+                eprintln!("warning: {notice}");
+            }
             reply_result(text, outcome).map_err(AppError::Other)
         }
         Ok(Some(other)) => Err(AppError::ipc(format!("unexpected reply: {:?}", other))),

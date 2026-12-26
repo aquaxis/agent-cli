@@ -131,8 +131,14 @@ Working as configured — the message names the rule that refused it.
   a warning because it can never match. The table is in
   [`doc/config.md` §12](config.md#12-permissions-allow-and-deny-rules).
 - **Check the pattern shape.** `bash(git:*)` matches the command's *leading
-  words*, so it matches `git status` but not `github-cli x`. Anything without a
-  `domain:` or other `:` is a glob over the whole argument.
+  words*, so it matches `git status` but not `github-cli x`. Only `bash` and
+  `monitor` have this form. Anything else is a glob over the whole argument. A
+  `webfetch` rule with a path or a scheme, or with a port after `domain:`, never
+  matches and gives a warning: write `webfetch(domain:github.com)`.
+- **Check the directory of a path rule.** A relative pattern means the working
+  directory: `read(.env*)` does not cover `sub/.env`, `read(**/.env*)` does. An
+  `allow` with a relative pattern covers neither the same file written as an
+  absolute path nor a path that leaves the directory with `..`.
 - **`!<command>` is never gated.** It is your own typing, not a tool call the
   model asked for. `[permissions] deny = ["bash(rm:*)"]` stops the model and
   leaves `!rm` alone; use `[shell] enabled = false` to turn `!` off.
@@ -356,7 +362,7 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
 ### Stray `claude` processes after exiting
 
 - Children are spawned with `kill_on_drop`, so a normal exit — `/quit`,
-  `Ctrl+D`, `Ctrl+C`, `SIGTERM` — leaves none behind. A `claude` process that
+  `Ctrl+D`, `Ctrl+C`, `SIGTERM`, `SIGHUP` — leaves none behind. A `claude` process that
   outlives the REPL was not started by `agent-cli`, unless `agent-cli` itself was
   killed (`kill -9`), which gives it no chance to end its child.
 
@@ -369,7 +375,7 @@ Behaviour below was checked with Claude Code `2.1.358`. For `codex-cli` see
 
 ### Stale sockets / JSON files remaining
 
-- Normally these are cleaned up automatically on process exit. Any of `/quit` / `/exit` / `Ctrl+D` / `Ctrl+C` (SIGINT) / `SIGTERM` triggers `IpcServer` and `RegistryHandle` `Drop` implementations that delete the socket and meta JSON, so leftovers are rare. This also holds while MCP servers are still connecting, and for `one-shot`.
+- Normally these are cleaned up automatically on process exit. Any of `/quit` / `/exit` / `Ctrl+D` / `Ctrl+C` (SIGINT) / `SIGTERM` / `SIGHUP` triggers `IpcServer` and `RegistryHandle` `Drop` implementations that delete the socket and meta JSON, so leftovers are rare. This also holds while MCP servers are still connecting, and for `one-shot`.
 - Exception: `SIGKILL` (`kill -9`) or an OS force-kill during a panic may leave remnants.
 - Running `agent-cli list` automatically cleans up stale entries (missing PID or missing socket).
 - Manual cleanup:
@@ -567,6 +573,7 @@ User-side workarounds (in recommended order):
 
 - **`the answer was cut off …`** — the answer reached the output limit or filled the context window. Raise `max_tokens`, use `/clear`, or ask for less at once. The prompt counts as failed, and what the model had written is shown. If the answer has complete tool calls, they run and the prompt goes on; a call cut in half does not run.
 - **`refusal: …`** / **`content_filter: …`** — the service declined the request, and no tool call of the answer runs. Use `/clear`, then put it differently; the service may go on refusing while the prompt is in the conversation.
+- **`the stream ended before the answer was complete; not run: …`** — the connection or the service ended the answer before its tool calls were known to be complete, and none of them ran. Send the prompt again.
 
 ### Cancelling a running turn
 
@@ -699,7 +706,7 @@ An agent manages its own peers with the `spawn`, `list_agents` and `stop_agent` 
 | `[shell] timed out after 120000 ms` | The command outran `[shell] timeout_ms` and the whole job was killed. Raise the setting, or run long jobs in another terminal |
 | The model does not seem to know the output | `[shell] context = false` keeps commands to yourself. With it on, the output is added to the conversation and is used from the **next** question onwards; `/clear` discards it like any other message |
 | The model got only part of a long output | `[shell] max_output_kb` bounds the copy the model receives, keeping the end of the output. The screen still showed everything, and the full text is in the conversation log |
-| A command survived after agent-cli was killed | `Esc`, the timeout, `/quit`, `Ctrl+D` and a `SIGTERM` shutdown all stop the job. A `SIGKILL`, or closing the terminal window outright, leaves no chance to clean up |
+| A command survived after agent-cli was killed | `Esc`, the timeout, `/quit`, `Ctrl+D`, `SIGTERM` and closing the terminal (`SIGHUP`) all stop the job. A `SIGKILL` leaves no chance to clean up |
 
 ### The mouse wheel does not scroll, or the mouse behaves oddly
 

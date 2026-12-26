@@ -160,7 +160,10 @@ impl Provider for LlamaCppProvider {
             resp.bytes_stream(),
             "llama.cpp",
             &self.model,
-            move |frame| handle_llamacpp_frame(frame, &mut state),
+            move |frame| match frame {
+                Some(frame) => handle_llamacpp_frame(frame, &mut state),
+                None => state.body_ended(),
+            },
         ))
     }
 }

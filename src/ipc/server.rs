@@ -338,6 +338,7 @@ mod tests {
             from: AgentId::new(),
             text: "hello reply".into(),
             outcome: None,
+            cut_off: Vec::new(),
         };
         let resp = client::send(&path, &msg).await.unwrap();
         assert!(

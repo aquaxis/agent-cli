@@ -366,7 +366,7 @@ it is delivered — and what it costs the peer.
 |---|---|---|
 | `"prompt"` (default) | Runs a turn and answers in its own session | `delivered to <id> as a prompt` |
 | `"report"` | **Adds it to its conversation and runs no turn** | `reported to <id> (…it runs no turn and sends no answer)` |
-| `"ask"` | Runs a turn and sends the answer back | the peer's answer text |
+| `"ask"` | Runs a turn and sends the answer back | the peer's answer text; if an earlier answer of that turn was cut off, `warning: …` lines and `reply:` stand before it |
 
 Pick by what the message *is*: `"ask"` when you need an answer, `"report"` when
 you are handing over a finished result, `"prompt"` when the peer should act on it
@@ -429,7 +429,7 @@ Runs a long-running shell command and collects its stdout lines, returning them 
 
 ### Return Value
 
-On `ok=true`, returns the collected stdout lines joined by newlines. On timeout, returns `ok=false` with the partial output plus `...[timed out after <N> ms]`. The command and everything it started are then ended as with `bash`, also on a cancel and when agent-cli ends; what `run_in_background` started goes on. Output on stderr is discarded.
+On `ok=true`, returns the collected stdout lines joined by newlines. On timeout, returns `ok=false` with the partial output plus `...[timed out after <N> ms]`. The command and everything it started are then ended as with `bash`, also on a cancel and when agent-cli ends; what `run_in_background` started goes on. Output on stderr is discarded. Bytes that are not UTF-8 are replaced.
 
 ## `glob`
 
@@ -510,6 +510,8 @@ Fetches a URL, converts HTML to readable text, and returns it so the model can a
 
 Returns `prompt: <prompt>\n\n<converted page text>` in `content`. The main conversation loop feeds this to the LLM, which answers `prompt`. On HTTP failure or non-text content, returns `ok=false`. The request is limited to 60 seconds, and text over 32,000 bytes is cut with `...[truncated]` at the end.
 
+A redirect is followed on the same host only, at most five times. For another host the result is an error that names the address (`not followed: … redirects to …`), and the model has to call `webfetch` again with it, so that the rules and the approval apply to that host too.
+
 ## Tool Disabling and Permission Control
 
 Two gates, with different jobs.
@@ -540,6 +542,8 @@ usable for `agent-cli serve` — a headless agent auto-approves unconditionally,
 so a deny rule is the only gate it has. The rules in force are printed by
 `/permissions`. Full reference in
 [`doc/config.md` §12](config.md#12-permissions-allow-and-deny-rules).
+
+Arguments that are not a JSON object are refused before step 2.
 
 With no `[permissions]` section, step 2 and 3 never fire and step 4 is always
 the y/N prompt — exactly the behaviour that predates the section.

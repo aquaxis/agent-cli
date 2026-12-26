@@ -299,6 +299,8 @@ struct Work {
     /// The prompt as the sub-agent is to get it, until it has.
     message: Option<String>,
     since: Instant,
+    /// Notices about answers that were cut off, for a peer that asked.
+    cut_off: Vec<String>,
     /// The open question: its number, and the task that waits for the user.
     asking: Option<(u64, AbortHandle)>,
     /// Set once it is cancelled: when the patience ends.
@@ -339,6 +341,8 @@ pub(super) struct TeamSetup {
     /// `[history] max_context_tokens`.
     pub(super) max_context_tokens: usize,
     pub(super) permissions: Arc<Ruleset>,
+    /// Where the rules look up an agent.
+    pub(super) registry_dir: PathBuf,
     pub(super) auto_approve: Arc<AtomicBool>,
     /// Whether a sub-agent can go on after a cancelled prompt. The backends
     /// with a session of their own may answer the next one with what was left
@@ -553,8 +557,12 @@ impl Team {
                 args,
             }) => self.asked(at, request, job, tool, args),
             SubEvent::Said(ToMain::CutOff { message }) => {
-                let name = &self.subs[at].name;
-                self.info(&format!("{name}: {message}"));
+                let sub = &mut self.subs[at];
+                let line = format!("{}: {message}", sub.name);
+                if let Some(work) = &mut sub.work {
+                    work.cut_off.push(message);
+                }
+                self.info(&line);
             }
             SubEvent::Said(ToMain::Done { job, outcome, text }) => {
                 if self.current_job(at) != Some(job) {
@@ -619,7 +627,11 @@ impl Team {
             Some(work) if !stale && work.cancel_by.is_none() => work,
             _ => return answer(false),
         };
-        let line = match self.setup.permissions.decide(&tool, &args) {
+        let line = match self
+            .setup
+            .permissions
+            .decide_call(&self.setup.registry_dir, &tool, &args)
+        {
             Decision::Deny(rule) => {
                 answer(false);
                 Some(format!(
@@ -734,6 +746,7 @@ impl Team {
             job,
             message: Some(message),
             since: Instant::now(),
+            cut_off: Vec::new(),
             asking: None,
             cancel_by: None,
         });
@@ -871,7 +884,12 @@ impl Team {
             question.abort();
         }
         let (key, name) = (sub.key, sub.name.clone());
-        let Work { job, since, .. } = work;
+        let Work {
+            job,
+            since,
+            cut_off,
+            ..
+        } = work;
         self.record.answer(job.id, key, &name, &outcome, text);
 
         let took = format_elapsed(since.elapsed());
@@ -912,12 +930,12 @@ impl Team {
         if let Some(message) = &ended_by {
             self.log(LogEvent::Error { message }).await;
         }
-        self.reply(job.origin, outcome, text);
+        self.reply(job.origin, outcome, text, cut_off);
         self.setup.view.prompt_ended();
     }
 
     /// Tell another agent that waits what became of its prompt.
-    fn reply(&mut self, origin: Origin, outcome: TurnOutcome, text: &str) {
+    fn reply(&mut self, origin: Origin, outcome: TurnOutcome, text: &str, cut_off: Vec<String>) {
         let Origin::Peer {
             reply_to: Some(socket),
             from,
@@ -929,6 +947,7 @@ impl Team {
             from: self.setup.id.clone(),
             text: outcome.reply_text(text),
             outcome: Some(outcome),
+            cut_off,
         };
         // Not awaited: a peer that does not listen must not hold up the others.
         self.replies.spawn(async move {
@@ -955,6 +974,7 @@ impl Team {
             Origin::Peer { from, reply_to },
             TurnOutcome::Failed { message },
             "",
+            Vec::new(),
         );
         self.setup.view.prompt_ended();
     }
@@ -1018,7 +1038,7 @@ impl Team {
             .collect();
         let dropped = waiting.len();
         for job in running.into_iter().chain(waiting) {
-            self.reply(job.origin, TurnOutcome::Cancelled, "");
+            self.reply(job.origin, TurnOutcome::Cancelled, "", Vec::new());
             self.setup.view.prompt_ended();
         }
         if stopped + dropped > 0 {

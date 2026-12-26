@@ -217,6 +217,7 @@ async fn setup_mock_peer(
                 from: AgentId::new(),
                 text: reply_text,
                 outcome,
+                cut_off: Vec::new(),
             };
             let _ = client::send(&reply_socket, &reply).await;
         }

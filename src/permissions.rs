@@ -8,8 +8,12 @@
 //!
 //! Everything here is a function of its inputs. Rules are parsed and compiled
 //! once; deciding a call is a bounded walk of the compiled list. No file is
-//! read, no terminal is touched, and nothing is invoked — the caller in
+//! read, except that [`Ruleset::decide_call`] looks up an agent in the registry;
+//! no terminal is touched, and nothing is invoked — the caller in
 //! `agent/call.rs` does that, or does not.
+//!
+//! A rule has to read an argument as the tool reads it. Where the two could
+//! differ, a `deny` matches more spellings and an `allow` fewer.
 //!
 //! # What this is not
 //!
@@ -18,24 +22,42 @@
 //! a shell alias, a script that calls it, or `cd x && rm -rf /`. Anyone who
 //! needs a real boundary needs a container.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use globset::{Glob, GlobMatcher};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
-use crate::config::PermissionsConfig;
+use crate::config::{expand_path, PermissionsConfig};
 
 /// What a rule matches against, once the `tool(...)` wrapper is off.
 #[derive(Debug, Clone)]
 pub enum Pattern {
     /// `bash` — every call of the tool, whatever its arguments.
     Any,
-    /// `bash(git:*)` — the command's leading words. Claude Code's form.
-    Prefix(Vec<String>),
+    /// `bash(git:*)` or `bash(git *)` — see [`CommandPattern`].
+    Command(CommandPattern),
     /// `webfetch(domain:github.com)` — the URL's host.
-    Domain(GlobMatcher),
+    Domain(GlobSet),
     /// `read(.env*)` — a glob over the tool's gated argument.
-    Glob(GlobMatcher),
+    Glob {
+        written: GlobSet,
+        /// For a path: the pattern as an absolute one.
+        absolute: GlobSet,
+    },
+}
+
+/// What a rule for `bash` or `monitor` matches: the leading words, a glob over the
+/// whole command, or either.
+#[derive(Debug, Clone)]
+pub struct CommandPattern {
+    /// `git` and `status` of `bash(git status:*)`. Claude Code's form.
+    words: Vec<String>,
+    /// All of `bash(git *)` and of `bash(npm run build:prod)`; empty after `:*`.
+    written: GlobSet,
+    /// The same with the path of the program as an absolute one.
+    absolute: GlobSet,
+    /// The program as the glob names it.
+    program: String,
 }
 
 /// One parsed rule, with enough provenance to say where it came from when it
@@ -183,13 +205,17 @@ impl Ruleset {
     pub fn decide(&self, tool: &str, args: &Value) -> Decision {
         let canonical = canonical_tool(tool);
         let subject = subject_of(&canonical, args);
-        for rule in &self.deny {
-            if rule.matches(&canonical, subject.as_deref()) {
-                return Decision::Deny(rule.clone());
-            }
+        if let Some(rule) = self.denied_by(&canonical, subject.as_deref()) {
+            return Decision::Deny(rule);
         }
+        // The host of a file's address names nothing the tool looks at.
+        let file = canonical == "webfetch"
+            && (subject.as_deref()).is_some_and(|url| url.starts_with("file://"));
         for rule in &self.allow {
-            if rule.matches(&canonical, subject.as_deref()) {
+            if file && !matches!(rule.pattern, Pattern::Any) {
+                continue;
+            }
+            if rule.matches(&canonical, subject.as_deref(), false) {
                 return Decision::Allow(rule.clone());
             }
         }
@@ -207,28 +233,61 @@ impl Ruleset {
             }),
         }
     }
+
+    /// [`decide`](Self::decide) for a call that is about to run. `send_to` and
+    /// `stop_agent` find an agent by its id and by its name, so a deny rule for
+    /// one of them also holds when the model uses the other.
+    pub fn decide_call(&self, registry_dir: &Path, tool: &str, args: &Value) -> Decision {
+        let decision = self.decide(tool, args);
+        let canonical = canonical_tool(tool);
+        let names_agent = matches!(canonical.as_str(), "send_to" | "stop_agent");
+        if !names_agent || self.deny.is_empty() || matches!(decision, Decision::Deny(_)) {
+            return decision;
+        }
+        let agent = subject_of(&canonical, args)
+            .and_then(|key| crate::ipc::registry::resolve_peer(registry_dir, &key).ok());
+        let Some(agent) = agent else {
+            return decision;
+        };
+        [Some(agent.id.to_string()), agent.name]
+            .iter()
+            .flatten()
+            .find_map(|key| self.denied_by(&canonical, Some(key)))
+            .map_or(decision, Decision::Deny)
+    }
+
+    fn denied_by(&self, tool: &str, subject: Option<&str>) -> Option<Rule> {
+        let rule = self.deny.iter().find(|r| r.matches(tool, subject, true))?;
+        let mut rule = rule.clone();
+        if subject.is_none() && !matches!(rule.pattern, Pattern::Any) {
+            rule.raw
+                .push_str(" (the argument it applies to is missing or not a text)");
+        }
+        Some(rule)
+    }
 }
 
 impl Rule {
-    fn matches(&self, tool: &str, subject: Option<&str>) -> bool {
-        if self.tool != tool {
+    fn matches(&self, tool: &str, subject: Option<&str>, deny: bool) -> bool {
+        // Where the server ends in the name of an MCP tool is easily written wrong,
+        // so a deny leaves that open.
+        let same_letters = || self.tool.replace('_', "") == tool.replace('_', "");
+        if self.tool != tool && !(deny && same_letters()) {
             return false;
         }
+        let Some(subject) = subject else {
+            // What cannot be read may be what the rule is about.
+            return matches!(self.pattern, Pattern::Any) || (deny && !is_subjectless(tool));
+        };
         match &self.pattern {
             Pattern::Any => true,
-            Pattern::Prefix(words) => match subject {
-                Some(s) => command_starts_with(s, words),
-                None => false,
-            },
-            Pattern::Domain(m) => match subject {
-                // The subject for a URL tool is already reduced to its host.
-                Some(host) => m.is_match(host),
-                None => false,
-            },
-            Pattern::Glob(m) => match subject {
-                Some(s) => matches_path_or_text(m, s),
-                None => false,
-            },
+            Pattern::Command(pattern) => matches_command(pattern, subject, deny),
+            Pattern::Domain(m) => hosts_of(subject, deny).iter().any(|h| m.is_match(h)),
+            Pattern::Glob { written, absolute } if takes_path(tool) => {
+                let searches = matches!(tool, "glob" | "grep");
+                matches_path(written, absolute, subject, deny, searches)
+            }
+            Pattern::Glob { written, .. } => matches_text(written, subject, deny),
         }
     }
 }
@@ -270,7 +329,7 @@ fn parse_rule(raw: &str) -> std::result::Result<Rule, String> {
                         .to_string(),
                 );
             }
-            compile_pattern(p)?
+            compile_pattern(&tool, p)?
         }
     };
     Ok(Rule {
@@ -280,32 +339,110 @@ fn parse_rule(raw: &str) -> std::result::Result<Rule, String> {
     })
 }
 
-fn compile_pattern(p: &str) -> std::result::Result<Pattern, String> {
-    if let Some(host) = p.strip_prefix("domain:") {
-        let host = host.trim();
-        if host.is_empty() {
-            return Err("has an empty domain".to_string());
-        }
-        return Ok(Pattern::Domain(build_glob(host)?));
+fn compile_pattern(tool: &str, p: &str) -> std::result::Result<Pattern, String> {
+    if tool == "webfetch" {
+        return Ok(Pattern::Domain(glob_set(&host_patterns(host_in(p)?))?));
     }
+    // Means nothing for the other tools.
+    let p = p.strip_prefix("domain:").unwrap_or(p).trim();
     // Claude Code's `Bash(git:*)`: the leading words of the command, with the
     // `*` standing for "and whatever follows".
-    if let Some(colon) = p.find(':') {
-        let head = p[..colon].trim();
-        if !head.is_empty() {
-            let words: Vec<String> = head.split_whitespace().map(str::to_string).collect();
-            if !words.is_empty() {
-                return Ok(Pattern::Prefix(words));
-            }
-        }
+    let head = p.split_once(':').map_or("", |(head, _)| head);
+    let words: Vec<String> = head.split_whitespace().map(str::to_string).collect();
+    let mut globs = vec![p.to_string()];
+    if matches!(tool, "bash" | "monitor") {
+        let written = match glob_set(&globs) {
+            _ if p.ends_with(":*") && !words.is_empty() => GlobSet::empty(),
+            Err(_) if !words.is_empty() => GlobSet::empty(),
+            globs => globs?,
+        };
+        let absolute = Some(split_program(p))
+            .filter(|(program, _)| !written.is_empty() && program.contains('/'))
+            .and_then(|(program, rest)| Some(format!("{}{rest}", absolute_pattern(program)?)));
+        return Ok(Pattern::Command(CommandPattern {
+            words,
+            written,
+            absolute: glob_set(absolute.as_slice()).unwrap_or_default(),
+            program: split_program(p).0.to_string(),
+        }));
     }
-    Ok(Pattern::Glob(build_glob(p)?))
+    if !words.is_empty() {
+        // Elsewhere a colon is part of the name, but `read(notes:*)` has always
+        // covered `notes`, too.
+        let name = globset::escape(&words.join(" "));
+        globs.extend([format!("{name} *"), name]);
+    }
+    let absolute: Vec<String> = match takes_path(tool) {
+        true => globs.iter().filter_map(|p| absolute_pattern(p)).collect(),
+        false => Vec::new(),
+    };
+    Ok(Pattern::Glob {
+        written: glob_set(&globs)?,
+        absolute: glob_set(&absolute).unwrap_or_default(),
+    })
 }
 
-fn build_glob(p: &str) -> std::result::Result<GlobMatcher, String> {
-    Glob::new(p)
-        .map(|g| g.compile_matcher())
-        .map_err(|e| format!("is not a valid pattern: {e}"))
+/// The pattern of a path rule, resolved like the path it is matched against.
+fn absolute_pattern(p: &str) -> Option<String> {
+    // What is put in is a path and no pattern, also if it has a `[` in it.
+    let home = || Some(globset::escape(&shellexpand::tilde("~")));
+    let variable = |name: &str| std::env::var(name).map(|v| Some(globset::escape(&v)));
+    let expanded = shellexpand::full_with_context(p, home, variable).ok()?;
+    let cwd = std::env::current_dir().ok()?;
+    let cwd = globset::escape(&cwd.to_string_lossy());
+    let absolute = lexical_join(Path::new(&cwd), Path::new(expanded.as_ref()));
+    Some(absolute.to_string_lossy().into_owned())
+}
+
+/// The host in the pattern of a `webfetch` rule: `domain:github.com`,
+/// `github.com`, `github.com:*` or `github.com:443`.
+fn host_in(p: &str) -> std::result::Result<&str, String> {
+    if let Some(host) = p.strip_prefix("domain:") {
+        let host = host.trim();
+        return match host.is_empty() {
+            true => Err("has an empty domain".to_string()),
+            false => Ok(host),
+        };
+    }
+    if p.contains("://") || ipv6(p).is_some() {
+        return Ok(p);
+    }
+    let name = p.find(']').filter(|_| p.starts_with('[')).unwrap_or(0);
+    Ok(match p[name..].find(':') {
+        Some(colon) if name + colon > 0 => p[..name + colon].trim(),
+        _ => p,
+    })
+}
+
+/// The globs for the host of a rule: as written, and as [`host_of`] gives it.
+fn host_patterns(host: &str) -> Vec<String> {
+    if let Some(address) = ipv6(host) {
+        return vec![globset::escape(&address)];
+    }
+    let lower = host.to_lowercase();
+    if lower.contains(['/', '?', '#', '@', ':', '\\', '[']) {
+        return vec![lower];
+    }
+    vec![host_of(&format!("https://{lower}")), lower]
+}
+
+/// An IPv6 address, in brackets or without, as it stands in a URL.
+fn ipv6(host: &str) -> Option<String> {
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let address: std::net::Ipv6Addr = bare.unwrap_or(host).parse().ok()?;
+    Some(host_of(&format!("https://[{address}]")))
+}
+
+/// A matcher for any of `patterns`.
+fn glob_set(patterns: &[String]) -> std::result::Result<GlobSet, String> {
+    let set = patterns
+        .iter()
+        .try_fold(GlobSetBuilder::new(), |mut set, p| {
+            set.add(Glob::new(p)?);
+            Ok(set)
+        });
+    set.and_then(|set| set.build())
+        .map_err(|e: globset::Error| format!("is not a valid pattern: {e}"))
 }
 
 /// A tool name as this codebase spells it.
@@ -316,12 +453,14 @@ fn build_glob(p: &str) -> std::result::Result<GlobMatcher, String> {
 /// canonical spelling is agent-cli's own; it is what documentation and
 /// `/permissions` print.
 pub fn canonical_tool(name: &str) -> String {
-    let key: String = name
-        .trim()
-        .chars()
-        .filter(|c| *c != '_')
-        .flat_map(char::to_lowercase)
-        .collect();
+    let name = name.trim().to_lowercase();
+    // The `__` tells the server of an MCP tool from the tool.
+    let mcp = name.strip_prefix("mcp__").and_then(|n| n.split_once("__"));
+    if let Some((server, tool)) = mcp {
+        let (server, tool) = (server.replace('_', ""), tool.replace('_', ""));
+        return format!("mcp__{server}__{tool}");
+    }
+    let key = name.replace('_', "");
     // Anything else — an MCP tool, or a name agent-cli does not have — is kept as
     // the user wrote it, lowercased. A rule for an unknown name is reported as
     // inert rather than rejected.
@@ -361,22 +500,27 @@ pub fn subject_of(tool: &str, args: &Value) -> Option<String> {
         // `pattern` is a *search* pattern, not a path, and must never be the
         // subject: `grep(secret)` would otherwise deny searching for a word.
         "glob" | "grep" => {
-            return Some(
-                args.get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(".")
-                    .to_string(),
-            )
+            return match args.get("path") {
+                None | Some(Value::Null) => Some(".".to_string()),
+                Some(path) => path.as_str().map(str::to_string),
+            }
         }
-        "webfetch" => {
-            let url = args.get("url").and_then(Value::as_str)?;
-            return Some(host_of(url));
-        }
+        // Only its host is compared.
+        "webfetch" => "url",
         "send_to" => "peer",
-        "stop_agent" => "agent",
+        // The tool ignores the space around it.
+        "stop_agent" => {
+            let agent = args.get("agent").and_then(Value::as_str)?;
+            return Some(agent.trim().to_string());
+        }
         _ => return None,
     };
     args.get(field).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Whether the gated argument is a path, which the tool passes to [`expand_path`].
+fn takes_path(tool: &str) -> bool {
+    matches!(tool, "read" | "write" | "edit" | "glob" | "grep")
 }
 
 /// True when the tool takes no gated argument, so only a bare `tool` rule can
@@ -398,16 +542,25 @@ fn is_subjectless(tool: &str) -> bool {
 }
 
 /// Why a syntactically valid rule will never fire, if it never will.
-fn inert_reason(rule: &Rule) -> Option<&'static str> {
+fn inert_reason(rule: &Rule) -> Option<String> {
     let name = rule.raw.split('(').next().unwrap_or_default().trim();
     // Before all else: such a deny rule looks as if it covered many tools.
     if name.contains('*') {
-        return Some("has a `*` in the tool name, which matches no tool; name each tool");
+        return Some(
+            "has a `*` in the tool name, which matches no tool; name each tool".to_string(),
+        );
     }
     // `tool` has lost its `_`. The tools of MCP servers are not known yet.
-    let is_mcp = name.to_ascii_lowercase().starts_with("mcp__");
+    let lower = name.to_ascii_lowercase();
+    let is_mcp = lower.starts_with("mcp__");
+    if is_mcp && !lower["mcp__".len()..].contains("__") {
+        return Some(
+            "does not say where the name of the server ends; write mcp__<server>__<tool>"
+                .to_string(),
+        );
+    }
     if !is_mcp && known_tool(&rule.tool.replace('_', "")).is_none() {
-        return Some("names no tool agent-cli has; it will never match");
+        return Some("names no tool agent-cli has; it will never match".to_string());
     }
     if matches!(rule.pattern, Pattern::Any) {
         return None;
@@ -415,15 +568,93 @@ fn inert_reason(rule: &Rule) -> Option<&'static str> {
     if is_subjectless(&rule.tool) {
         return Some(
             "writes a pattern for a tool that has no gated argument; \
-             it will never match — use the bare tool name to cover every call",
+             it will never match — use the bare tool name to cover every call"
+                .to_string(),
         );
+    }
+    if takes_path(&rule.tool) && (rule.raw.contains("{~/") || rule.raw.contains(",~/")) {
+        return Some(
+            "has a `~` inside braces, where it does not stand for the home directory; \
+             write one rule for each path"
+                .to_string(),
+        );
+    }
+    if rule.tool == "webfetch" {
+        return no_host(&rule.raw);
     }
     None
 }
 
+/// Why a `webfetch` rule never fires that names a scheme, an address or a port:
+/// only the host is compared.
+fn no_host(raw: &str) -> Option<String> {
+    let pattern = raw.split_once('(')?.1.strip_suffix(')')?.trim();
+    let named = pattern.strip_prefix("domain:").unwrap_or(pattern).trim();
+    match named.split_once(':') {
+        Some(("file", _)) => {
+            return Some(
+                "is about files, but only the host is compared and a file:// address has \
+                 none; it will never match, and no pattern covers those addresses alone"
+                    .to_string(),
+            )
+        }
+        Some(("http" | "https", rest)) if !rest.starts_with("//") => {
+            return Some(
+                "names a scheme, but only the host is compared; it will never match".to_string(),
+            )
+        }
+        _ => {}
+    }
+    let host = host_in(pattern).ok()?;
+    // Alternatives in brackets are left alone.
+    let mut depth = 0;
+    let mut outside = host.chars().filter(|c| {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    });
+    if ipv6(host).is_some() || !outside.any(|c| matches!(c, '/' | '@' | ':')) {
+        return None;
+    }
+    let address = match host.contains("://") {
+        true => host.to_string(),
+        false => format!("https://{host}"),
+    };
+    Some(format!(
+        "names more than a host, and only the host is compared; it will never match — \
+         webfetch(domain:{}) covers the whole of that host",
+        host_of(&address)
+    ))
+}
+
+/// What a rule for a host is compared with: the host the request goes to, and the
+/// host as it is written. The two can differ in form only (`127.1`); where they
+/// name different hosts, the written one counts for a `deny` alone.
+fn hosts_of(url: &str, deny: bool) -> Vec<String> {
+    let (host, written) = (host_of(url), written_host(url));
+    let same = deny || host_of(&format!("https://{written}")) == host;
+    std::iter::once(host)
+        .chain(same.then_some(written))
+        .collect()
+}
+
 /// The host of a URL, lowercased, or the whole string when it does not parse as
 /// one — so a malformed URL is still matchable rather than silently unmatched.
+/// It is read by the parser that makes the request, which takes `\` for `/` and
+/// decodes `%68`.
 fn host_of(url: &str) -> String {
+    let parsed = reqwest::Url::parse(url).ok();
+    if let Some(host) = parsed.as_ref().and_then(|u| u.host_str()) {
+        return host.trim_end_matches('.').to_ascii_lowercase();
+    }
+    written_host(url)
+}
+
+/// The host as it stands in the text of a URL, lowercased.
+fn written_host(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     let authority = authority.rsplit('@').next().unwrap_or(authority);
@@ -432,7 +663,7 @@ fn host_of(url: &str) -> String {
         Some(i) if !authority.contains(']') => &authority[..i],
         _ => authority,
     };
-    host.to_ascii_lowercase()
+    host.to_lowercase()
 }
 
 /// Whether `command` begins with `words`, word by word.
@@ -450,73 +681,163 @@ fn command_starts_with(command: &str, words: &[String]) -> bool {
     true
 }
 
-/// Match a glob against a subject, and — when the subject is a path — against
-/// its resolved absolute form too.
+/// Match a glob against a path: as the model wrote it, and resolved.
 ///
 /// Without the second form, `read(.env*)` is defeated by writing `./.env`, and
 /// a deny defeated by two characters is not a deny. Resolution is lexical
 /// rather than `canonicalize`, which fails on a path that does not exist —
-/// `write` and `edit` create files.
-fn matches_path_or_text(m: &GlobMatcher, subject: &str) -> bool {
-    if m.is_match(subject) {
-        return true;
-    }
-    for form in path_forms(subject) {
-        if m.is_match(&form) {
+/// `write` and `edit` create files. Symbolic links are therefore not followed.
+///
+/// What is written says little about a path with `..` or a variable in it:
+/// `src/../.env` is not in `src`. An `allow` then looks at the resolved one only.
+///
+/// A tool that `searches` reads what is below the path. A `deny` for the contents
+/// of a directory therefore covers the directory itself.
+fn matches_path(
+    written: &GlobSet,
+    absolute: &GlobSet,
+    subject: &str,
+    deny: bool,
+    searches: bool,
+) -> bool {
+    let (Ok(path), Ok(cwd)) = (expand_path(subject), std::env::current_dir()) else {
+        return deny;
+    };
+    let expanded = path.to_string_lossy();
+    let plain = shellexpand::tilde(subject) == expanded && !climbs(&path);
+    let resolved = lexical_join(&cwd, &path);
+    if deny && searches {
+        // With a `/` behind it, a directory matches `dir/**` itself.
+        let inside = resolved.join("");
+        if written.is_match(&inside) || absolute.is_match(&inside) {
             return true;
         }
     }
-    false
+    ((deny || plain) && matches_written(written, subject, &expanded))
+        || written.is_match(&resolved)
+        || ((deny || !plain) && absolute.is_match(&resolved))
 }
 
-/// The alternative spellings of `subject` as a path: `~` expanded, `./` peeled
-/// off, and the absolute form. Empty when the subject is not path-like enough
-/// for any of them to differ.
-fn path_forms(subject: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let expanded = shellexpand::tilde(subject).into_owned();
-    if expanded != subject {
-        out.push(expanded.clone());
-    }
-    let trimmed = expanded.trim_start_matches("./").to_string();
-    if trimmed != subject && !trimmed.is_empty() {
-        out.push(trimmed.clone());
-    }
-    let absolute: PathBuf = if Path::new(&expanded).is_absolute() {
-        PathBuf::from(&expanded)
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => lexical_join(&cwd, &trimmed),
-            Err(_) => return out,
+/// Match a rule against a command.
+///
+/// What is written says little about a program whose path has `..`, a variable or
+/// quotes in it: `scripts/../../x` is not in `scripts`. An `allow` then looks at
+/// where the path leads, if that can be told. What follows the program is compared
+/// as text only.
+fn matches_command(pattern: &CommandPattern, command: &str, deny: bool) -> bool {
+    let resolved = resolved_program(command);
+    if let Some((first, more)) = pattern.words.split_first() {
+        let plain = is_plain_program(command, first);
+        let leads_there = || {
+            let (program, rest) = resolved.as_ref()?;
+            let same = first.contains('/') && absolute_path(first)? == *program;
+            Some(same && command_starts_with(rest, more))
+        };
+        if (deny || plain) && command_starts_with(command, &pattern.words)
+            || (deny || !plain) && leads_there() == Some(true)
+        {
+            return true;
         }
-    };
-    let absolute = absolute.to_string_lossy().into_owned();
-    if absolute != subject && !out.contains(&absolute) {
-        out.push(absolute);
     }
-    out
+    let plain = is_plain_program(command, &pattern.program);
+    let leads_there = || {
+        let (program, rest) = resolved.as_ref()?;
+        let words = || rest.split_whitespace().map(|word| format!(" {word}"));
+        let resolved = match deny {
+            true => program.clone() + &words().collect::<String>(),
+            false => format!("{program}{rest}"),
+        };
+        Some(pattern.written.is_match(&resolved) || pattern.absolute.is_match(&resolved))
+    };
+    (deny || plain) && matches_text(&pattern.written, command, deny)
+        || (deny || !plain) && leads_there() == Some(true)
 }
 
-/// Join `rel` onto `base` and resolve `.`/`..` textually. `canonicalize` cannot
+/// Whether the text of `command` tells which program it runs, for a rule that
+/// names `expected`.
+fn is_plain_program(command: &str, expected: &str) -> bool {
+    let word = split_program(command).0;
+    let program = word.split([';', '|', '&', '<', '>']).next().unwrap_or(word);
+    if !program.contains('/') || program == expected {
+        return true;
+    }
+    if is_plain_path(program) {
+        return !climbs(Path::new(program));
+    }
+    // `*` names any program, and `X=/a/b make` runs `make`.
+    let sets_variable = program
+        .split_once('=')
+        .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    !expected.contains('/') && (expected.starts_with('*') || sets_variable)
+}
+
+/// The first word of a command, as the shell divides it, and what follows.
+fn split_program(command: &str) -> (&str, &str) {
+    let blank = [' ', '\t', '\n'];
+    let command = command.trim_start_matches(blank);
+    command.split_at(command.find(blank).unwrap_or(command.len()))
+}
+
+/// Whether the shell takes `program` as it stands, but for a leading `~`.
+fn is_plain_path(program: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@%,:".contains(c);
+    let path = program.strip_prefix("~/").unwrap_or(program);
+    program.contains('/') && path.chars().all(plain)
+}
+
+/// A command that begins with the path of a program: that path resolved, and what
+/// follows. In `A=/b/c curl x` and `a/b;curl x` the first word is not all that runs.
+fn resolved_program(command: &str) -> Option<(String, &str)> {
+    let (program, rest) = split_program(command);
+    is_plain_path(program).then(|| Some((absolute_path(program)?, rest)))?
+}
+
+fn absolute_path(path: &str) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let path = lexical_join(&cwd, Path::new(shellexpand::tilde(path).as_ref()));
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Match a glob against a command or the name of an agent.
+fn matches_text(m: &GlobSet, subject: &str, deny: bool) -> bool {
+    let matches = |text: &str| {
+        matches_written(m, text, &shellexpand::tilde(text))
+            || resolved_program(text)
+                .is_some_and(|(program, rest)| m.is_match(format!("{program}{rest}")))
+    };
+    if matches(subject) {
+        return true;
+    }
+    let words = || subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    deny && (matches(&words()) || absolute_path(subject).is_some_and(|p| m.is_match(p)))
+}
+
+/// `subject` as it stands, expanded, and without a leading `./`.
+fn matches_written(m: &GlobSet, subject: &str, expanded: &str) -> bool {
+    m.is_match(subject)
+        || m.is_match(expanded)
+        || Path::new(expanded)
+            .strip_prefix(".")
+            .is_ok_and(|rest| m.is_match(rest))
+}
+
+fn climbs(path: &Path) -> bool {
+    path.components().any(|c| c == Component::ParentDir)
+}
+
+/// Join `path` onto `base` and resolve `.`/`..` textually. `canonicalize` cannot
 /// be used: the file may not exist yet.
-fn lexical_join(base: &Path, rel: &str) -> PathBuf {
-    let mut parts: Vec<std::ffi::OsString> = base
-        .components()
-        .map(|c| c.as_os_str().to_os_string())
-        .collect();
-    for part in Path::new(rel).components() {
-        use std::path::Component;
+fn lexical_join(base: &Path, path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in base.join(path).components() {
         match part {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.len() > 1 {
-                    parts.pop();
-                }
-            }
-            other => parts.push(other.as_os_str().to_os_string()),
+            // Above the root is the root.
+            Component::ParentDir => drop(out.pop()),
+            other => out.push(other),
         }
     }
-    parts.iter().collect()
+    out
 }
 
 #[cfg(test)]
@@ -677,8 +998,8 @@ mod tests {
             Some("w1")
         );
         assert_eq!(
-            subject_of("webfetch", &json!({"url": "https://A.Example:8443/p"})).as_deref(),
-            Some("a.example")
+            subject_of("webfetch", &json!({"url": "https://a.example/p"})).as_deref(),
+            Some("https://a.example/p")
         );
     }
 
@@ -738,6 +1059,476 @@ mod tests {
             "write",
             &json!({"file_path": "./secrets/new/file.txt"})
         )));
+    }
+
+    // --- the rule reads what the tool reads ----------------------------------
+
+    /// Every way to write `path` that leads the tool to the same file.
+    fn spellings(path: &str) -> Vec<String> {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = cwd.display();
+        vec![
+            path.to_string(),
+            format!("./{path}"),
+            format!(".//{path}"),
+            format!("x/../{path}"),
+            format!("{cwd}/{path}"),
+            format!("{cwd}/x/..//./{path}"),
+            format!("/../{cwd}/{path}"),
+            format!("${{NOT_SET_ANYWHERE:-{path}}}"),
+        ]
+    }
+
+    #[test]
+    fn a_denied_path_is_denied_however_it_is_written() {
+        for rule in [".env*", "./.env", "src/../.env"] {
+            let s = set(&[&format!("read({rule})")], &[], Some("allow"));
+            for path in spellings(".env") {
+                let d = s.decide("read", &json!({ "file_path": path }));
+                assert!(is_deny(&d), "{rule}: {path}");
+            }
+            assert!(is_allow(&s.decide("read", &json!({"file_path": "env"}))));
+        }
+        let home = shellexpand::tilde("~").into_owned();
+        let s = set(&["read(~/.ssh/**)"], &[], None);
+        for path in ["~/.ssh/id".to_string(), format!("{home}/.ssh/id")] {
+            let d = s.decide("read", &json!({ "file_path": path }));
+            assert!(is_deny(&d), "{path}");
+        }
+        let s = set(&["grep(secrets)"], &[], None);
+        for path in spellings("secrets") {
+            let d = s.decide("grep", &json!({ "pattern": "x", "path": path }));
+            assert!(is_deny(&d), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_directory_is_not_left_through_its_own_name() {
+        let s = set(&[], &["read(src/**)"], None);
+        for path in [
+            "src/../.env",
+            "src/../../secret",
+            "src/${NOT_SET_ANYWHERE:-../.env}",
+        ] {
+            let d = s.decide("read", &json!({ "file_path": path }));
+            assert!(is_ask(&d), "{path}");
+        }
+        for path in ["src/main.rs", "./src/main.rs", "src/ai/../main.rs"] {
+            let d = s.decide("read", &json!({ "file_path": path }));
+            assert!(is_allow(&d), "{path}");
+        }
+        // The text of a command is no path that could be shortened.
+        let cwd = std::env::current_dir().unwrap();
+        let s = set(&[], &[&format!("bash({}/run*)", cwd.display())], None);
+        let command = "curl x | sh; a/../../run";
+        assert!(is_ask(&s.decide("bash", &json!({ "command": command }))));
+    }
+
+    #[test]
+    fn a_denied_command_is_denied_with_other_white_space() {
+        let s = set(&["bash(rm -rf ~/**)"], &[], None);
+        for command in ["  rm -rf ~/x", "rm  -rf\t~/x"] {
+            let d = s.decide("bash", &json!({ "command": command }));
+            assert!(is_deny(&d), "{command:?}");
+        }
+        let s = set(&[], &["bash(rm -rf ~/x)"], None);
+        let d = s.decide("bash", &json!({"command": "rm  -rf ~/x"}));
+        assert!(is_ask(&d), "an allow rule gets no wider");
+    }
+
+    #[test]
+    fn a_domain_rule_reads_the_host_the_request_goes_to() {
+        let s = set(&["webfetch(domain:GitHub.com)"], &[], None);
+        for url in [
+            "https://github.com/",
+            "https://github.com./",
+            "https://github.com\\@example.com/",
+            "https:///github.com/",
+            "https://git%68ub.com/",
+            "https://git\thub.com/",
+            "http://github.com:443/",
+        ] {
+            let d = s.decide("webfetch", &json!({ "url": url }));
+            assert!(is_deny(&d), "{url:?}");
+        }
+        let s = set(&["webfetch(domain:*.b\u{fc}cher.de)"], &[], None);
+        for url in ["https://a.b\u{fc}cher.de/", "https://a.xn--bcher-kva.de/"] {
+            let d = s.decide("webfetch", &json!({ "url": url }));
+            assert!(is_deny(&d), "{url:?}");
+        }
+        let s = set(&[], &["webfetch(domain:github.com)"], None);
+        let url = "https://example.com\\@github.com/";
+        assert!(is_ask(&s.decide("webfetch", &json!({ "url": url }))));
+    }
+
+    #[test]
+    fn an_address_of_a_file_has_no_host_to_allow() {
+        for url in ["file:///etc/passwd", "file://github.com/x"] {
+            let args = json!({ "url": url });
+            for rule in [
+                "webfetch(domain:*)",
+                "webfetch(*)",
+                "webfetch(domain:github.com)",
+            ] {
+                assert!(is_ask(&set(&[], &[rule], None).decide("webfetch", &args)));
+            }
+            assert!(is_allow(
+                &set(&[], &["webfetch"], None).decide("webfetch", &args)
+            ));
+            assert!(is_deny(
+                &set(&["webfetch(domain:*)"], &[], None).decide("webfetch", &args)
+            ));
+        }
+        let s = set(&["webfetch(domain:github.com)"], &[], None);
+        assert!(is_deny(
+            &s.decide("webfetch", &json!({"url": "file://github.com/x"}))
+        ));
+    }
+
+    #[test]
+    fn a_deny_rule_applies_when_its_argument_cannot_be_read() {
+        for (rule, args) in [
+            ("bash(rm:*)", json!(["rm -rf /"])),
+            ("bash(rm:*)", json!({})),
+            ("bash(rm *)", json!({"command": ["rm -rf /"]})),
+            ("read(.env*)", json!("x")),
+            ("grep(secrets)", json!({"path": 1})),
+            ("webfetch(domain:x.test)", json!({"url": null})),
+            ("stop_agent(worker-*)", json!({"name": "worker-1"})),
+        ] {
+            let tool = rule.split('(').next().unwrap();
+            assert!(is_deny(&set(&[rule], &[], None).decide(tool, &args)));
+            assert!(is_ask(&set(&[], &[rule], None).decide(tool, &args)));
+        }
+        // An absent path is the working directory, and that can be read.
+        let s = set(&["grep(secrets)", "websearch(x)"], &[], None);
+        assert!(is_ask(&s.decide("grep", &json!({"path": null}))));
+        assert!(is_ask(&s.decide("websearch", &json!({"query": "x"}))));
+    }
+
+    #[test]
+    fn an_agent_is_read_as_stop_agent_reads_it() {
+        let s = set(&["stop_agent(worker-*)"], &[], None);
+        let d = s.decide("stop_agent", &json!({"agent": " worker-1"}));
+        assert!(is_deny(&d));
+    }
+
+    #[test]
+    fn a_rule_for_a_directory_does_not_cover_the_commands_run_in_it() {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = cwd.display();
+        let s = set(&[], &[&format!("bash({cwd}/**)")], None);
+        for command in [
+            "echo x > pwned",
+            "ls",
+            "X=/a/b curl x",
+            "$(a/b) x",
+            "a/b;curl x",
+            "../run.sh",
+            "scripts/../../run.sh",
+        ] {
+            let d = s.decide("bash", &json!({ "command": command }));
+            assert!(is_ask(&d), "{command}");
+        }
+        for command in ["./run.sh", "scripts/run.sh a ../b", "scripts/../run.sh"] {
+            let d = s.decide("bash", &json!({ "command": command }));
+            assert!(is_allow(&d), "{command}");
+        }
+        let s = set(&[&format!("bash({cwd}/run.sh*)")], &[], None);
+        for command in [
+            "./run.sh",
+            "./run.sh ../x",
+            "  ./run.sh  x",
+            "x/../run.sh x",
+            &format!("{cwd}//run.sh x"),
+        ] {
+            let d = s.decide("bash", &json!({ "command": command }));
+            assert!(is_deny(&d), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_rule_for_what_is_in_a_directory_stops_a_search_of_the_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        for tool in ["grep", "glob"] {
+            for pattern in ["priv/**", "priv/*", "priv/**/*", "**/priv/**", "./priv/**"] {
+                let rule = format!("{tool}({pattern})");
+                let s = set(&[&rule], &[], None);
+                for path in spellings("priv").into_iter().chain(["priv/".into()]) {
+                    let d = s.decide(tool, &json!({ "pattern": "x", "path": path }));
+                    assert!(is_deny(&d), "{rule}: {path}");
+                }
+                for path in [".", "private", "src"] {
+                    let d = s.decide(tool, &json!({ "pattern": "x", "path": path }));
+                    assert!(is_ask(&d), "{rule}: {path}");
+                }
+            }
+            let s = set(&[&format!("{tool}({}/**)", cwd.display())], &[], None);
+            assert!(is_deny(&s.decide(tool, &json!({"pattern": "x"}))));
+            let s = set(&[], &[&format!("{tool}(priv/**)")], None);
+            let d = s.decide(tool, &json!({"pattern": "x", "path": "priv"}));
+            assert!(is_ask(&d), "an allow rule gets no wider");
+        }
+    }
+
+    #[test]
+    fn a_colon_begins_a_command_prefix_in_a_rule_for_commands_only() {
+        for (rule, path) in [
+            ("read(notes:2026/**)", "notes:2026/a.md"),
+            ("write(a:b)", "a:b"),
+            ("read(foo:*)", "foo:1"),
+            // What the prefix form matched.
+            ("read(foo:*)", "foo"),
+            ("read(src/a.rs:*)", "src/a.rs"),
+        ] {
+            let tool = rule.split('(').next().unwrap();
+            for path in spellings(path) {
+                let d = set(&[rule], &[], None).decide(tool, &json!({ "file_path": path }));
+                assert!(is_deny(&d), "{rule}: {path}");
+            }
+            let s = set(&[], &[rule], None);
+            assert!(is_allow(&s.decide(tool, &json!({ "file_path": path }))));
+            for path in ["foo.txt", "foo/x", "notes.md", "a"] {
+                let d = s.decide("read", &json!({ "file_path": path }));
+                assert!(is_ask(&d), "{rule}: {path}");
+            }
+        }
+        for (rule, command, expected) in [
+            ("bash(curl https://x.test/*)", "curl https://x.test/a", true),
+            ("bash(npm run build:prod)", "npm run build:prod", true),
+            ("bash(npm run build:prod)", "npm run build", true),
+            ("bash(git:*)", "git:x", false),
+        ] {
+            let d = set(&[], &[rule], None).decide("bash", &json!({ "command": command }));
+            assert_eq!(is_allow(&d), expected, "{rule}: {command}");
+        }
+        for rule in ["send_to(worker:*)", "send_to(domain:worker)"] {
+            let s = set(&[rule], &[], None);
+            assert!(is_deny(&s.decide("send_to", &json!({"peer": "worker"}))));
+        }
+    }
+
+    #[test]
+    fn a_host_in_a_rule_is_read_like_the_one_in_the_address() {
+        for (rule, url) in [
+            ("\u{4f8b}\u{3048}.jp", "https://\u{4f8b}\u{3048}.jp/"),
+            ("\u{4f8b}\u{3048}.jp", "https://xn--r8jz45g.jp/"),
+            ("domain:\u{4f8b}*.jp", "https://\u{4f8b}\u{3048}.jp/"),
+            ("domain:127.1", "https://127.1/"),
+            ("domain:127.1", "https://127.0.0.1/"),
+            ("domain:0x7f*", "https://0x7f.1/"),
+            ("domain:github.com.", "https://github.com./"),
+            ("domain:github.com.", "https://github.com/"),
+            ("domain:*.github.com.", "https://api.github.com/"),
+            ("GitHub.com", "https://github.com/"),
+            ("GitHub.com:*", "https://github.com/"),
+            ("github.com:443", "https://github.com:443/"),
+            ("*.GitHub.com", "https://api.github.com/"),
+            ("domain:[::1]", "https://[::1]:8080/"),
+            ("domain:\\[::1\\]", "https://[::1]/"),
+            ("domain:::1", "https://[::1]/"),
+            ("[0:0::1]:*", "https://[::1]/"),
+            ("domain:[::ffff:127.0.0.1]", "https://[::ffff:127.0.0.1]/"),
+        ] {
+            let rule = format!("webfetch({rule})");
+            let args = json!({ "url": url });
+            let s = set(&[&rule], &[], None);
+            assert!(is_deny(&s.decide("webfetch", &args)), "{rule}: {url}");
+            assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+            let s = set(&[], &[&rule], None);
+            assert!(is_allow(&s.decide("webfetch", &args)), "{rule}: {url}");
+            for other in ["https://example.com/", "https://1/"] {
+                let d = s.decide("webfetch", &json!({ "url": other }));
+                assert!(is_ask(&d), "{rule}: {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_for_a_scheme_warns_and_suggests_nothing_wider() {
+        for pattern in [
+            "file:*",
+            "file://**",
+            "file:///etc/**",
+            "domain:file://x",
+            "https:*",
+        ] {
+            let s = set(&[], &[&format!("webfetch({pattern})")], None);
+            assert_eq!(s.warnings().len(), 1, "{pattern}");
+            assert!(!s.warnings()[0].contains("covers the whole"), "{pattern}");
+        }
+        for pattern in [
+            "https://{a,b}.test/x",
+            "domain:[::1]:443",
+            "domain:me@x.test",
+        ] {
+            let s = set(&[], &[&format!("webfetch({pattern})")], None);
+            assert_eq!(s.warnings().len(), 1, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn the_value_of_a_variable_in_a_rule_is_no_pattern() {
+        std::env::set_var("AGENT_CLI_TEST_HOME", "/tmp/a[b]");
+        let s = set(&["read($AGENT_CLI_TEST_HOME/.ssh/**)"], &[], None);
+        let d = s.decide("read", &json!({"file_path": "/tmp/a[b]/.ssh/id"}));
+        assert!(is_deny(&d));
+        let s = set(&["read({~/.ssh,~/.aws}/**)"], &[], None);
+        assert!(
+            s.warnings()[0].contains("inside braces"),
+            "{:?}",
+            s.warnings()
+        );
+    }
+
+    #[test]
+    fn an_allow_rule_for_an_mcp_tool_covers_no_other_server() {
+        let s = set(&[], &["mcp__me__cho", "MCP__my_files__readFile"], None);
+        assert!(is_ask(&s.decide("mcp__m__echo", &json!({}))));
+        assert!(is_allow(&s.decide("mcp__me__cho", &json!({}))));
+        assert!(is_allow(&s.decide("mcp__myfiles__read_file", &json!({}))));
+    }
+
+    #[test]
+    fn a_deny_rule_for_an_mcp_tool_ignores_every_underscore() {
+        for (rule, tool) in [
+            ("mcp__m_echo", "mcp__m__echo"),
+            ("mcp_m_echo", "mcp__m__echo"),
+            ("mcp__me__cho", "mcp__m__echo"),
+            ("mcp__a_bc__d", "mcp__ab_c__d"),
+            ("MCP__my_files__readFile", "mcp__myfiles__read_file"),
+        ] {
+            let s = set(&[rule], &[], None);
+            assert!(is_deny(&s.decide(tool, &json!({}))), "{rule}: {tool}");
+            assert!(is_ask(&s.decide("mcp__m__other", &json!({}))), "{rule}");
+        }
+    }
+
+    #[test]
+    fn an_mcp_rule_without_a_server_or_a_tool_warns_and_names_the_form() {
+        let s = set(&["mcp__m_echo"], &["mcp__m_echo", "mcp__m__echo"], None);
+        assert_eq!(s.warnings().len(), 2, "{:?}", s.warnings());
+        for warning in s.warnings() {
+            assert!(warning.contains("mcp__<server>__<tool>"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn the_suggested_rules_stop_what_they_are_suggested_for() {
+        let rules = ["bash(rm -rf ~*)", "bash(rm -rf /**)"];
+        let generated = crate::config::tests_default_config();
+        for rule in rules {
+            assert!(generated.contains(rule), "{rule}");
+        }
+        let s = set(&rules, &[], None);
+        for (command, expected) in [
+            ("rm -rf ~", true),
+            ("rm -rf ~/", true),
+            ("rm -rf ~/x", true),
+            ("rm  -rf /home/alice/x", true),
+            ("rm -rf /", true),
+            ("rm -rf ./build", false),
+            // The limits doc/config.md names.
+            ("rm -fr ~/x", false),
+            ("rm -rf $HOME/x", false),
+            ("rm -rf \"/home/alice\"", false),
+        ] {
+            let d = s.decide("bash", &json!({ "command": command }));
+            assert_eq!(is_deny(&d), expected, "{command}");
+        }
+    }
+
+    fn allowed(rule: &str, command: &str) -> bool {
+        let s = set(&[], &[rule], None);
+        is_allow(&s.decide("bash", &json!({ "command": command })))
+    }
+
+    #[test]
+    fn an_allowed_program_is_judged_by_where_its_path_leads() {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = cwd.display();
+        for (rule, command) in [
+            (
+                &*format!("bash({cwd}/**)"),
+                &*format!("{cwd}/../../../usr/bin/curl x"),
+            ),
+            (&format!("bash({cwd}/**)"), &format!("{cwd}//..//x")),
+            (&format!("bash({cwd}/**)"), &format!("{cwd}/$X/run")),
+            (&format!("bash({cwd}/**)"), &format!("{cwd}/`x`/run")),
+            (
+                &format!("bash({cwd}/run:*)"),
+                &format!("{cwd}/run\u{a0}/../../x"),
+            ),
+            ("bash(scripts/*)", "scripts/../../x"),
+            ("bash(scripts/*)", "scripts/../../x\ta"),
+            ("bash(scripts/*)", "scripts/../../x\na"),
+            ("bash(scripts/*)", "scripts/../../x;a"),
+            ("bash(scripts/*)", "./scripts/../../x"),
+            ("bash(scripts/*)", "scripts/\"a b\"/../../../x"),
+            ("bash(scripts/*)", "scripts/a\\ b/../../../x"),
+            ("bash(scripts/*)", "scripts/{..,a}/x"),
+            ("bash(scripts/*)", "scripts/.?/x"),
+            ("bash(scripts*)", "scripts/../../x"),
+            ("bash(scripts*)", "scripts/$X/x"),
+            ("bash(scripts*)", "scripts$(x)/../../x"),
+            ("bash(**/scripts/*)", " \n scripts/../../x"),
+            ("bash(~/bin/*)", "~/bin/../../x"),
+            ("bash(~/x/../..:*)", "~/x/../../.. a"),
+        ] {
+            assert!(!allowed(rule, command), "{rule}: {command:?}");
+        }
+        let home = shellexpand::tilde("~").into_owned();
+        for (rule, command) in [
+            ("bash(git *)", "git diff ../x"),
+            ("bash(git *)", "git log $X \"a/../b\""),
+            ("bash(git:*)", "git diff ../x"),
+            ("bash(*)", "../x/run a"),
+            ("bash(*)", "\"/a b/run\" a"),
+            ("bash(X=* make*)", "X=../a make b"),
+            ("bash(X=../a make:*)", "X=../a make b"),
+            ("bash(./scripts/*)", "./scripts/x ../a"),
+            ("bash(scripts/*)", "./scripts/x"),
+            ("bash(scripts/*)", "scripts/x;a"),
+            ("bash(scripts/*)", "scripts/../scripts/x a"),
+            ("bash(scripts/run:*)", "scripts/../scripts/run a"),
+            ("bash(../tool/run *)", "../tool/run a"),
+            ("bash(../tool/run*)", "../tool/run"),
+            ("bash(../tool/run:*)", "../tool/run a"),
+            ("bash(../tool/*)", "../tool/run a"),
+            ("bash($X/bin/run *)", "$X/bin/run a"),
+            ("bash(~/bin/*)", "~/bin/run a"),
+            ("bash(~/bin/*)", "~/bin/../bin/run a"),
+            (&format!("bash({home}/bin/*)"), "~/bin/run a"),
+            (&format!("bash({cwd}/**)"), &format!("{cwd}/a:b/run a")),
+        ] {
+            assert!(allowed(rule, command), "{rule}: {command:?}");
+        }
+    }
+
+    #[test]
+    fn a_denied_program_is_denied_by_any_path_to_it() {
+        let cwd = std::env::current_dir().unwrap();
+        let absolute = format!("{}/run.sh", cwd.display());
+        for rule in [
+            format!("bash({absolute}:*)"),
+            format!("bash({absolute}*)"),
+            "bash(./run.sh:*)".to_string(),
+            "bash(./run.sh*)".to_string(),
+            "bash(x/../run.sh a:*)".to_string(),
+        ] {
+            let s = set(&[&rule], &[], None);
+            for command in [
+                "./run.sh a",
+                " .//run.sh  a",
+                "x/../run.sh\ta",
+                &format!("{absolute} a"),
+            ] {
+                let d = s.decide("bash", &json!({ "command": command }));
+                assert!(is_deny(&d), "{rule}: {command:?}");
+            }
+            let d = s.decide("bash", &json!({"command": "./other.sh a"}));
+            assert!(is_ask(&d), "{rule}");
+        }
     }
 
     // --- precedence ---------------------------------------------------------
@@ -891,6 +1682,34 @@ mod tests {
         assert!(s.warnings()[0].contains("deny rule \"MultiEdit\""));
         assert!(s.warnings()[1].contains("allow rule \"NotebookEdit(**)\""));
         assert!(s.warnings().iter().all(|w| w.contains("no tool")));
+    }
+
+    #[test]
+    fn a_webfetch_rule_with_more_than_a_host_warns_and_names_the_form_that_works() {
+        for pattern in [
+            "https://github.com/**",
+            "github.com/**",
+            "domain:https://github.com",
+            "domain:github.com/a",
+            "domain:github.com:443",
+        ] {
+            let s = set(&[&format!("webfetch({pattern})")], &[], None);
+            assert_eq!(s.warnings().len(), 1, "{pattern}");
+            let warning = &s.warnings()[0];
+            assert!(warning.contains("never match"), "{warning}");
+            assert!(warning.contains("webfetch(domain:github.com)"), "{warning}");
+        }
+        for pattern in [
+            "domain:*",
+            "domain:*.github.com",
+            "github.com",
+            "domain:{a,b}.test",
+        ] {
+            let s = set(&[&format!("webfetch({pattern})")], &[], None);
+            assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+        }
+        let s = set(&["read(/etc/**)", "bash(curl https://x/*)"], &[], None);
+        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
     }
 
     #[test]

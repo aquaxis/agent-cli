@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use super::answer::{Answer, AnswerEnd};
 use super::call::{
-    cancel_tool_results, failed_tool_results, report_result, CallEnd, CallScope,
+    cancel_tool_results, failed_tool_results, refuse_call, report_result, CallEnd, CallScope,
     BROKEN_OFF_TOOL_OUTPUT, CANCELLED_TOOL_OUTPUT,
 };
 use super::{Agent, AgentEvent, AgentInput, Inbox};
@@ -36,6 +36,7 @@ impl Agent {
         // before it began does.
         self.cancel.begin_turn(own);
         self.outcome = TurnOutcome::Answered;
+        self.cut_off.clear();
         self.provider.begin_turn();
 
         // Mark the turn boundary for the REPL's progress indicator. Emitted
@@ -106,7 +107,7 @@ impl Agent {
                 self.finish_answered(event_tx, answer).await;
                 return Ok(());
             }
-            if self.run_tools(&scope, &answer.tools).await? {
+            if self.run_tools(&scope, &answer).await? {
                 return Ok(());
             }
             // Call provider again with tool results
@@ -194,7 +195,7 @@ impl Agent {
 
     /// Tell the user that the answer was cut off. The calls in it still run;
     /// without any the turn ends here, and has failed.
-    async fn report_cut_off(&self, scope: &CallScope<'_>, answer: &mut Answer) {
+    async fn report_cut_off(&mut self, scope: &CallScope<'_>, answer: &mut Answer) {
         let Some(message) = answer.cut_off.take() else {
             return;
         };
@@ -205,6 +206,7 @@ impl Agent {
             answer.error.get_or_insert_with(|| message.clone());
             AgentEvent::Error { message }
         } else {
+            self.cut_off.push(message.clone());
             if let Some(main) = &self.to_main {
                 let message = message.clone();
                 let _ = main.send(ToMain::CutOff { message });
@@ -216,12 +218,9 @@ impl Agent {
 
     /// Run the calls of one answer in their order. Returns whether the turn was
     /// cancelled meanwhile.
-    async fn run_tools(
-        &mut self,
-        scope: &CallScope<'_>,
-        tools: &[(String, String, Value)],
-    ) -> Result<bool> {
+    async fn run_tools(&mut self, scope: &CallScope<'_>, answer: &Answer) -> Result<bool> {
         let (event_tx, log) = (scope.event_tx, scope.log);
+        let tools = &answer.tools;
         for (at, (id, name, args)) in tools.iter().enumerate() {
             // This call and those after it, for whoever ends the turn before
             // they have a result.
@@ -230,9 +229,13 @@ impl Agent {
                 self.finish_cancelled(event_tx, log, unresolved).await?;
                 return Ok(true);
             }
-            let end = self
-                .run_call(scope, name, args, std::future::pending())
-                .await;
+            let end = match answer.unreadable.get(&at) {
+                Some(why) => refuse_call(scope, name, args, why).await,
+                None => {
+                    self.run_call(scope, name, args, std::future::pending())
+                        .await
+                }
+            };
             let CallEnd::Finished(result) = end else {
                 self.finish_cancelled(event_tx, log, unresolved).await?;
                 return Ok(true);

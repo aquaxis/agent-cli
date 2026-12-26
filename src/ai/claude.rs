@@ -7,8 +7,8 @@ use crate::ai::pairing::{as_object, paired};
 use crate::ai::stream::{sse_events, FrameOutcome};
 use crate::ai::tool_bridge::to_anthropic_tools;
 use crate::ai::{
-    Capabilities, EventStream, Message, Provider, ProviderContext, ProviderError, ProviderEvent,
-    ToolSpec,
+    ended_early, tool_use, Capabilities, EventStream, Message, Provider, ProviderContext,
+    ProviderError, ProviderEvent, ToolSpec,
 };
 use crate::config::{Config, ConfigSource};
 use crate::error::{AppError, Result};
@@ -392,7 +392,10 @@ impl Provider for ClaudeProvider {
             resp.bytes_stream(),
             "claude",
             &self.model,
-            move |frame| handle_frame(frame, &mut state),
+            move |frame| match frame {
+                Some(frame) => handle_frame(frame, &mut state),
+                None => state.body_ended(),
+            },
         ))
     }
 }
@@ -419,6 +422,8 @@ pub(crate) struct ClaudeParseState {
     /// The blocks so far, to be sent back as they came.
     content: Vec<Value>,
     keeper: Option<Keeper>,
+    /// A stop reason has arrived.
+    stopped: bool,
 }
 
 impl ClaudeParseState {
@@ -431,16 +436,19 @@ impl ClaudeParseState {
         }
     }
 
-    /// Hand the call over. One whose input is no JSON counts as called without
-    /// arguments.
+    /// Hand the call over. One whose input is no JSON is sent back without
+    /// arguments, as it stands in the history.
     fn finish_call(&mut self) -> Option<ProviderEvent> {
         let mut call = self.call.take()?;
-        let args = serde_json::from_str(&call.input).unwrap_or(Value::Object(Default::default()));
-        call.block["input"] = as_object(&args);
         let text = |key: &str| call.block[key].as_str().unwrap_or("").to_string();
         let (id, name) = (text("id"), text("name"));
+        let event = tool_use(id, name, &call.input);
+        call.block["input"] = match &event {
+            ProviderEvent::ToolUse { args, .. } => as_object(args),
+            _ => json!({}),
+        };
         self.content.push(call.block);
-        Some(ProviderEvent::ToolUse { id, name, args })
+        Some(event)
     }
 
     /// The block that ends is part of the answer. A text block without text
@@ -468,6 +476,30 @@ impl ClaudeParseState {
             keeper.keep(std::mem::take(&mut self.content));
         }
         last
+    }
+
+    /// The body has ended without `message_stop`.
+    pub(crate) fn body_ended(&mut self) -> FrameOutcome {
+        let mut events = Vec::new();
+        if self.stopped {
+            events.extend(self.finish());
+        } else {
+            let blocks = self
+                .content
+                .iter()
+                .chain(self.call.as_ref().map(|c| &c.block));
+            let calls: Vec<_> = blocks
+                .filter(|b| b["type"] == "tool_use")
+                .map(|b| b["name"].as_str().unwrap_or(""))
+                .collect();
+            if !calls.is_empty() {
+                events.push(ended_early(self.kind, &calls));
+            }
+        }
+        FrameOutcome {
+            events,
+            done: self.stopped,
+        }
     }
 
     /// The error for an answer the service declined to give or to finish. None
@@ -591,6 +623,7 @@ pub(crate) fn handle_frame(frame: &str, state: &mut ClaudeParseState) -> FrameOu
         "message_delta" => {
             let delta = &v["delta"];
             if let Some(reason) = delta["stop_reason"].as_str() {
+                state.stopped = true;
                 if reason == "refusal" {
                     events.push(state.refused(&delta["stop_details"]));
                 }
@@ -612,6 +645,9 @@ pub(crate) fn handle_frame(frame: &str, state: &mut ClaudeParseState) -> FrameOu
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown error")
                 .to_string();
+            // Said once is enough: no call of this answer runs.
+            state.call = None;
+            state.content.clear();
             events.push(ProviderEvent::Error { message: msg });
         }
         _ => {}
