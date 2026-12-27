@@ -43,9 +43,8 @@ Changing `base_url` allows operation with OpenAI-compatible gateways, enterprise
 
 ```bash
 export OPENAI_API_KEY="sk-..."
-# doctor uses config's provider.kind
-agent-cli --config ./codex.toml doctor
-# selftest can override with --provider
+# doctor and selftest check the config's provider.kind, or the one of --provider
+agent-cli doctor --provider codex
 agent-cli selftest --provider codex
 ```
 
@@ -62,6 +61,6 @@ agent-cli selftest --provider codex
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `env var OPENAI_API_KEY not set` | Not set | `export OPENAI_API_KEY=...` |
+| `env var OPENAI_API_KEY not set` | Not set or empty | `export OPENAI_API_KEY=...`, or remove `api_key_env` if the server at `base_url` needs no key |
 | `HTTP 401` | Key expired or organization restriction | Try a different API key |
 | Incomplete response | Model does not support function calling | Change model |

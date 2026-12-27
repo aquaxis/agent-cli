@@ -56,11 +56,11 @@ kind = "strata"
 api_key_env = "STRATA_API_KEY"
 ```
 
-The configured-unset variable keeps the usual codex-provider construction error (`env var STRATA_API_KEY not set`) — a typo must not become a silent unauthenticated request.
+A configured variable that is not set or empty is the usual codex-provider construction error (`env var STRATA_API_KEY not set`) — a typo must not become a silent unauthenticated request.
 
 ## Keyless codex in general
 
-The keyless form is a property of the codex provider now, not of the alias: `[provider.codex]` **without `api_key_env`** connects keyless the same way — useful for any OpenAI-compatible server that requires no authentication. A codex config that names an `api_key_env` behaves exactly as before.
+The keyless form is a property of the codex provider now, not of the alias: `[provider.codex]` **without `api_key_env`** connects keyless the same way — useful for any OpenAI-compatible server that requires no authentication. A codex config that names an `api_key_env` needs a key in that variable.
 
 ## Supported Features
 
@@ -96,6 +96,6 @@ agent-cli selftest --provider strata  # 5-stage smoke test against the engine
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `error sending request ... connection refused` at the first turn | The Strata engine is not running | Start it (its web UI must answer at `http://127.0.0.1:8080` first) |
-| `env var <NAME> not set` at startup | `[provider.strata]` names an `api_key_env` whose variable is unset | Export the variable, or remove `api_key_env` for the keyless default |
+| `env var <NAME> not set` at startup | `[provider.strata]` names an `api_key_env` whose variable is unset or empty | Export the variable, or remove `api_key_env` for the keyless default |
 | `HTTP 404` on `/v1/chat/completions` | `base_url` missing the `/v1` suffix, or an old engine build | Use `http://127.0.0.1:8080/v1`; update the engine |
 | Tool calls never fire | The loaded model builds without tool calls | Reload with a full-size or Coder variant (tool use served on all sizes, but a too-small quant may weaken it) |

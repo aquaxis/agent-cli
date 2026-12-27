@@ -534,6 +534,15 @@ pub fn derive_hint(status: Option<u16>, body: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    // Before the 429 rule: it comes with that status, but waiting does not help.
+    if lower.contains("insufficient_credits") {
+        return Some(
+            "The credit of your account with the provider is used up. \
+             Waiting does not help: add credit in the provider's console, \
+             or set the key of another account in the environment variable pointed to by `api_key_env`."
+                .to_string(),
+        );
+    }
     // Before the 401 rule: OpenCode Go rejects a request without a stable
     // session id, and a model it does not serve comes back as 401 — neither is
     // a key problem, and the key rule below would claim it is.
@@ -695,6 +704,19 @@ mod diagnostics_tests {
     fn hint_for_rate_limit() {
         let hint = derive_hint(Some(429), "rate_limit_exceeded").expect("hint");
         assert!(hint.contains("Rate limit"));
+    }
+
+    #[test]
+    fn hint_for_used_up_credit_does_not_say_to_wait() {
+        let body = r#"{"error":{"code":"insufficient_credits","message":"rate limit"}}"#;
+        let hint = derive_hint(Some(429), body).expect("hint");
+        assert!(hint.contains("credit"), "{hint}");
+        assert!(!hint.contains("Rate limit"), "{hint}");
+        for code in ["rate_limit_exceeded", "concurrency_limit"] {
+            let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+            let hint = derive_hint(Some(429), &body).expect("hint");
+            assert!(hint.contains("Rate limit"), "{code}: {hint}");
+        }
     }
 
     #[test]

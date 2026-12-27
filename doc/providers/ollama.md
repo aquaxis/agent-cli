@@ -60,9 +60,8 @@ If the server reports an error after the answer has begun, the prompt fails with
 
 ```bash
 ollama serve &
-# doctor uses config's provider.kind
-agent-cli --config ./ollama.toml doctor
-# selftest can override with --provider
+# doctor and selftest check the config's provider.kind, or the one of --provider
+agent-cli doctor --provider ollama
 agent-cli selftest --provider ollama
 ```
 

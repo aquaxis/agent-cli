@@ -83,7 +83,7 @@ base_url    = "http://192.168.1.20:8080/v1"   # sample: the machine Maya runs on
 api_key_env = "MAYA_API_KEY"                  # name of the variable, not the key
 ```
 
-The key is then sent as `Authorization: Bearer`. If the variable is not set, the backend
+The key is then sent as `Authorization: Bearer`. If the variable is not set or empty, the backend
 does not start (`env var MAYA_API_KEY not set`), and no request goes out without the key.
 The connection is plain HTTP, so the key and the prompts cross the network unencrypted.
 
@@ -104,7 +104,7 @@ agent-cli doctor                          # settings and connection
 agent-cli selftest --provider maya        # 5-stage smoke test
 ```
 
-`doctor` checks the `kind` of the configuration; `--provider` does not change it.
+`doctor` checks the `kind` of the configuration, or the one given with `--provider`.
 Stages 1 and 5 of `selftest` need the server; stages 2–4 do not.
 
 ## Known Limitations
@@ -130,7 +130,7 @@ Stages 1 and 5 of `selftest` need the server; stages 2–4 do not.
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | Connection error on the first prompt | Maya is not running, or it uses another port | Start it, or correct `base_url` |
-| `env var <NAME> not set` | `api_key_env` names a variable that is not set | Set the variable, or remove `api_key_env` if Maya has no key |
+| `env var <NAME> not set` | `api_key_env` names a variable that is not set or empty | Set the variable, or remove `api_key_env` if Maya has no key |
 | `HTTP 401`, `missing or wrong API key` | Maya was started with `--api-key` | Set `api_key_env` as above, and check the key |
 | `HTTP 404` | `/v1` is missing in `base_url` | Use `http://127.0.0.1:8080/v1` |
 | `HTTP 503` | Maya is starting, loading a model or updating | Wait and send the prompt again; agent-cli does not repeat it |

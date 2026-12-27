@@ -48,8 +48,8 @@ impl CodexProvider {
             ),
         };
         // Keyless when there is NO `api_key_env`, neither written nor a default
-        // of the kind: no header is sent. A configured-but-unset variable
-        // keeps the missing-key construction error, verbatim.
+        // of the kind: no header is sent. A configured variable that is unset
+        // or blank is the missing-key construction error.
         let api_key = match &entry.api_key_env {
             None => None,
             Some(env) => Some(api_key_from_env(kind_label, env).ok_or_else(|| {
@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_key_counts_as_not_set_for_coralbricks_only() {
+    fn a_blank_key_counts_as_not_set() {
         for (at, blank) in ["", " \t\n"].into_iter().enumerate() {
             let env = format!("AGENT_CLI_TEST_BLANK_KEY_{at}");
             std::env::set_var(&env, blank);
@@ -318,13 +318,13 @@ mod tests {
                 .unwrap();
                 CodexProvider::from_config(&cfg, &ConfigSource::default())
             };
-            let err = match build("coralbricks") {
-                Ok(_) => panic!("{blank:?} is no key"),
-                Err(e) => e.to_string(),
-            };
-            assert!(err.contains(&format!("env var {env} not set")), "{err}");
-            for kind in ["codex", "strata", "maya"] {
-                assert_eq!(build(kind).unwrap().api_key.as_deref(), Some(blank));
+            for kind in ["codex", "strata", "maya", "coralbricks"] {
+                let err = match build(kind) {
+                    Ok(_) => panic!("{kind}: {blank:?} is no key"),
+                    Err(e) => e.to_string(),
+                };
+                let expected = format!("env var {env} not set");
+                assert!(err.contains(kind) && err.contains(&expected), "{err}");
             }
         }
     }

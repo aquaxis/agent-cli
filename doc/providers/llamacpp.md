@@ -73,9 +73,8 @@ extensions to the OpenAI schema; the llama.cpp server honors them on
 
 ```bash
 ./llama-server --port 8080 -m model.gguf &
-# doctor uses config's provider.kind
-agent-cli --config ./llamacpp.toml doctor
-# selftest can override with --provider
+# doctor and selftest check the config's provider.kind, or the one of --provider
+agent-cli doctor --provider llama.cpp
 agent-cli selftest --provider llama.cpp
 ```
 

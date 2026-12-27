@@ -118,12 +118,8 @@ Check the Anthropic console for currently available models.
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
-# doctor uses config's provider.kind; to check claude,
-# set kind = "claude" in the config file or pass a dedicated config
-agent-cli doctor                 # when config file has claude
-agent-cli --config ./claude.toml doctor
-
-# selftest can override with --provider
+# doctor and selftest check the config's provider.kind, or the one of --provider
+agent-cli doctor --provider claude
 agent-cli selftest --provider claude
 ```
 

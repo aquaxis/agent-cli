@@ -791,7 +791,9 @@ fn a_signal_to_a_one_shot_ends_the_program_it_runs() {
     assert_eq!(home.registry(), Vec::<PathBuf>::new());
 }
 
-/// As `agent-cli one-shot … | head -1`.
+/// As `agent-cli one-shot … | head -1`. The program goes on writing, whether it is
+/// read or not: a process forked by another test can hold the reader for a moment,
+/// and a single line would then be written without an error.
 #[test]
 fn a_one_shot_ends_when_nobody_reads_the_answer() {
     let home = Home::new("http://127.0.0.1:9", "");
@@ -801,8 +803,8 @@ say() { echo '{"type":"item.completed","item":{"id":"i","type":"agent_message","
 echo $$ > codex.pid
 say
 while [ ! -e go ]; do sleep 0.05; done
-say
-exec sleep 600
+trap '' PIPE
+while [ -e go ]; do say 2>/dev/null; sleep 0.05; done
 "#;
     std::fs::write(&codex, script).unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);

@@ -99,7 +99,7 @@ agent-cli doctor                            # settings, key and connection
 agent-cli selftest --provider coralbricks   # 5-stage smoke test
 ```
 
-`doctor` checks the `kind` of the configuration; `--provider` does not change it.
+`doctor` checks the `kind` of the configuration, or the one given with `--provider`.
 Both send short requests to the service, which are billed. `agent-cli providers` shows
 whether the variable is set and sends nothing.
 
@@ -137,6 +137,6 @@ The codes are those in the documents of the service.
 | `env var CORALBRICKS_API_KEY not set` | The variable is not set or empty, or your key is in `CORAL_API_KEY` | Set the variable, or `api_key_env = "CORAL_API_KEY"` |
 | `HTTP 401`, `invalid_api_key` | The key is wrong or was revoked. A new key can take about 30 seconds to work | Check the key, or create a new one |
 | `HTTP 404`, `model_not_accepted` or `model_retired` | The service does not serve this `model` | Take an id from the model list |
-| `HTTP 429`, `insufficient_credits` | The prepaid credit is used up. The hint of agent-cli speaks of a rate limit here; the `detail` line is right | Add credit |
+| `HTTP 429`, `insufficient_credits` | The prepaid credit is used up. Waiting does not help | Add credit |
 | `HTTP 429`, `rate_limit_exceeded` or `concurrency_limit` | Too many requests for the key or the account, for example from several agents | Wait, or run fewer agents at once |
 | `HTTP 503`, `overloaded` | No free capacity, mostly with `-value` models | Send the prompt again later, or choose a model without `-value` |

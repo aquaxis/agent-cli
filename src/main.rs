@@ -159,6 +159,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Doctor => {
             let mut cfg = config::load(&source)?;
+            let args = &cli.run_args;
+            cfg.apply_overrides(args.provider.as_deref(), args.model.as_deref());
             commands::doctor(&mut cfg, &source).await
         }
         // `update` depends only on compile-time identity + the network, not on

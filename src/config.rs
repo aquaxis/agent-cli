@@ -79,11 +79,13 @@ pub fn expand_path(p: &str) -> Result<PathBuf> {
 }
 
 /// The API key of the backend `kind` in the variable `env`; `None` if it is not
-/// set. `coralbricks` never works without a key, so a blank value counts as not
-/// set there. The other kinds take the value as it is.
+/// set. For the kinds on the codex wire a blank value counts as not set: a named
+/// variable without a key must not become a request without one. The other kinds
+/// take the value as it is.
 pub fn api_key_from_env(kind: &str, env: &str) -> Option<String> {
     let key = std::env::var(env).ok()?;
-    (kind != "coralbricks" || !key.trim().is_empty()).then_some(key)
+    let on_codex_wire = kind == "codex" || CODEX_WIRE_KINDS.iter().any(|k| k.kind == kind);
+    (!on_codex_wire || !key.trim().is_empty()).then_some(key)
 }
 
 /// Format an API key value for masked display.

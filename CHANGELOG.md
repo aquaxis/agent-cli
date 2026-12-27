@@ -2,6 +2,20 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.79.1]
+
+### Changed
+
+- **An empty variable counts as not set for `codex`, `strata` and `maya`**, as it already did for `coralbricks`. If `api_key_env` names a variable that is empty or holds only spaces, the backend no longer starts and says `env var … not set`; `doctor` and `providers` show it as `NOT set`. Before, requests went out with an empty key. If your server needs no key, remove `api_key_env`; otherwise put the key into the variable.
+
+### Fixed
+
+- **`agent-cli doctor` follows `--provider` and `--model`.** It checked the configured backend and model whatever the options said.
+- **The hint for used-up credit no longer speaks of a rate limit.** When the service answers `insufficient_credits`, as CoralBricks does with `HTTP 429`, the hint now says that the credit is used up and that waiting does not help.
+- The link to the guide in the entry for 0.42.0 of this file works again.
+
+Docs updated: doc/config.md, doc/troubleshooting.md, doc/usage.md, doc/providers/claude.md, doc/providers/codex.md, doc/providers/coralbricks.md, doc/providers/llamacpp.md, doc/providers/maya.md, doc/providers/ollama.md, doc/providers/strata.md.
+
 ## [0.79.0]
 
 ### Added
@@ -613,7 +627,7 @@ Docs updated: README.md, README_ja.md, CONTRIBUTING.md, doc/architecture.md, doc
   lost thread (the CLI's "no rollout found for thread id" signature)
   clears the recorded id and the next turn re-enters fresh; a timed-out
   child is killed likewise. New guide
-  [`doc/providers/codex-code.md`](doc/providers/codex-code.md).
+  [`doc/providers/codex-code.md`](doc/providers/codex-cli.md).
 - `agent-cli providers` reports the resolved `codex` binary for the
   codex-code backend, and `agent-cli doctor` checks it plus `--version`
   when `provider.kind = "codex-code"`.

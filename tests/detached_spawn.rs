@@ -6,6 +6,7 @@
 //! made — the agent only registers and idles until stopped (the same approach
 //! as the `selftest` subprocess stages).
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -823,40 +824,96 @@ fn coralbricks_without_its_variable_says_so_and_sends_nothing() {
 
 /// The address leads nowhere, should a request go out after all.
 #[test]
-fn a_blank_key_of_coralbricks_is_reported_as_not_set() {
+fn a_blank_key_is_reported_as_not_set() {
     const VAR: &str = "AGENT_CLI_TEST_BLANK_KEY";
+    const KINDS: [&str; 4] = ["codex", "strata", "maya", "coralbricks"];
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("c.toml");
-    let section = |kind: &str| {
+    let sections = KINDS.map(|kind| {
         format!(
             "[provider.{kind}]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"{VAR}\"\n"
         )
-    };
+    });
+    for kind in KINDS {
+        let text = format!(
+            "[provider]\nkind = \"{kind}\"\n{}[runtime]\nlog_dir = {:?}\n",
+            sections.concat(),
+            tmp.path().join("log")
+        );
+        std::fs::write(&path, text).unwrap();
+        for blank in ["", "  "] {
+            let run = |command: &str| {
+                let args = ["--config", path.to_str().unwrap(), command];
+                let out = isolated_with(tmp.path(), &args, &[(VAR, blank)]);
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                (out.status.success(), text)
+            };
+            let (_, text) = run("providers");
+            let end = format!("env {VAR}: NOT set");
+            let shown = |l: &str| l.contains(&format!("- {kind} ")) && l.ends_with(&end);
+            assert!(text.lines().any(shown), "{kind}: {text}");
+            let (ok, text) = run("doctor");
+            assert!(!ok, "{text}");
+            assert!(text.contains(&format!("{VAR} ... NOT set")), "{text}");
+            assert!(text.contains(&format!("env var {VAR} not set")), "{text}");
+        }
+    }
+}
+
+/// The configuration selects a backend that nobody serves.
+#[test]
+fn doctor_checks_the_provider_and_the_model_of_the_options() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (seen, request) = std::sync::mpsc::channel();
+    // Ends with the test process if no request comes.
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (mut text, mut part) = (Vec::new(), [0; 4096]);
+        let body = loop {
+            let read = stream.read(&mut part).unwrap();
+            assert!(read > 0, "the request is incomplete");
+            text.extend_from_slice(&part[..read]);
+            let text = String::from_utf8_lossy(&text);
+            let body = text.split_once("\r\n\r\n").map(|(_, body)| body);
+            if let Some(Ok(body)) = body.map(serde_json::from_str::<serde_json::Value>) {
+                break body;
+            }
+        };
+        let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        stream.write_all(answer).unwrap();
+        seen.send(body).unwrap();
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("c.toml");
     let text = format!(
-        "[provider]\nkind = \"coralbricks\"\n{}{}[runtime]\nlog_dir = {:?}\n",
-        section("coralbricks"),
-        section("maya"),
+        "[provider]\nkind = \"ollama\"\n\
+         [provider.ollama]\nbase_url = \"http://127.0.0.1:9\"\n\
+         [provider.maya]\nbase_url = \"{url}/v1\"\nmodel = \"from-file\"\n\
+         [runtime]\nlog_dir = {:?}\n",
         tmp.path().join("log")
     );
     std::fs::write(&path, text).unwrap();
-    for blank in ["", "  "] {
-        let run = |command: &str| {
-            let args = ["--config", path.to_str().unwrap(), command];
-            let out = isolated_with(tmp.path(), &args, &[(VAR, blank)]);
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            (out.status.success(), text)
-        };
-        let (_, text) = run("providers");
-        for (kind, state) in [("coralbricks", "NOT set"), ("maya", "set")] {
-            let end = format!("env {VAR}: {state}");
-            let shown = |l: &str| l.contains(&format!("- {kind} ")) && l.ends_with(&end);
-            assert!(text.lines().any(shown), "{kind}: {text}");
-        }
-        let (ok, text) = run("doctor");
-        assert!(!ok, "{text}");
-        assert!(text.contains(&format!("{VAR} ... NOT set")), "{text}");
-        assert!(text.contains(&format!("env var {VAR} not set")), "{text}");
-    }
+    let doctor = |options: &[&str]| {
+        let args = [&["--config", path.to_str().unwrap(), "doctor"], options].concat();
+        let out = isolated_with(tmp.path(), &args, &[("NO_PROXY", "*")]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success(), text)
+    };
+
+    let (ok, text) = doctor(&["--provider", "maya", "--model", "from-option"]);
+    assert!(text.contains("provider kind   : maya ... OK"), "{text}");
+    assert!(ok, "{text}");
+    let request = request.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(request["model"], "from-option");
+
+    let (ok, text) = doctor(&["--provider", "zz"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("zz ... UNKNOWN provider"), "{text}");
+
+    let (ok, text) = doctor(&[]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("provider kind   : ollama ... OK"), "{text}");
 }
 
 #[test]

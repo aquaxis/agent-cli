@@ -144,7 +144,7 @@ run without a question. The sections of the other backends are filled in, except
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
 | `model` | string | Per-backend default | No | Model name to use |
-| `api_key_env` | string | Per-backend default | Cond. | Environment variable name holding the API key (not the value itself). For `opencode`, presence selects cloud (Zen) vs local mode |
+| `api_key_env` | string | Per-backend default | Cond. | Environment variable name holding the API key (not the value itself). For `opencode`, presence selects cloud (Zen) vs local mode. For `codex`, `strata`, `maya` and `coralbricks`, a variable that is named here but not set or empty stops the start; without a key, leave `api_key_env` out (not possible with `coralbricks`) |
 | `base_url` | string | Per-backend default | Cond. | Endpoint URL. Override when using a proxy or compatible server |
 | `thinking` | bool | `true` (only meaningful for claude) | Cond. | Ask for thinking (`claude` only), in the form the model takes. `false` switches it off where the model allows that; a warning in the log output names a Claude model that may think all the same. See [`doc/providers/claude.md`](providers/claude.md#thinking-and-temperature) |
 | `max_tokens` | int | `32000` (`4096` for Claude models before 3.7); `llama.cpp`: the server's default | No | Most output tokens of one answer, thinking included. Used by `claude`, `opencode` with `api = "anthropic"`, and `llama.cpp`. Must not exceed the model's maximum. An answer cut off by it is reported, and the prompt counts as failed unless complete tool calls came with it |
@@ -854,7 +854,7 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 
 ### Symptom: Process exits immediately after startup
 
-- Cause: The environment variable specified by `api_key_env` is not set.
+- Cause: The environment variable specified by `api_key_env` is not set. For `codex`, `strata`, `maya` and `coralbricks`, an empty one counts as not set.
 - Diagnosis: Run `agent-cli doctor`. It will display `api key env : ANTHROPIC_API_KEY ... NOT set`.
 - Resolution: `export` the environment variable, or switch to a different `provider.kind`.
 
