@@ -48,6 +48,10 @@ pub struct ProviderRoot {
     #[serde(default)]
     pub strata: Option<ProviderEntry>,
     #[serde(default)]
+    pub maya: Option<ProviderEntry>,
+    #[serde(default)]
+    pub coralbricks: Option<ProviderEntry>,
+    #[serde(default)]
     pub ollama: Option<ProviderEntry>,
     #[serde(default)]
     pub opencode: Option<ProviderEntry>,

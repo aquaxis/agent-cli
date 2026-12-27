@@ -9,7 +9,7 @@
 - スタンドアロン — tmux 不要。`agent-cli` を実行するだけです（引数なしは `agent-cli run` と等価）。
 - ゼロから実装した Claude Code 相当の REPL。組み込みツールと思考機能を備えます（REPL とツール自体は `claude` CLI を呼び出しません）。`claude` CLI を駆動するのは後述の `claude-cli` バックエンドで、自動生成される設定はこれを選択します。
 - メインエージェントとサブエージェント — 端末で起動すると、入力先のエージェントはすべてのプロンプトをサブエージェントに渡し、回答がそろった時点で報告します。プロンプトは空いたままなので、複数のプロンプトを同時に進められます。ツール呼び出しの承認はこれまでどおり利用者が行います。[メインエージェントとサブエージェント](#メインエージェントとサブエージェント)を参照してください。
-- 9 つのバックエンド: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`。
+- 11 のバックエンド: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`。
 - マルチエージェント連携 — 別々のプロセスが `/send <peer> <text>` でプロンプトを交換します（`--report` でターンなしのレポート、`--ask` で回答を待つ ask も指定可能）。
 - デタッチドエージェント — `agent-cli spawn`（または `/spawn`）は、起動元プロセスに依存せず独自セッションで動くヘッドレスなピアを作成します。`agent-cli stop <peer>`（または `/stop`）で停止します。自分が起動したピアの稼働中は、その名前と経過時間がプロンプトの上に 1 行で表示されます。
 - グループ — 起動したコホートを `--group <id>` でタグ付け（デタッチドな子が継承）。`agent-cli list --group <id>` で絞り込み、`agent-cli groups` で稼働中のコホートを検出します。
@@ -47,6 +47,8 @@
 | codex | OpenAI Chat Completions (SSE) | `gpt-4.1` |
 | codex-cli | ローカルの Codex CLI を子プロセスとして駆動（API キー不要） | Codex 自身のデフォルト |
 | strata | OpenAI Chat Completions (SSE、キーレスのローカルエンジン) | `strata` |
+| maya | OpenAI Chat Completions (SSE、キーレスのローカルエンジン) | `maya` |
+| coralbricks | OpenAI Chat Completions (SSE、ホスト型サービス、API キーが必要) | `coralbricks/glm-5.4-value` |
 | ollama | Ollama `/api/chat` (NDJSON) | `glm-5.1:cloud` |
 | opencode | OpenCode — デュアルモード（下記参照） | `claude-sonnet-4-5` |
 | opencode-go | OpenCode Go クラウド（自動設定ショートカット） | `qwen3.8-max` |
@@ -85,6 +87,21 @@
 非ループバックホストにキー付きで公開した Strata には、自分の `api_key_env`
 を渡します。`[provider.strata]` で各フィールドを上書きすることもできます。
 [`doc/providers/strata.md`](doc/providers/strata.md) を参照してください。
+
+**`maya`** は、Strata から出発したローカル推論エンジン Project Maya
+(github.com/mw00/project-maya) に接続します。`kind = "maya"` だけで使えます:
+`base_url` は `http://127.0.0.1:8080/v1`、`model` は `maya` で、`api_key_env` を
+設定しない限り `Authorization` ヘッダーは送信されません。ポートは Strata と同じ
+です。両方を動かす場合は、どちらかを別のポートにしてください。
+[`doc/providers/maya.md`](doc/providers/maya.md) を参照してください。
+
+**`coralbricks`** は、[CoralBricks](https://www.coralbricks.ai) のホスト型サービスに
+接続します。`kind = "coralbricks"` と環境変数 `CORALBRICKS_API_KEY` を設定してください。
+変数がない場合、バックエンドは起動しません。**プロンプトは第三者に送信され、課金
+されます。** CoralBricks のドキュメントでは、この変数は `CORAL_API_KEY` と呼ばれて
+います。すでにそちらを設定している場合は、`[provider.coralbricks]` に
+`api_key_env = "CORAL_API_KEY"` と書いてください。
+[`doc/providers/coralbricks.md`](doc/providers/coralbricks.md) を参照してください。
 
 **`claude-cli`** は、マシンにインストール済みの Claude Code CLI を子プロセスとして
 起動し、プロバイダー抽象に適合させます。`agent-cli` の REPL・ペルソナ・
@@ -149,11 +166,11 @@ sandbox   = "workspace-write"  # Codex 自身のデフォルトは read-only
 利用しています。使わない場合は `agent_tools = []` と書いてください。詳細は
 [`doc/tools.md`](doc/tools.md#tools-of-agent-cli-in-claude-code-and-codex) を参照してください。
 
-| 機能 | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
-|------------|--------|-------------|-------|------------|--------|----------|-----------|
-| ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（トークン差分。`items` はメッセージ単位、`oneshot` は非対応） | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
-| ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行。`agent_tools` のツールは agent-cli が実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行（`agent_tools` のツールは agent-cli が実行） | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
-| 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✓ クラウド（モデル依存）/ ✗ ローカル | ✗ |
+| 機能 | claude | claude-cli | codex | codex-cli | strata | maya | coralbricks | ollama | opencode | llama.cpp |
+|------------|--------|-------------|-------|------------|--------|------|-------------|--------|----------|-----------|
+| ストリーミング | ✓ | ✓（`transport = "stream"`） | ✓ | ✓（トークン差分。`items` はメッセージ単位、`oneshot` は非対応） | ✓ | ✓ | ✓ | ✓ | ✓（クラウド SSE / ローカルはバッファ） | ✓ |
+| ツール使用 | ✓ | ✓ delegation モード（Claude Code **内部**で実行。`agent_tools` のツールは agent-cli が実行） | ✓（function calling） | ✓ delegation — Codex **内部**で実行（`agent_tools` のツールは agent-cli が実行） | ✓（function calling） | ✓（function calling、モデル依存） | ✓（function calling、モデル依存） | ✓（モデル依存） | ✓ クラウド / ✗ ローカル (v1) | ✓（サーバービルド依存） |
+| 思考 | ✓ (`thinking_delta`) | ✓（`transport = "stream"`） | ✗ | ✗ | ✗ | ✗ | ✗ | ✓（モデル依存, `message.thinking`） | ✓ クラウド（モデル依存）/ ✗ ローカル | ✗ |
 
 `opencode-go` の機能は `opencode`（クラウドモード）と同じです。設定のショートカットであり、別のバックエンドではありません。
 
@@ -743,7 +760,7 @@ You are a senior reviewer. Always propose minimal-diff fixes.
 - [`doc/tools.md`](doc/tools.md) — 組み込みツールの仕様
 - [`doc/architecture.md`](doc/architecture.md) — アーキテクチャ概要
 - [`doc/troubleshooting.md`](doc/troubleshooting.md) — 既知の不具合と対処
-- [`doc/providers/claude.md`](doc/providers/claude.md) / [`claude-cli.md`](doc/providers/claude-cli.md) / [`codex.md`](doc/providers/codex.md) / [`codex-cli.md`](doc/providers/codex-cli.md) / [`strata.md`](doc/providers/strata.md) / [`ollama.md`](doc/providers/ollama.md) / [`opencode.md`](doc/providers/opencode.md) / [`llamacpp.md`](doc/providers/llamacpp.md) — バックエンド別ガイド
+- [`doc/providers/claude.md`](doc/providers/claude.md) / [`claude-cli.md`](doc/providers/claude-cli.md) / [`codex.md`](doc/providers/codex.md) / [`codex-cli.md`](doc/providers/codex-cli.md) / [`strata.md`](doc/providers/strata.md) / [`maya.md`](doc/providers/maya.md) / [`coralbricks.md`](doc/providers/coralbricks.md) / [`ollama.md`](doc/providers/ollama.md) / [`opencode.md`](doc/providers/opencode.md) / [`llamacpp.md`](doc/providers/llamacpp.md) — バックエンド別ガイド
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 開発ガイド
 - [`CHANGELOG.md`](CHANGELOG.md) — リリースノート
 

@@ -78,6 +78,14 @@ pub fn expand_path(p: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(expanded.into_owned()))
 }
 
+/// The API key of the backend `kind` in the variable `env`; `None` if it is not
+/// set. `coralbricks` never works without a key, so a blank value counts as not
+/// set there. The other kinds take the value as it is.
+pub fn api_key_from_env(kind: &str, env: &str) -> Option<String> {
+    let key = std::env::var(env).ok()?;
+    (kind != "coralbricks" || !key.trim().is_empty()).then_some(key)
+}
+
 /// Format an API key value for masked display.
 ///
 /// Keys of 8 or more characters are shown as "first 4 chars + `...` + last 4 chars".
@@ -101,6 +109,43 @@ pub fn mask_api_key(key: &str) -> String {
 const GENERATED_OPENCODE_URL: &str = "http://127.0.0.1:4096";
 const GENERATED_OPENCODE_MODEL: &str = "claude-sonnet-4-5";
 
+/// What an unset key means for a kind that `CodexProvider` serves from a
+/// section of its own.
+struct CodexWireDefaults {
+    kind: &'static str,
+    model: &'static str,
+    base_url: &'static str,
+    /// `None`: no key is sent unless the section names a variable.
+    api_key_env: Option<&'static str>,
+}
+
+/// The kinds besides `"codex"` that speak its Chat Completions wire.
+const CODEX_WIRE_KINDS: &[CodexWireDefaults] = &[
+    // Local engine (github.com/Niko1221/Strata); takes any model name.
+    CodexWireDefaults {
+        kind: "strata",
+        model: "strata",
+        base_url: "http://127.0.0.1:8080/v1",
+        api_key_env: None,
+    },
+    // Local engine (github.com/mw00/project-maya); takes any model name. The
+    // port is that of Strata.
+    CodexWireDefaults {
+        kind: "maya",
+        model: "maya",
+        base_url: "http://127.0.0.1:8080/v1",
+        api_key_env: None,
+    },
+    // Hosted service (coralbricks.ai). It refuses a request without a key, so
+    // the variable has a default and has to be set.
+    CodexWireDefaults {
+        kind: "coralbricks",
+        model: "coralbricks/glm-5.4-value",
+        base_url: "https://inference.coralbricks.ai/v1",
+        api_key_env: Some("CORALBRICKS_API_KEY"),
+    },
+];
+
 impl Config {
     pub fn provider_entry(&self, kind: &str) -> Option<&ProviderEntry> {
         match kind {
@@ -109,6 +154,8 @@ impl Config {
             "codex" => self.provider.codex.as_ref(),
             "codex-cli" => self.provider.codex_code.as_ref(),
             "strata" => self.provider.strata.as_ref(),
+            "maya" => self.provider.maya.as_ref(),
+            "coralbricks" => self.provider.coralbricks.as_ref(),
             "ollama" => self.provider.ollama.as_ref(),
             "opencode" | "opencode-go" => self.provider.opencode.as_ref(),
             "llama.cpp" => self.provider.llamacpp.as_ref(),
@@ -165,6 +212,12 @@ impl Config {
             ),
 
             "strata" => Some(self.provider.strata.get_or_insert_with(Default::default)),
+            "maya" => Some(self.provider.maya.get_or_insert_with(Default::default)),
+            "coralbricks" => Some(
+                self.provider
+                    .coralbricks
+                    .get_or_insert_with(Default::default),
+            ),
             "ollama" => Some(self.provider.ollama.get_or_insert_with(Default::default)),
             "opencode" | "opencode-go" => {
                 Some(self.provider.opencode.get_or_insert_with(Default::default))
@@ -231,37 +284,42 @@ impl Config {
         self.provider.kind = "opencode".to_string();
     }
 
-    /// When `provider.kind` is `"strata"`, fill the `[provider.strata]`
-    /// table with Strata's defaults. The kind stays `"strata"` — the alias
-    /// keeps its own name everywhere the kind is displayed (the startup
-    /// banner, the registry, `/list`, selftest, provider errors) — and the
-    /// codex provider is constructed from the strata slot instead. When the
-    /// kind is not `"strata"`, this is a no-op.
+    /// When `provider.kind` is one of [`CODEX_WIRE_KINDS`], fill what is unset
+    /// in its section. The kind stays as it is, so it keeps its own name
+    /// everywhere it is displayed (the startup banner, the registry, `/list`,
+    /// selftest, provider errors). For any other kind this is a no-op.
+    pub fn apply_codex_wire_defaults(&mut self) {
+        let kind = self.provider.kind.clone();
+        if let Some((_, filled)) = self.codex_wire_entry(&kind) {
+            if let Some(entry) = self.provider_entry_mut(&kind) {
+                *entry = filled;
+            }
+        }
+    }
+
+    /// The label and the section of `kind`, one of [`CODEX_WIRE_KINDS`], with
+    /// its defaults filled in. `None` for any other kind.
     ///
-    /// Strata (local OpenAI-compatible engine) connects with the same
-    /// Chat Completions wire codex speaks, over its documented endpoint
-    /// `http://127.0.0.1:8080/v1`, and needs no API key: the loopback
-    /// server rejects nothing (`api_key_env` stays `None` unless
-    /// `[provider.strata]` names one), and the model id is name-agnostic.
-    pub fn apply_strata_defaults(&mut self) {
-        if self.provider.kind != "strata" {
-            return;
+    /// Built from the section of the kind alone, never from `[provider.codex]`
+    /// or that of another kind: the key of one service must not reach another.
+    pub fn codex_wire_entry(&self, kind: &str) -> Option<(&'static str, ProviderEntry)> {
+        let defaults = CODEX_WIRE_KINDS.iter().find(|d| d.kind == kind)?;
+        let mut entry = self.provider_entry(kind).cloned().unwrap_or_default();
+        entry
+            .model
+            .get_or_insert_with(|| defaults.model.to_string());
+        entry
+            .base_url
+            .get_or_insert_with(|| defaults.base_url.to_string());
+        if entry.api_key_env.is_none() {
+            entry.api_key_env = defaults.api_key_env.map(str::to_string);
         }
-        // The strata connection is built from `[provider.strata]` alone plus
-        // the keyless strata defaults — never from a `[provider.codex]`
-        // table the file happens to carry: an alias must not inherit the
-        // other kind's key material (a codex config with `api_key_env` set
-        // would otherwise turn the keyless alias into a doomed OpenAI call).
-        let entry = self.provider.strata.get_or_insert_with(Default::default);
-        if entry.base_url.is_none() {
-            entry.base_url = Some("http://127.0.0.1:8080/v1".to_string());
-        }
-        if entry.model.is_none() {
-            entry.model = Some("strata".to_string());
-        }
-        // `api_key_env` is never defaulted — the loopback endpoint needs
-        // none, and a keyed exposure is opted into by naming an env var
-        // explicitly in `[provider.strata]`.
+        Some((defaults.kind, entry))
+    }
+
+    #[cfg(test)]
+    fn apply_strata_defaults(&mut self) {
+        self.apply_codex_wire_defaults();
     }
 }
 

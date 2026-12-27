@@ -9,6 +9,7 @@ The first commands to try when something goes wrong are `agent-cli doctor` and `
 - The environment variable specified by `api_key_env` in your config is not set.
 - Run `export ANTHROPIC_API_KEY=...` and try again. Without a key you can use the installed Claude Code: `kind = "claude-cli"`.
 - If using `direnv`, check that `.envrc` has been `direnv allow`ed.
+- The message names the variable of the selected backend. With `coralbricks` it is `CORALBRICKS_API_KEY`, while the documents of that service say `CORAL_API_KEY`: set the first, or `api_key_env = "CORAL_API_KEY"` in `[provider.coralbricks]`. An empty variable counts as not set there.
 
 ### Getting `HTTP 401: ...` responses
 
@@ -40,6 +41,7 @@ When using the Anthropic Claude backend, you may see a multi-line message like t
 ### Getting `HTTP 429: ...` responses
 
 - Rate limiting. Check whether you're sending a large number of requests in a short time.
+- With `coralbricks`, `insufficient_credits` in the `detail` line means that the prepaid credit is used up. Waiting does not help then, whatever the hint says.
 
 ### Not sure which config file is being used
 

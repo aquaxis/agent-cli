@@ -2,6 +2,20 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [0.79.0]
+
+### Added
+
+- **Two backends: `maya` and `coralbricks`.** Both speak the Chat Completions wire of `codex`, with streaming and tool use. `kind` alone is enough; `[provider.maya]` and `[provider.coralbricks]` override the defaults. With the real CoralBricks service a short answer was checked, a tool call was not. `maya` has not been tried with a running engine, only against a local stand-in.
+  - **`maya` is [Project Maya](https://github.com/mw00/project-maya)**, a local engine that started from Strata. The defaults are `http://127.0.0.1:8080/v1` and the model name `maya`. No key is sent unless `api_key_env` is set. The port is that of Strata: to run both, give one of them another port and `base_url`.
+  - **`coralbricks` is the hosted service of [CoralBricks](https://www.coralbricks.ai)**, by default with the model `coralbricks/glm-5.4-value`. Your prompts go to a third party and are billed.
+  - `coralbricks` needs a key in `CORALBRICKS_API_KEY` and does not start without it; an empty variable counts as not set. The documents of the service call the variable `CORAL_API_KEY`; if you have that one, set `api_key_env = "CORAL_API_KEY"`.
+  - Each reads only its own section, so no key of another backend is sent.
+  - A `[provider.maya]` or `[provider.coralbricks]` section that is already in your configuration was ignored before and now takes effect when you select that kind.
+- **`example/config.example.toml` and the comments of the generated configuration show both sections.** The selected backend stays `claude-cli`.
+
+Docs updated: README.md, README_ja.md, doc/architecture.md, doc/config.md, doc/tools.md, doc/troubleshooting.md, doc/usage.md, doc/providers/coralbricks.md (new), doc/providers/maya.md (new), doc/providers/strata.md, example/config.example.toml.
+
 ## [0.78.0]
 
 ### Added

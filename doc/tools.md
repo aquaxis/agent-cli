@@ -12,8 +12,8 @@ Describes the argument schemas, return values, limitations, and approval flow fo
 ### Which backends see these tools
 
 The tools below are `agent-cli`'s own registry. They are offered to the
-model by the HTTP backends (`claude`, `codex`, `strata`, `ollama`,
-`opencode`, `opencode-go`, `llama.cpp`), which return `tool_use` requests that `agent-cli`
+model by the HTTP backends (`claude`, `codex`, `strata`, `maya`,
+`coralbricks`, `ollama`, `opencode`, `opencode-go`, `llama.cpp`), which return `tool_use` requests that `agent-cli`
 executes through the approval flow described below.
 
 In the two-level interactive start the main agent's sub-agents see this same
@@ -146,7 +146,7 @@ It is the tool-level equivalent of the `agent-cli spawn` subcommand /
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `name` | string | No | Display name for the new agent |
-| `provider` | string | No | Backend override (`claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`) |
+| `provider` | string | No | Backend override (`claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`) |
 | `model` | string | No | Model override |
 | `persona` | string | No | Persona file path |
 | `group` | string | No | Group id for the new agent; omit to inherit this agent's group (see [`usage.md`](usage.md) "Groups") |

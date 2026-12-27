@@ -15,7 +15,8 @@ pub(super) const DEFAULT_CONFIG: &str = r#"# agent-cli configuration
 
 [provider]
 # Backend to use: "claude" | "claude-cli" | "codex" | "codex-cli" |
-# "strata" | "ollama" | "opencode" | "opencode-go" | "llama.cpp"
+# "strata" | "maya" | "coralbricks" | "ollama" | "opencode" |
+# "opencode-go" | "llama.cpp"
 kind = "claude-cli"
 
 [provider.claude]
@@ -96,6 +97,19 @@ base_url    = "https://api.openai.com/v1"
 # Shortcut: set kind = "strata" above — base_url (`http://127.0.0.1:8080/v1`)
 # and model (`strata`) are auto-populated and no key is configured. Override
 # any field in [provider.strata]; [provider.codex] is not read for it.
+
+# Maya, a local engine (github.com/mw00/project-maya). kind = "maya" alone is
+# enough: these are the defaults. No key is sent unless api_key_env is set.
+# [provider.maya]
+# model    = "maya"
+# base_url = "http://127.0.0.1:8080/v1"
+
+# CoralBricks, a hosted service (coralbricks.ai). kind = "coralbricks" alone is
+# enough: these are the defaults. The variable of api_key_env has to be set.
+# [provider.coralbricks]
+# model       = "coralbricks/glm-5.4-value"
+# base_url    = "https://inference.coralbricks.ai/v1"
+# api_key_env = "CORALBRICKS_API_KEY"
 
 [provider.ollama]
 model    = "glm-5.1:cloud"

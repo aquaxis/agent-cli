@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::print_provider_error;
 use crate::ai;
-use crate::config::{Config, ConfigSource};
+use crate::config::{api_key_from_env, Config, ConfigSource};
 use crate::error::{AppError, Result};
 
 pub async fn doctor(cfg: &mut Config, source: &ConfigSource) -> Result<()> {
@@ -20,8 +20,8 @@ pub async fn doctor(cfg: &mut Config, source: &ConfigSource) -> Result<()> {
 
     // Normalize opencode-go → opencode with Go defaults before further checks
     cfg.apply_opencode_go_defaults();
-    // Normalize strata → codex with Strata defaults before further checks
-    cfg.apply_strata_defaults();
+    // The same for the kinds on the codex wire, which keep their name
+    cfg.apply_codex_wire_defaults();
 
     all_ok &= check_cli_backend(cfg).await;
     all_ok &= check_api_key(cfg);
@@ -138,12 +138,12 @@ fn check_api_key(cfg: &Config) -> bool {
         return true;
     };
     print!("[doctor] api key env     : {env} ... ");
-    if std::env::var(env).is_ok() {
+    if api_key_from_env(kind, env).is_some() {
         println!("set");
         return true;
     }
     println!("NOT set");
-    !matches!(kind, "claude" | "codex" | "strata")
+    !matches!(kind, "claude" | "codex" | "strata" | "maya" | "coralbricks")
 }
 
 fn check_dir(label: &str, dir: &Path) -> bool {
@@ -184,7 +184,7 @@ async fn check_bash() -> bool {
 
 /// Provider connectivity (best-effort).
 /// Cloud routing models (e.g. ollama's `*:cloud` tag) can take tens of seconds on cold start,
-/// so we use the same 60-second timeout as selftest Stage 1.
+/// so the response gets 60 seconds to begin.
 async fn check_connection(cfg: &mut Config, source: &ConfigSource) -> bool {
     println!("[doctor] provider conn   :");
     let provider = match ai::build(cfg, source) {

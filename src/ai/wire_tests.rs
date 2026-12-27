@@ -16,10 +16,13 @@ const DONE: &str = "[DONE]";
 /// One answer of the stub: status, content type, body.
 type Reply = (u16, &'static str, String);
 
+/// Path, header lines in lower case, and body of a request.
+type Asked = (String, Vec<String>, Value);
+
 /// Answers one request after the other and keeps what it was asked.
 struct Stub {
     url: String,
-    seen: Arc<Mutex<Vec<(String, Value)>>>,
+    seen: Arc<Mutex<Vec<Asked>>>,
 }
 
 impl Stub {
@@ -36,6 +39,7 @@ impl Stub {
                 let mut first = String::new();
                 reader.read_line(&mut first).unwrap();
                 let mut length = 0;
+                let mut headers = Vec::new();
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -46,12 +50,13 @@ impl Stub {
                     if let Some(n) = line.strip_prefix("content-length:") {
                         length = n.trim().parse().unwrap();
                     }
+                    headers.push(line);
                 }
                 let mut raw = vec![0; length];
                 reader.read_exact(&mut raw).unwrap();
                 let path = first.split(' ').nth(1).unwrap_or("").to_string();
                 let sent = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-                log.lock().unwrap().push((path, sent));
+                log.lock().unwrap().push((path, headers, sent));
                 let _ = write!(
                     reader.get_mut(),
                     "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -64,12 +69,19 @@ impl Stub {
 
     /// The body of request `at`.
     fn body(&self, at: usize) -> Value {
-        self.seen.lock().unwrap()[at].1.clone()
+        self.seen.lock().unwrap()[at].2.clone()
+    }
+
+    /// The Authorization header of request `at`.
+    fn authorization(&self, at: usize) -> Option<String> {
+        let seen = self.seen.lock().unwrap();
+        let mut lines = seen[at].1.iter();
+        lines.find_map(|l| Some(l.strip_prefix("authorization:")?.trim().to_string()))
     }
 
     fn paths(&self) -> Vec<String> {
         let seen = self.seen.lock().unwrap();
-        seen.iter().map(|(path, _)| path.clone()).collect()
+        seen.iter().map(|(path, _, _)| path.clone()).collect()
     }
 }
 
@@ -232,6 +244,16 @@ async fn every_call_of_an_answer_arrives_strata() {
 }
 
 #[tokio::test]
+async fn every_call_of_an_answer_arrives_maya() {
+    both_calls_arrive("maya", "").await;
+}
+
+#[tokio::test]
+async fn every_call_of_an_answer_arrives_coralbricks() {
+    both_calls_arrive("coralbricks", CLOUD).await;
+}
+
+#[tokio::test]
 async fn every_call_of_an_answer_arrives_opencode() {
     both_calls_arrive("opencode", CLOUD).await;
 }
@@ -272,9 +294,11 @@ async fn calls_without_a_usable_index_are_told_apart_by_their_heads() {
     assert!(!got[0].0.is_empty() && got[0].0 != got[1].0, "{got:?}");
 }
 
-const CHAT: [(&str, &str); 4] = [
+const CHAT: [(&str, &str); 6] = [
     ("codex", ""),
     ("strata", ""),
+    ("maya", ""),
+    ("coralbricks", CLOUD),
     ("opencode", CLOUD),
     ("llama.cpp", ""),
 ];
@@ -606,6 +630,41 @@ async fn calls_and_results_are_sent_in_pairs_codex() {
 #[tokio::test]
 async fn calls_and_results_are_sent_in_pairs_strata() {
     chat_completions_pairs_calls_and_results("strata", "").await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_maya() {
+    chat_completions_pairs_calls_and_results("maya", "").await;
+}
+
+#[tokio::test]
+async fn calls_and_results_are_sent_in_pairs_coralbricks() {
+    chat_completions_pairs_calls_and_results("coralbricks", CLOUD).await;
+}
+
+/// The key goes out only where one is configured, and a refusal is reported
+/// under the name of the kind.
+#[tokio::test]
+async fn maya_and_coralbricks_send_their_model_and_only_their_own_key() {
+    let bearer = Some("bearer k".to_string());
+    for (kind, extra, model, key) in [
+        ("maya", "", "maya", None),
+        ("maya", CLOUD, "maya", bearer.clone()),
+        ("coralbricks", CLOUD, "coralbricks/glm-5.4-value", bearer),
+    ] {
+        let refusal = json!({"error": {"code": "missing_api_key"}}).to_string();
+        let stub = Stub::new(vec![(401, JSON, refusal)]);
+        let p = provider(kind, &format!("{}/v1", stub.url), extra);
+        assert_eq!((p.name(), p.model()), (kind, model));
+        let err = match p.complete_stream(&[user("go")], &[]).await {
+            Ok(_) => panic!("{kind}: a refusal is an error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(kind) && err.contains("HTTP 401"), "{err}");
+        assert_eq!(stub.paths(), ["/v1/chat/completions"]);
+        assert_eq!(stub.body(0)["model"], model);
+        assert_eq!(stub.authorization(0), key, "{kind}");
+    }
 }
 
 #[tokio::test]

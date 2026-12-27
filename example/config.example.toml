@@ -13,8 +13,8 @@
 # - A value is the built-in default unless it is marked "sample".
 
 # ---- Provider ---------------------------------------------------------------
-# kind: "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "ollama" |
-#       "opencode" | "opencode-go" | "llama.cpp"
+# kind: "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "maya" |
+#       "coralbricks" | "ollama" | "opencode" | "opencode-go" | "llama.cpp"
 # Only the section of the selected kind is used ("opencode-go": that of opencode);
 # the others have no effect. `--provider KIND` selects another one for one start.
 # The backends reached over HTTP also take request_timeout_secs and temperature
@@ -89,6 +89,19 @@ bypass_sandbox_and_approvals = false
 [provider.strata]
 model    = "strata"
 base_url = "http://127.0.0.1:8080/v1"
+
+# Project Maya, a local engine: doc/providers/maya.md
+# The same port as Strata: to run both, give one another port and base_url.
+[provider.maya]
+model    = "maya"
+base_url = "http://127.0.0.1:8080/v1"
+
+# CoralBricks, a hosted service: doc/providers/coralbricks.md
+# The variable has to be set; without it the backend does not start.
+[provider.coralbricks]
+model       = "coralbricks/glm-5.4-value"  # what is served: GET {base_url}/models
+base_url    = "https://inference.coralbricks.ai/v1"
+api_key_env = "CORALBRICKS_API_KEY"        # name of the variable, not the key
 
 # Ollama: doc/providers/ollama.md
 [provider.ollama]

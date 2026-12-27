@@ -1319,6 +1319,111 @@ api_key_env = "STRATA_API_KEY"
     assert_eq!(entry2.api_key_env.as_deref(), Some("STRATA_API_KEY"));
 }
 
+// ── The other kinds on the codex wire: maya and coralbricks ──────────────
+
+const CORAL_MODEL: &str = "coralbricks/glm-5.4-value";
+const CORAL_URL: &str = "https://inference.coralbricks.ai/v1";
+
+/// A configuration that selects `kind`; `more` are further lines.
+fn selecting(kind: &str, more: &str) -> Config {
+    toml::from_str(&format!("[provider]\nkind = \"{kind}\"\n{more}")).unwrap()
+}
+
+/// `model`, `base_url` and `api_key_env` of the section of the selected kind.
+fn connection(cfg: &Config) -> [Option<&str>; 3] {
+    let entry = cfg.provider_entry(&cfg.provider.kind).unwrap();
+    [&entry.model, &entry.base_url, &entry.api_key_env].map(|v| v.as_deref())
+}
+
+#[test]
+fn the_kind_alone_selects_maya_and_coralbricks() {
+    for (kind, expected) in [
+        (
+            "maya",
+            [Some("maya"), Some("http://127.0.0.1:8080/v1"), None],
+        ),
+        (
+            "coralbricks",
+            [
+                Some(CORAL_MODEL),
+                Some(CORAL_URL),
+                Some("CORALBRICKS_API_KEY"),
+            ],
+        ),
+    ] {
+        for section in [String::new(), format!("[provider.{kind}]\n")] {
+            let mut cfg = selecting(kind, &section);
+            cfg.apply_codex_wire_defaults();
+            assert_eq!(cfg.provider.kind, kind);
+            assert_eq!(connection(&cfg), expected);
+        }
+    }
+}
+
+#[test]
+fn each_key_of_maya_and_coralbricks_can_be_written() {
+    for kind in ["maya", "coralbricks"] {
+        let mut cfg = selecting(kind, "");
+        cfg.apply_codex_wire_defaults();
+        let defaults = connection(&cfg).map(|v| v.map(str::to_string));
+        for (at, key) in ["model", "base_url", "api_key_env"].iter().enumerate() {
+            let mut cfg = selecting(kind, &format!("[provider.{kind}]\n{key} = \"own\"\n"));
+            cfg.apply_codex_wire_defaults();
+            let mut expected = defaults.clone();
+            expected[at] = Some("own".to_string());
+            assert_eq!(
+                connection(&cfg).map(|v| v.map(str::to_string)),
+                expected,
+                "{kind} {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_model_override_reaches_the_section_of_maya_and_coralbricks() {
+    for kind in ["maya", "coralbricks"] {
+        for table in [
+            String::new(),
+            format!("[provider.{kind}]\nmodel = \"from-file\"\n"),
+        ] {
+            let mut cfg = selecting("codex", &table);
+            cfg.apply_overrides(Some(kind), Some("from-flag"));
+            cfg.apply_codex_wire_defaults();
+            assert_eq!(connection(&cfg)[0], Some("from-flag"), "{kind}");
+            cfg.apply_persona_overrides(Some("from-persona"), None);
+            assert_eq!(connection(&cfg)[0], Some("from-persona"), "{kind}");
+            assert!(cfg.provider.codex.is_none());
+        }
+    }
+}
+
+#[test]
+fn no_kind_on_the_codex_wire_reads_the_section_of_another() {
+    let kinds = ["codex", "strata", "maya", "coralbricks"];
+    for kind in &kinds[1..] {
+        let others: String = kinds
+            .iter()
+            .filter(|other| *other != kind)
+            .map(|other| {
+                format!(
+                    "[provider.{other}]\nmodel = \"x\"\nbase_url = \"http://x\"\n\
+                     api_key_env = \"X\"\ntemperature = 0.5\n"
+                )
+            })
+            .collect();
+        let section = |more: &str| {
+            let mut cfg = selecting(kind, more);
+            cfg.apply_codex_wire_defaults();
+            toml::Value::try_from(cfg.provider_entry(kind).unwrap()).unwrap()
+        };
+        assert_eq!(section(&others), section(""), "{kind}");
+    }
+    // Nor does codex, which has to have a section of its own.
+    let mut cfg = selecting("codex", "[provider.maya]\n[provider.coralbricks]\n");
+    assert!(crate::ai::build(&mut cfg, &ConfigSource::default()).is_err());
+}
+
 #[test]
 fn apply_opencode_go_defaults_noop_for_opencode() {
     let mut cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
@@ -1801,6 +1906,8 @@ fn example_config_loads_as_shipped_with_defaults_but_for_the_samples() {
             "opencode",
             "opencode-go",
             "strata",
+            "maya",
+            "coralbricks",
             "llama.cpp"
         ]
     );
@@ -1829,6 +1936,16 @@ fn example_config_sections_of_http_backends_act_like_empty_ones() {
     for kind in ["strata", "ollama", "llama.cpp"] {
         let (example, empty) = tests_example_entry(kind, "");
         assert_eq!(http_backend(kind, example), http_backend(kind, empty));
+    }
+    // Compared without building them: that depends on the variable of the key.
+    for kind in ["strata", "maya", "coralbricks"] {
+        let (example, empty) = tests_example_entry(kind, "");
+        let filled = |entry: ProviderEntry| {
+            let mut cfg = selecting(kind, "");
+            *cfg.provider_entry_mut(kind).unwrap() = entry;
+            toml::Value::try_from(cfg.codex_wire_entry(kind).unwrap().1).unwrap()
+        };
+        assert_eq!(filled(example), filled(empty), "{kind}");
     }
     let (example, empty) = tests_example_entry("opencode", "");
     let resolved = |entry: ProviderEntry| {

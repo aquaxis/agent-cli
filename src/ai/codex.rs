@@ -9,15 +9,15 @@ use crate::ai::tool_bridge::to_openai_tools;
 use crate::ai::{
     Capabilities, EventStream, Message, Provider, ProviderContext, ProviderError, ToolSpec,
 };
-use crate::config::{Config, ConfigSource};
+use crate::config::{api_key_from_env, Config, ConfigSource};
 use crate::error::{AppError, Result};
 
 pub struct CodexProvider {
     /// Key material for the `Authorization: Bearer` header, resolved at
     /// construction. `None` means a keyless connection: no `api_key_env`
-    /// is configured, so no auth header is sent at all (a keyless backend
-    /// such as the Strata engine, or any OpenAI-compatible server without
-    /// authentication). A *configured* `api_key_env` whose variable is
+    /// is configured and the kind has no default for it, so no auth header
+    /// is sent at all (a keyless backend such as the Strata engine, or any
+    /// OpenAI-compatible server without authentication). A *configured* `api_key_env` whose variable is
     /// missing still fails construction with the missing-key error.
     pub api_key: Option<String>,
     pub base_url: String,
@@ -25,35 +25,21 @@ pub struct CodexProvider {
     pub temperature: Option<f32>,
     pub client: reqwest::Client,
     pub context: ProviderContext,
-    /// The configured kind this provider serves. The codex wire backs two
-    /// kinds — `"codex"` and the `"strata"` convenience alias (the Strata
-    /// local engine, served over the same Chat Completions wire) — and the
-    /// provider reports which one the user actually configured, so banner
-    /// rows, registry entries and diagnostics name it truthfully.
+    /// The configured kind this provider serves. The codex wire backs
+    /// `"codex"` and the kinds with a section of their own (`"strata"`,
+    /// `"maya"`, `"coralbricks"`), and the provider reports which one the
+    /// user actually configured, so banner rows, registry entries and
+    /// diagnostics name it truthfully.
     kind_label: &'static str,
 }
 
 impl CodexProvider {
     pub fn from_config(cfg: &Config, source: &ConfigSource) -> Result<Self> {
-        // The codex wire backs two kinds. `kind = "strata"` (the Strata local
-        // engine) is served from the `[provider.strata]` slot with its own
-        // defaults — a `[provider.codex]` table in the same file is never
-        // consulted, so the alias cannot inherit the other kind's key
-        // material. The provider keeps the configured kind as its label so
-        // banner rows, `selftest`, and the provider-error prefixes name what
-        // the user actually configured.
-        let (kind_label, entry) = match cfg.provider.kind.as_str() {
-            "strata" => {
-                let mut entry = cfg.provider.strata.clone().unwrap_or_default();
-                if entry.base_url.is_none() {
-                    entry.base_url = Some("http://127.0.0.1:8080/v1".to_string());
-                }
-                if entry.model.is_none() {
-                    entry.model = Some("strata".to_string());
-                }
-                ("strata", entry)
-            }
-            _ => (
+        // Every kind on this wire is served from its own section with its own
+        // defaults, and keeps its name as the label.
+        let (kind_label, entry) = match cfg.codex_wire_entry(&cfg.provider.kind) {
+            Some(own) => own,
+            None => (
                 "codex",
                 cfg.provider
                     .codex
@@ -61,12 +47,12 @@ impl CodexProvider {
                     .ok_or_else(|| AppError::provider("codex", "[provider.codex] missing"))?,
             ),
         };
-        // Keyless when NO `api_key_env` is configured: no default env var is
-        // invented and no header is sent. A configured-but-unset variable
+        // Keyless when there is NO `api_key_env`, neither written nor a default
+        // of the kind: no header is sent. A configured-but-unset variable
         // keeps the missing-key construction error, verbatim.
         let api_key = match &entry.api_key_env {
             None => None,
-            Some(env) => Some(std::env::var(env).map_err(|_| {
+            Some(env) => Some(api_key_from_env(kind_label, env).ok_or_else(|| {
                 ProviderError::new(kind_label)
                     .with_body(format!("env var {env} not set"))
                     .with_context(&ProviderContext::new(source, Some(env.clone()), None))
@@ -141,8 +127,9 @@ impl Provider for CodexProvider {
             .post(url)
             .header("content-type", "application/json");
         // No `api_key_env` configured => a keyless endpoint (e.g. a local
-        // Strata engine): no Authorization header at all. A configured env
-        // var keeps the missing-key construction error and the bearer header.
+        // Strata or Maya engine): no Authorization header at all. A configured
+        // env var keeps the missing-key construction error and the bearer
+        // header.
         let request = if let Some(key) = &self.api_key {
             request.bearer_auth(key)
         } else {
@@ -299,6 +286,47 @@ mod tests {
             err.contains("env var AGENT_CLI_NO_SUCH_VAR not set"),
             "configured-unset key must still abort: {err}"
         );
+    }
+
+    #[test]
+    fn maya_and_coralbricks_with_an_unset_variable_are_not_built() {
+        for kind in ["maya", "coralbricks"] {
+            let cfg: Config = toml::from_str(&format!(
+                "[provider]\nkind = \"{kind}\"\n[provider.{kind}]\napi_key_env = \"AGENT_CLI_NO_SUCH_VAR\"\n"
+            ))
+            .unwrap();
+            let err = match CodexProvider::from_config(&cfg, &ConfigSource::default()) {
+                Ok(_) => panic!("{kind}: a missing key must abort construction"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(kind) && err.contains("env var AGENT_CLI_NO_SUCH_VAR not set"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_key_counts_as_not_set_for_coralbricks_only() {
+        for (at, blank) in ["", " \t\n"].into_iter().enumerate() {
+            let env = format!("AGENT_CLI_TEST_BLANK_KEY_{at}");
+            std::env::set_var(&env, blank);
+            let build = |kind: &str| {
+                let cfg: Config = toml::from_str(&format!(
+                    "[provider]\nkind = \"{kind}\"\n[provider.{kind}]\napi_key_env = \"{env}\"\n"
+                ))
+                .unwrap();
+                CodexProvider::from_config(&cfg, &ConfigSource::default())
+            };
+            let err = match build("coralbricks") {
+                Ok(_) => panic!("{blank:?} is no key"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains(&format!("env var {env} not set")), "{err}");
+            for kind in ["codex", "strata", "maya"] {
+                assert_eq!(build(kind).unwrap().api_key.as_deref(), Some(blank));
+            }
+        }
     }
 
     #[test]

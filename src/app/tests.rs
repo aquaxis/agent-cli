@@ -6317,6 +6317,8 @@ fn only_backends_whose_requests_stand_alone_can_move() {
     std::env::set_var("AGENT_CLI_TEST_BG_KEY", "k");
     for (kind, more, expected) in [
         ("strata", "", true),
+        ("maya", "", true),
+        ("coralbricks", "", true),
         ("ollama", "", true),
         ("\"llama.cpp\"", "", true),
         ("codex", "", true),

@@ -232,15 +232,16 @@ pub trait Provider: Send + Sync {
 
 pub fn build(cfg: &mut Config, source: &ConfigSource) -> Result<Box<dyn Provider>> {
     cfg.apply_opencode_go_defaults();
-    cfg.apply_strata_defaults();
+    cfg.apply_codex_wire_defaults();
     let kind = cfg.provider.kind.as_str();
     match kind {
         "claude" => Ok(Box::new(claude::ClaudeProvider::from_config(cfg, source)?)),
         "claude-cli" => Ok(Box::new(claude_code::ClaudeCodeProvider::from_config(
             cfg, source,
         )?)),
-        "codex" => Ok(Box::new(codex::CodexProvider::from_config(cfg, source)?)),
-        "strata" => Ok(Box::new(codex::CodexProvider::from_config(cfg, source)?)),
+        "codex" | "strata" | "maya" | "coralbricks" => {
+            Ok(Box::new(codex::CodexProvider::from_config(cfg, source)?))
+        }
         "codex-cli" => Ok(Box::new(codex_code::CodexCodeProvider::from_config(
             cfg, source,
         )?)),
@@ -264,6 +265,8 @@ pub const SUPPORTED: &[&str] = &[
     "opencode",
     "opencode-go",
     "strata",
+    "maya",
+    "coralbricks",
     "llama.cpp",
 ];
 

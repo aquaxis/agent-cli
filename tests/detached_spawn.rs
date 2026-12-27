@@ -686,6 +686,11 @@ fn an_exit_when_idle_peer_leaves_by_itself_after_its_work() {
 /// `agent-cli` with a home, a runtime directory and a working directory of its
 /// own, so that no configuration but the test's own is found.
 fn isolated(home: &Path, args: &[&str]) -> std::process::Output {
+    isolated_with(home, args, &[])
+}
+
+/// [`isolated`] with further environment variables.
+fn isolated_with(home: &Path, args: &[&str], vars: &[(&str, &str)]) -> std::process::Output {
     let work = home.join("work");
     std::fs::create_dir_all(&work).unwrap();
     Command::new(bin())
@@ -696,6 +701,8 @@ fn isolated(home: &Path, args: &[&str]) -> std::process::Output {
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("AGENT_CLI_CONFIG")
         .env_remove("OPENCODE_API_KEY")
+        .env_remove("CORALBRICKS_API_KEY")
+        .envs(vars.iter().copied())
         .output()
         .expect("run agent-cli")
 }
@@ -768,6 +775,88 @@ fn the_configured_opencode_backends_are_listed_as_configured() {
         list("[provider.opencode]\nmodel = \"m\"\napi_key_env = \"SOME_KEY_X\"\n"),
         ["env SOME_KEY_X: NOT set", "env SOME_KEY_X: NOT set"]
     );
+}
+
+/// `isolated` takes the variable away, so nothing here reaches the service.
+#[test]
+fn coralbricks_without_its_variable_says_so_and_sends_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("c.toml");
+    let log = tmp.path().join("log");
+    let run = |section: &str, args: &[&str]| {
+        let text =
+            format!("[provider]\nkind = \"coralbricks\"\n{section}[runtime]\nlog_dir = {log:?}\n");
+        std::fs::write(&path, text).unwrap();
+        let args = [&["--config", path.to_str().unwrap()], args].concat();
+        let out = isolated(tmp.path(), &args);
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    for section in ["", "[provider.coralbricks]\nmodel = \"m\"\n"] {
+        let (ok, text) = run(section, &["providers"]);
+        let line = text
+            .lines()
+            .find(|l| l.contains("- coralbricks "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            ok && line.ends_with("env CORALBRICKS_API_KEY: NOT set"),
+            "{line}"
+        );
+        for command in [&["doctor"][..], &["one-shot", "hi"]] {
+            let (ok, text) = run(section, command);
+            assert!(!ok, "{text}");
+            assert!(
+                text.contains("env var CORALBRICKS_API_KEY not set"),
+                "{text}"
+            );
+        }
+        let (_, text) = run(section, &["doctor"]);
+        assert!(
+            text.contains("api key env     : CORALBRICKS_API_KEY ... NOT set"),
+            "{text}"
+        );
+    }
+}
+
+/// The address leads nowhere, should a request go out after all.
+#[test]
+fn a_blank_key_of_coralbricks_is_reported_as_not_set() {
+    const VAR: &str = "AGENT_CLI_TEST_BLANK_KEY";
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("c.toml");
+    let section = |kind: &str| {
+        format!(
+            "[provider.{kind}]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"{VAR}\"\n"
+        )
+    };
+    let text = format!(
+        "[provider]\nkind = \"coralbricks\"\n{}{}[runtime]\nlog_dir = {:?}\n",
+        section("coralbricks"),
+        section("maya"),
+        tmp.path().join("log")
+    );
+    std::fs::write(&path, text).unwrap();
+    for blank in ["", "  "] {
+        let run = |command: &str| {
+            let args = ["--config", path.to_str().unwrap(), command];
+            let out = isolated_with(tmp.path(), &args, &[(VAR, blank)]);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.success(), text)
+        };
+        let (_, text) = run("providers");
+        for (kind, state) in [("coralbricks", "NOT set"), ("maya", "set")] {
+            let end = format!("env {VAR}: {state}");
+            let shown = |l: &str| l.contains(&format!("- {kind} ")) && l.ends_with(&end);
+            assert!(text.lines().any(shown), "{kind}: {text}");
+        }
+        let (ok, text) = run("doctor");
+        assert!(!ok, "{text}");
+        assert!(text.contains(&format!("{VAR} ... NOT set")), "{text}");
+        assert!(text.contains(&format!("env var {VAR} not set")), "{text}");
+    }
 }
 
 #[test]

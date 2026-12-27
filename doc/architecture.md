@@ -112,7 +112,7 @@ src/
 │   │   └── lines.rs        ... stdout lines -> ProviderEvent
 │   ├── hosted.rs           ... agent-cli's own tools for claude-cli / codex-cli: selection, names, wire formats (pure)
 │   ├── cli_child.rs        ... what claude-cli and codex-cli share: executable lookup, enum keys, stderr tail, turn clock
-│   ├── codex.rs            ... OpenAI Chat Completions (SSE, function calling; keyless capable); also `kind = "strata"`
+│   ├── codex.rs            ... OpenAI Chat Completions (SSE, function calling; keyless capable); also the kinds `strata`, `maya`, `coralbricks`
 │   ├── codex_code.rs       ... Codex CLI as a child process: the provider
 │   ├── codex_code/
 │   │   ├── settings.rs     ... `[provider.codex-cli]`: read, checked, transport chosen
@@ -122,7 +122,7 @@ src/
 │   │   ├── exec.rs         ... `codex exec --json` for `items` / `oneshot`
 │   │   └── spacing.rs      ... line ends between the messages of a turn
 │   ├── pairing.rs          ... tool calls and their results go out in pairs: unmatched halves are left out
-│   ├── openai_chat.rs      ... Chat Completions helpers: messages, stream parser (codex / strata, opencode cloud, llama.cpp)
+│   ├── openai_chat.rs      ... Chat Completions helpers: messages, stream parser (codex / strata / maya / coralbricks, opencode cloud, llama.cpp)
 │   ├── ollama.rs           ... Ollama /api/chat (NDJSON, tool_calls)
 │   ├── opencode.rs         ... OpenCode local session API / Zen cloud (OpenAI- or Anthropic-compatible via `api`)
 │   ├── llamacpp.rs         ... llama.cpp /v1/chat/completions (OpenAI-compatible)
@@ -394,7 +394,7 @@ least one member is alive.
 ```rust
 #[async_trait]
 trait Provider {
-    fn name(&self) -> &'static str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "ollama" | "opencode" | "llama.cpp"
+    fn name(&self) -> &'static str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "maya" | "coralbricks" | "ollama" | "opencode" | "llama.cpp"
     fn capabilities(&self) -> Capabilities;
     fn model(&self) -> &str;
     fn turn_can_move(&self) -> bool;      // default: false; whether a request can be dropped halfway

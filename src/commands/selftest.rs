@@ -17,7 +17,7 @@ pub async fn selftest(
         cfg.apply_overrides(Some(p), None);
     }
     cfg.apply_opencode_go_defaults();
-    cfg.apply_strata_defaults();
+    cfg.apply_codex_wire_defaults();
     let mut all_ok = true;
     let mut stage1_ok = false;
 

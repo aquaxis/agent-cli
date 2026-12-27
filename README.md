@@ -9,7 +9,7 @@
 - Standalone — no tmux required. Just run `agent-cli` (the no-arg form is equivalent to `agent-cli run`).
 - Claude Code-equivalent REPL with built-in tools and thinking, implemented from scratch — the REPL and tools never call out to the `claude` CLI. (Driving that CLI is what the separate `claude-cli` backend below does; the generated configuration selects it.)
 - Main agent and sub-agents — on a terminal, the agent you type to gives every prompt to a sub-agent and reports the answer when it is complete. The prompt stays free, several prompts can run at the same time, and tool calls are still approved by you. See [Main agent and sub-agents](#main-agent-and-sub-agents).
-- Nine backends: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`.
+- Eleven backends: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`.
 - Multi-agent coordination — separate processes exchange prompts via `/send <peer> <text>` (a report that costs the peer no turn, or an ask that waits for its answer, with `--report` / `--ask`).
 - Detached agents — `agent-cli spawn` (or `/spawn`) creates a headless peer in its own session that outlives the launcher; stop it with `agent-cli stop <peer>` (or `/stop`). While a peer you spawned runs, the REPL shows a row with its name and elapsed time above the prompt.
 - Groups — tag a launched cohort with `--group <id>` (detached children inherit it); filter with `agent-cli list --group <id>` and discover running cohorts with `agent-cli groups`.
@@ -47,6 +47,8 @@
 | codex | OpenAI Chat Completions (SSE) | `gpt-4.1` |
 | codex-cli | Local Codex CLI as a child process (no API key) | Codex's own default |
 | strata | OpenAI Chat Completions (SSE, keyless local engine) | `strata` |
+| maya | OpenAI Chat Completions (SSE, keyless local engine) | `maya` |
+| coralbricks | OpenAI Chat Completions (SSE, hosted service, API key) | `coralbricks/glm-5.4-value` |
 | ollama | Ollama `/api/chat` (NDJSON) | `glm-5.1:cloud` |
 | opencode | OpenCode — dual mode (see below) | `claude-sonnet-4-5` |
 | opencode-go | OpenCode Go cloud (auto-configured shortcut) | `qwen3.8-max` |
@@ -86,6 +88,21 @@ providers`, `selftest`, and provider errors — not as the `codex` wire it
 rides on. A Strata bound to a non-loopback host with a key passes its own
 `api_key_env`. You can still override any field in `[provider.strata]`. See
 [`doc/providers/strata.md`](doc/providers/strata.md).
+
+**`maya`** connects to Project Maya (github.com/mw00/project-maya), a local
+inference engine that started from Strata. `kind = "maya"` alone is enough:
+`base_url` is `http://127.0.0.1:8080/v1`, `model` is `maya`, and no
+`Authorization` header is sent unless you set `api_key_env`. The port is that of
+Strata; to run both, give one of them another port. See
+[`doc/providers/maya.md`](doc/providers/maya.md).
+
+**`coralbricks`** connects to the hosted service of
+[CoralBricks](https://www.coralbricks.ai). Set `kind = "coralbricks"` and the
+environment variable `CORALBRICKS_API_KEY`; without the variable the backend does
+not start. **Your prompts go to a third party and are billed.** The documents of
+CoralBricks call the variable `CORAL_API_KEY`; if you have that one, set
+`api_key_env = "CORAL_API_KEY"` in `[provider.coralbricks]`. See
+[`doc/providers/coralbricks.md`](doc/providers/coralbricks.md).
 
 **`claude-cli`** runs the Claude Code CLI installed on the machine and adapts
 it to the provider interface, so `agent-cli` wraps it with personas, peer IPC,
@@ -150,11 +167,11 @@ See [`doc/tools.md`](doc/tools.md#tools-of-agent-cli-in-claude-code-and-codex).
 
 The mandatory verification targets are `claude` and `ollama` (with model `glm-5.3-flash:cloud`).
 
-| Capability | claude | claude-cli | codex | codex-cli | ollama | opencode | llama.cpp |
-|------------|--------|-------------|-------|------------|--------|----------|-----------|
-| Streaming  | ✓ | ✓ (`transport = "stream"`) | ✓ | ✓ (token deltas; `items` whole messages; not `oneshot`) | ✓ | ✓ (cloud SSE; local buffered) | ✓ |
-| Tool use   | ✓ | ✓ delegation mode — run **inside** Claude Code; those in `agent_tools` by agent-cli | ✓ (function calling) | ✓ delegation — run **inside** Codex; those in `agent_tools` by agent-cli | ✓ (model-dependent) | ✓ cloud / ✗ local (v1) | ✓ (server-build dependent) |
-| Thinking   | ✓ (`thinking_delta`) | ✓ (`transport = "stream"`) | ✗ | ✗ | ✓ (model-dependent, `message.thinking`) | ✓ cloud (model-dependent) / ✗ local | ✗ |
+| Capability | claude | claude-cli | codex | codex-cli | strata | maya | coralbricks | ollama | opencode | llama.cpp |
+|------------|--------|-------------|-------|------------|--------|------|-------------|--------|----------|-----------|
+| Streaming  | ✓ | ✓ (`transport = "stream"`) | ✓ | ✓ (token deltas; `items` whole messages; not `oneshot`) | ✓ | ✓ | ✓ | ✓ | ✓ (cloud SSE; local buffered) | ✓ |
+| Tool use   | ✓ | ✓ delegation mode — run **inside** Claude Code; those in `agent_tools` by agent-cli | ✓ (function calling) | ✓ delegation — run **inside** Codex; those in `agent_tools` by agent-cli | ✓ (function calling) | ✓ (function calling, model-dependent) | ✓ (function calling, model-dependent) | ✓ (model-dependent) | ✓ cloud / ✗ local (v1) | ✓ (server-build dependent) |
+| Thinking   | ✓ (`thinking_delta`) | ✓ (`transport = "stream"`) | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (model-dependent, `message.thinking`) | ✓ cloud (model-dependent) / ✗ local | ✗ |
 
 `opencode-go` has the same capabilities as `opencode` (cloud mode); it is a config shortcut, not a separate backend.
 
@@ -741,7 +758,7 @@ Full frontmatter reference, validation rules, and operational scenarios are in [
 - [`doc/tools.md`](doc/tools.md) — built-in tool specifications
 - [`doc/architecture.md`](doc/architecture.md) — architecture overview
 - [`doc/troubleshooting.md`](doc/troubleshooting.md) — known failures and fixes
-- [`doc/providers/claude.md`](doc/providers/claude.md) / [`claude-cli.md`](doc/providers/claude-cli.md) / [`codex.md`](doc/providers/codex.md) / [`codex-cli.md`](doc/providers/codex-cli.md) / [`strata.md`](doc/providers/strata.md) / [`ollama.md`](doc/providers/ollama.md) / [`opencode.md`](doc/providers/opencode.md) / [`llamacpp.md`](doc/providers/llamacpp.md) — per-backend guides
+- [`doc/providers/claude.md`](doc/providers/claude.md) / [`claude-cli.md`](doc/providers/claude-cli.md) / [`codex.md`](doc/providers/codex.md) / [`codex-cli.md`](doc/providers/codex-cli.md) / [`strata.md`](doc/providers/strata.md) / [`maya.md`](doc/providers/maya.md) / [`coralbricks.md`](doc/providers/coralbricks.md) / [`ollama.md`](doc/providers/ollama.md) / [`opencode.md`](doc/providers/opencode.md) / [`llamacpp.md`](doc/providers/llamacpp.md) — per-backend guides
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development guide
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes
 

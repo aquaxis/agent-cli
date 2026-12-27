@@ -26,12 +26,15 @@ pub async fn providers(cfg: &Config) -> Result<()> {
             .and_then(|e| e.model.clone())
             .unwrap_or_else(|| "-".into());
         let key_status = match (*kind, entry) {
-            ("claude", Some(e)) | ("codex", Some(e)) | ("strata", Some(e)) => {
-                match &e.api_key_env {
-                    Some(env) => env_status(env),
-                    None => "no api_key_env configured (keyless)".into(),
-                }
-            }
+            ("claude" | "codex" | "strata" | "maya", Some(e)) => match &e.api_key_env {
+                Some(env) => env_status(kind, env),
+                None => "no api_key_env configured (keyless)".into(),
+            },
+            // Needs a key and has a default for the name of the variable.
+            ("coralbricks", _) => cfg
+                .codex_wire_entry(kind)
+                .and_then(|(_, e)| e.api_key_env)
+                .map_or_else(|| "no config".into(), |env| env_status(kind, &env)),
             ("ollama", Some(_)) | ("llama.cpp", Some(_)) => "local server".into(),
             // A key selects the cloud. `opencode-go` is always there and
             // has a default for the name of the variable.
@@ -40,7 +43,7 @@ pub async fn providers(cfg: &Config) -> Result<()> {
                 cfg.provider.kind = kind.to_string();
                 cfg.apply_opencode_go_defaults();
                 match cfg.provider.opencode.and_then(|e| e.api_key_env) {
-                    Some(env) => env_status(&env),
+                    Some(env) => env_status(kind, &env),
                     None => "local server".into(),
                 }
             }
@@ -74,10 +77,10 @@ pub async fn providers(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn env_status(env: &str) -> String {
-    match std::env::var(env) {
-        Ok(_) => format!("env {env}: set"),
-        Err(_) => format!("env {env}: NOT set"),
+fn env_status(kind: &str, env: &str) -> String {
+    match config::api_key_from_env(kind, env) {
+        Some(_) => format!("env {env}: set"),
+        None => format!("env {env}: NOT set"),
     }
 }
 

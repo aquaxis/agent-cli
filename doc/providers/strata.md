@@ -42,6 +42,8 @@ base_url = "http://127.0.0.1:8080/v1"
 # request_timeout_secs = 1800 # a slow long-prompt prefill may want a bigger bound
 ```
 
+[Project Maya](maya.md) uses the same port by default. To run both, start one of them on another port and set its `base_url`.
+
 ## Keyed variant (public-host exposure)
 
 Strata binds to loopback with no key by default. When you expose it beyond the local machine (`START-HERE.bat --setup --host 0.0.0.0 --api-key ...`, or `--access lan|cloudflare|tailscale`, where a key is recommended), set the env var yourself and the keyed path serves you:

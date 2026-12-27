@@ -110,6 +110,9 @@ run without a question. The sections of the other backends are filled in, except
 [provider.claude-cli]      # claude-cli backend (drives the local `claude` CLI)
 [provider.codex]            # codex (OpenAI) backend-specific settings
 [provider.codex-cli]       # codex-cli backend (drives the local `codex` CLI)
+[provider.strata]           # strata backend (local engine, no key)
+[provider.maya]             # maya backend (local engine Project Maya, no key)
+[provider.coralbricks]      # coralbricks backend (hosted service, needs a key)
 [provider.ollama]           # ollama backend-specific settings
 [provider.opencode]         # opencode backend (local serve / OpenCode Zen)
 [provider."llama.cpp"]      # llama.cpp server-specific settings (key must be quoted)
@@ -134,9 +137,9 @@ run without a question. The sections of the other backends are filled in, except
 
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
-| `kind` | string | none; the generated file has `"claude-cli"` | Yes | Backend to use: `"claude"` / `"claude-cli"` / `"codex"` / `"codex-cli"` / `"strata"` / `"ollama"` / `"opencode"` / `"opencode-go"` / `"llama.cpp"` |
+| `kind` | string | none; the generated file has `"claude-cli"` | Yes | Backend to use: `"claude"` / `"claude-cli"` / `"codex"` / `"codex-cli"` / `"strata"` / `"maya"` / `"coralbricks"` / `"ollama"` / `"opencode"` / `"opencode-go"` / `"llama.cpp"` |
 
-### `[provider.claude]` / `[provider.codex]` / `[provider.strata]` / `[provider.ollama]` / `[provider.opencode]` / `[provider."llama.cpp"]`
+### `[provider.claude]` / `[provider.codex]` / `[provider.strata]` / `[provider.maya]` / `[provider.coralbricks]` / `[provider.ollama]` / `[provider.opencode]` / `[provider."llama.cpp"]`
 
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
@@ -177,6 +180,8 @@ Per-backend defaults:
 | claude | `claude-opus-4-7` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | codex | `gpt-4.1` | `https://api.openai.com/v1` | `OPENAI_API_KEY` (omitting `api_key_env` is now keyless: no header is sent) |
 | strata | `strata` | `http://127.0.0.1:8080/v1` | (none — keyless by default) |
+| maya | `maya` | `http://127.0.0.1:8080/v1` | (none — keyless by default) |
+| coralbricks | `coralbricks/glm-5.4-value` | `https://inference.coralbricks.ai/v1` | `CORALBRICKS_API_KEY` (has to be set) |
 | ollama | `glm-5.1:cloud` | `http://127.0.0.1:11434` | (not needed) |
 | opencode | `claude-sonnet-4-5` | `http://127.0.0.1:4096` (local) / `https://opencode.ai/zen/v1` (when key set) | (none = local; set = cloud, e.g. `OPENCODE_API_KEY`) |
 | opencode-go | `qwen3.8-max` (also defaults `api = "openai"`) | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
@@ -299,6 +304,11 @@ naming more tools: [`doc/tools.md`](tools.md#tools-of-agent-cli-in-claude-code-a
 `opencode` runs in two modes selected by **API-key presence**: no resolved key → **local** mode against a running `opencode serve` (native session API); key resolved → **cloud** mode against OpenCode Zen (OpenAI-compatible). `opencode-go` is a convenience alias that fills in `base_url` with the Go endpoint, `api` with `"openai"`, `model` with one the Go endpoint serves, and `api_key_env` with `"OPENCODE_API_KEY"`, wherever `[provider.opencode]` leaves them unset or still has the local values of the generated file (`http://127.0.0.1:4096`, `claude-sonnet-4-5`). See [`doc/providers/opencode.md`](providers/opencode.md).
 
 `strata` runs the same OpenAI Chat Completions wire as `codex` against the **Strata** local engine with no key: `kind = "strata"` keeps its kind — sessions, the startup banner, the registry and provider errors all display **`strata`** — and builds from `[provider.strata]` with `base_url` `http://127.0.0.1:8080/v1` and `model` `strata` prefilled; `api_key_env` stays unset, so no `Authorization` header is sent (keyless). A `[provider.strata]` table, if present, overrides field by field; keyless defaults fill only the fields it leaves unset, and a `[provider.codex]` table in the same file is never consulted. Strata binds to loopback by default, and the server must be running before the session starts — a down engine surfaces as a connection error on the first request. See [`doc/providers/strata.md`](providers/strata.md).
+
+`maya` and `coralbricks` use the same wire. Each reads only its own section, fills the keys that are unset with the defaults above, and is displayed under its own name.
+
+- `maya` is the local engine **Project Maya**. Without `api_key_env` no `Authorization` header is sent. Its port is that of Strata, so to run both, give one of them another port and `base_url`. See [`doc/providers/maya.md`](providers/maya.md).
+- `coralbricks` is a **hosted service**: prompts go to a third party and are billed. If the variable named by `api_key_env` is not set or empty, the backend does not start. The documents of the service call the variable `CORAL_API_KEY`; if you have that one, set `api_key_env = "CORAL_API_KEY"`. See [`doc/providers/coralbricks.md`](providers/coralbricks.md).
 
 ### `[runtime]`
 

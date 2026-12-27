@@ -1,6 +1,6 @@
 //! OpenAI Chat Completions wire helpers shared by the OpenAI-compatible
-//! backends (`codex`/`strata`, `opencode` cloud, `llama.cpp`): the
-//! message mapping and the streaming (`[DONE]`-terminated SSE) frame parser.
+//! backends (`codex` and the kinds on its wire, `opencode` cloud, `llama.cpp`):
+//! the message mapping and the streaming (`[DONE]`-terminated SSE) frame parser.
 
 use serde_json::{json, Value};
 
