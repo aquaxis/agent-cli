@@ -1661,6 +1661,9 @@ fn a_configured_section_without_request_timeout_secs_keeps_the_default() {
 /// the defaults of the table over what the section leaves unset, and hands the
 /// whole thing to the same builder a `[provider.<name>]` section takes.
 async fn table_kind_builds_from_its_section(kind: &str, extra: &str) {
+    // The cloud kinds name this variable in their section (CLOUD); set it
+    // here, so the case does not depend on another test having run first.
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "k");
     let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
     let body = format!(
         "[provider]\nkind = \"{kind}\"\n[provider.\"{kind}\"]\nbase_url = \"{}\"\n{extra}\n",

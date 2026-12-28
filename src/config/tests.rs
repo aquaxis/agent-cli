@@ -28,6 +28,24 @@ fn ui_selection_keys_parse() {
 }
 
 #[test]
+fn the_logo_theme_defaults_to_ocean_and_parses_every_theme() {
+    let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+    assert_eq!(cfg.ui.logo_theme, "ocean", "the default theme of the logo");
+    let bare: Config = toml::from_str("[provider]\nkind = \"claude\"\n").unwrap();
+    assert_eq!(
+        bare.ui.logo_theme, "ocean",
+        "absent from an older file: the default"
+    );
+    let ember: Config =
+        toml::from_str("[provider]\nkind = \"claude\"\n\n[ui]\nlogo_theme = \"ember\"\n").unwrap();
+    assert_eq!(ember.ui.logo_theme, "ember");
+    // An unknown name is not refused by the parser; the logo shows the default.
+    let odd: Config =
+        toml::from_str("[provider]\nkind = \"claude\"\n\n[ui]\nlogo_theme = \"gold\"\n").unwrap();
+    assert_eq!(odd.ui.logo_theme, "gold");
+}
+
+#[test]
 fn local_path_in_found_only_when_file_exists() {
     let dir = tempfile::tempdir().unwrap();
     // No `.agent-cli/config.toml` yet.

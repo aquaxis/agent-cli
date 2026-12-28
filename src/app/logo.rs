@@ -1,5 +1,5 @@
-//! The startup logo: the face, its layouts by the terminal's width, and the
-//! plain rows every other rendering starts from.
+//! The startup logo: the face, its layouts by the terminal's width, the
+//! colours of its themes, and the plain rows every other rendering starts from.
 //!
 //! The reference is the script `agent-cli-logo.sh` of the repository: the
 //! same glyphs, the same bounds, the same indentation. Nothing here reads the
@@ -82,12 +82,20 @@ impl Layout {
     }
 }
 
-/// The rows of the logo as the script prints them in its plain mode: the face
-/// (or the one-line form) in the layout for `width`, each row indented by
-/// [`INDENT`]. A terminal that cannot draw the face gets [`ONE_LINE_ASCII`].
+/// The one-line form for a terminal that cannot draw the face.
+pub fn one_line(utf8: bool) -> &'static str {
+    if utf8 {
+        ONE_LINE_UTF8
+    } else {
+        ONE_LINE_ASCII
+    }
+}
+
+/// The rows of the face in the layout for `width`, each indented by
+/// [`INDENT`]; without UTF-8 the one-line form. Every row fits the width.
 pub fn plain_rows(width: usize, utf8: bool) -> Vec<String> {
     if !utf8 {
-        return vec![format!("{INDENT}{ONE_LINE_ASCII}")];
+        return vec![format!("{INDENT}{}", one_line(false))];
     }
     Layout::for_width(width, utf8)
         .rows()
@@ -113,14 +121,166 @@ pub fn locale_is_utf8(lc_all: Option<&str>, lc_ctype: Option<&str>, lang: Option
     matches!(chosen, Some(v) if v.to_ascii_lowercase().contains("utf-8") || v.to_ascii_lowercase().contains("utf8"))
 }
 
-/// The whole plain output of the logo, line by line, as the script's `--no-anim`
-/// mode prints it: a blank line, the rows, a blank line, the version, a blank
-/// line. Without the tag line, the caller joins the rows itself.
-pub fn plain_block(width: usize, utf8: bool) -> Vec<String> {
+/// The three stops of a theme's gradient, each as red, green and blue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    pub name: &'static str,
+    pub stops: [(u8, u8, u8); 3],
+}
+
+/// The themes of the script, in the order it names them.
+pub const THEMES: [Theme; 3] = [
+    Theme {
+        name: "ocean",
+        stops: [(0, 245, 212), (0, 150, 255), (150, 90, 255)],
+    },
+    Theme {
+        name: "ember",
+        stops: [(255, 214, 70), (255, 110, 50), (235, 40, 110)],
+    },
+    Theme {
+        name: "matrix",
+        stops: [(190, 255, 120), (40, 220, 110), (0, 140, 120)],
+    },
+];
+
+/// The names of the three themes, in the order the script names them.
+pub fn theme_names() -> [&'static str; 3] {
+    [THEMES[0].name, THEMES[1].name, THEMES[2].name]
+}
+
+/// The theme named `name`; an unknown name is the first theme.
+pub fn theme(name: &str) -> Theme {
+    *THEMES.iter().find(|t| t.name == name).unwrap_or(&THEMES[0])
+}
+
+/// How many colours the terminal shows: true colour, the 256 palette, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    None,
+    Palette256,
+    TrueColor,
+}
+
+/// One colour position along the diagonal gradient of the script: `pos` runs
+/// from the top left (0) to the bottom right (`span`), and the colour runs
+/// from the first stop through the second to the third, each half by linear
+/// interpolation with integer arithmetic, as the script computes it.
+pub fn gradient(pos: usize, span: usize, stops: [(u8, u8, u8); 3]) -> (u8, u8, u8) {
+    let span = span.max(1);
+    let t = (pos.min(span) * 2000 / span) as u32;
+    let (k, t) = if t >= 1000 { (1, t - 1000) } else { (0, t) };
+    let (a, b) = (&stops[k], &stops[k + 1]);
+    let mix =
+        |x: u8, y: u8| -> u8 { ((u32::from(x) * (1000 - t) + u32::from(y) * t) / 1000) as u8 };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// The gradient's length for a logo of `rows` rows whose widest row is
+/// `width` cells: the diagonal from the top left to the bottom right, as the
+/// script counts it.
+pub fn span(width: usize, rows: usize) -> usize {
+    width + rows * 2
+}
+
+/// A colour as the terminal is sent it: true colour or the nearest of the 256
+/// palette, the script's conversion. `Depth::None` writes nothing.
+pub fn escape(color: (u8, u8, u8), depth: Depth) -> String {
+    let (r, g, b) = color;
+    match depth {
+        Depth::TrueColor => format!("\x1b[38;2;{r};{g};{b}m"),
+        Depth::Palette256 => {
+            let q = |v: u8| (i32::from(v) * 5 + 127) / 255;
+            let idx = 16 + 36 * q(r) + 6 * q(g) + q(b);
+            format!("\x1b[38;5;{idx}m")
+        }
+        Depth::None => String::new(),
+    }
+}
+
+/// Darken a colour to 45 %, as the script darkens the frame of the face.
+pub fn darken(color: (u8, u8, u8)) -> (u8, u8, u8) {
+    let d = |v: u8| (u32::from(v) * 45 / 100) as u8;
+    (d(color.0), d(color.1), d(color.2))
+}
+
+/// The frame glyphs of the face, drawn darker than the letters.
+const FRAME: &str = "╔╗╚╝═║";
+
+/// The colour of one glyph of the face at `row` and `column` of a logo whose
+/// widest row is `width` cells and which has `rows` rows: the gradient at the
+/// diagonal position `column + 2 * row`, darkened for a frame glyph.
+pub fn cell_color(
+    glyph: char,
+    row: usize,
+    column: usize,
+    width: usize,
+    rows: usize,
+    theme: Theme,
+) -> (u8, u8, u8) {
+    let color = gradient(column + 2 * row, span(width, rows), theme.stops);
+    if FRAME.contains(glyph) {
+        darken(color)
+    } else {
+        color
+    }
+}
+
+/// The coloured rows of the logo: each row erased to its end and indented,
+/// each glyph in the colour of its cell with the colour written only when it
+/// changes, the row ended by a reset. Byte for byte the rows of the script.
+pub fn colored_rows(rows: &[String], depth: Depth, theme: Theme) -> Vec<String> {
+    if depth == Depth::None {
+        return Vec::new();
+    }
+    let widest = rows
+        .iter()
+        .map(|r| crate::editor::str_display_width(r))
+        .max()
+        .unwrap_or(0);
+    let count = rows.len();
+    rows.iter()
+        .enumerate()
+        .map(|(y, row)| {
+            let mut out = String::from("\x1b[K");
+            out.push_str(INDENT);
+            let mut last: Option<String> = None;
+            for (x, glyph) in row.chars().enumerate() {
+                if glyph == ' ' {
+                    out.push(' ');
+                    continue;
+                }
+                let esc = escape(cell_color(glyph, y, x, widest, count, theme), depth);
+                if last.as_deref() != Some(&esc) {
+                    out.push_str(&esc);
+                    last = Some(esc);
+                }
+                out.push(glyph);
+            }
+            out.push_str("\x1b[0m");
+            out
+        })
+        .collect()
+}
+
+/// The whole logo, line by line, as the script prints it: a blank line, the
+/// rows (coloured when the depth allows it, else plain), a blank line, the
+/// version (dim with colour), a blank line. The tag line carries the version
+/// unless `tag` says otherwise.
+pub fn block(width: usize, utf8: bool, depth: Depth, theme: Theme) -> Vec<String> {
+    let rows = Layout::for_width(width, utf8).rows();
     let mut lines = vec![String::new()];
-    lines.extend(plain_rows(width, utf8));
+    match depth {
+        Depth::None => lines.extend(plain_rows(width, utf8)),
+        _ => lines.extend(colored_rows(&rows, depth, theme)),
+    }
     lines.push(String::new());
-    lines.push(tag_line());
+    let tag = tag_line();
+    if depth == Depth::None {
+        lines.push(tag);
+    } else {
+        lines.push(format!("{}\x1b[2m{}\x1b[0m", INDENT, tag.trim_start()));
+    }
     lines.push(String::new());
     lines
 }

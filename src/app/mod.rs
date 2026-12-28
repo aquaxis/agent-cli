@@ -36,6 +36,7 @@ mod input_loop;
 mod keys;
 mod line_loop;
 mod logo;
+pub use logo::theme_names as logo_themes;
 mod output;
 mod overlay;
 mod paint;
@@ -451,7 +452,10 @@ impl Session {
             &self.model,
             &self.persona,
             self.caps,
-            &state.theme,
+            HeaderColours {
+                theme: &state.theme,
+                logo_theme: &self.config.ui.logo_theme,
+            },
         );
 
         // Agent task, or the Team in its place

@@ -617,6 +617,10 @@ pub struct UiConfig {
     /// Empty (the default) uses OSC 52, which also works over SSH.
     #[serde(default)]
     pub copy_command: String,
+    /// The colour theme of the startup logo: `"ocean"`, `"ember"` or
+    /// `"matrix"`. An unknown name is the first, `"ocean"`.
+    #[serde(default = "default_logo_theme")]
+    pub logo_theme: String,
 }
 
 impl Default for UiConfig {
@@ -630,8 +634,13 @@ impl Default for UiConfig {
             scrollback_lines: default_scrollback_lines(),
             mouse_select: default_mouse_select(),
             copy_command: String::new(),
+            logo_theme: default_logo_theme(),
         }
     }
+}
+
+fn default_logo_theme() -> String {
+    "ocean".to_string()
 }
 
 fn default_show_thinking() -> String {

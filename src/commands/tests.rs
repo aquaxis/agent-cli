@@ -1,5 +1,5 @@
-use super::doctor::clipboard_report;
 use super::doctor::{api_key_verdict, provider_kind_verdict, Verdict};
+use super::doctor::{clipboard_report, logo_theme_report};
 use super::launch::{start_sub_agent_with, startable};
 use super::peers::{aggregate_groups, ask_and_receive};
 use super::*;
@@ -121,6 +121,22 @@ fn the_clipboard_report_names_the_command_route_when_one_is_set() {
     assert!(lines[0].contains("wl-copy"), "{lines:?}");
     assert!(lines[0].contains("copy_command"), "{lines:?}");
     assert!(lines[0].contains("exit status"), "{lines:?}");
+}
+
+#[test]
+fn the_logo_theme_report_names_the_theme_or_the_default_with_the_reason() {
+    assert_eq!(
+        logo_theme_report("ember"),
+        ["[doctor] logo theme       : ember"]
+    );
+    let lines = logo_theme_report("gold");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("[doctor] logo theme       : ocean ("),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("[ui] logo_theme \"gold\" is not one of ocean, ember or matrix"));
 }
 
 #[test]

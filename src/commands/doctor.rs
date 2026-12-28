@@ -14,6 +14,9 @@ pub async fn doctor(cfg: &mut Config, source: &ConfigSource) -> Result<()> {
     for line in clipboard_report(&cfg.ui.copy_command, crate::clip::in_tmux()) {
         println!("{line}");
     }
+    for line in logo_theme_report(&cfg.ui.logo_theme) {
+        println!("{line}");
+    }
     let mut all_ok = check_mcp_servers(cfg).await;
     // Before normalization so opencode-go appears as-is.
     all_ok &= check_provider_kind(cfg);
@@ -314,6 +317,21 @@ fn report_permissions(cfg: &Config) {
 /// Pure, so the wording is pinned by tests rather than by a terminal. It
 /// never reports a failure — a route with unmet prerequisites is not a broken
 /// configuration, and the `[clip]` line already names its route per copy.
+/// The line `doctor` prints on `[ui] logo_theme`: the theme in use, or the
+/// default with the reason when the written name is not one of the three.
+/// Pure, so it is a unit test.
+pub(super) fn logo_theme_report(logo_theme: &str) -> Vec<String> {
+    let known = crate::app::logo_themes();
+    if known.contains(&logo_theme) {
+        vec![format!("[doctor] logo theme       : {logo_theme}")]
+    } else {
+        vec![format!(
+            "[doctor] logo theme       : ocean ([ui] logo_theme \"{logo_theme}\" is not one of {}, {} or {}; the default is shown)",
+            known[0], known[1], known[2]
+        )]
+    }
+}
+
 pub(super) fn clipboard_report(copy_command: &str, in_tmux: bool) -> Vec<String> {
     let cmd = copy_command.trim();
     if !cmd.is_empty() {

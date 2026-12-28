@@ -217,6 +217,8 @@ mouse_select     = true
 # Where a copied selection goes. Empty = the terminal's own clipboard via OSC 52
 # (works over SSH); set a command to pipe it instead, e.g. "wl-copy".
 copy_command     = ""
+# The colour theme of the startup logo: "ocean", "ember" or "matrix".
+logo_theme       = "ocean"
 
 [spawn]
 # How many live children the `spawn` *tool* may give one agent (0 disables it).

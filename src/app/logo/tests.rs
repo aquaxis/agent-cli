@@ -9,7 +9,7 @@ fn version() -> &'static str {
 /// The complete plain block as one string, each line ended by `\n`.
 fn plain_text(width: usize, utf8: bool) -> String {
     let mut out = String::new();
-    for line in plain_block(width, utf8) {
+    for line in block(width, utf8, Depth::None, theme("ocean")) {
         out.push_str(&line);
         out.push('\n');
     }
@@ -151,7 +151,7 @@ fn the_script_itself_gives_the_same_plain_rows_when_it_is_present() {
 #[test]
 fn the_tag_line_carries_the_version() {
     assert_eq!(tag_line(), format!("  v{}", version()));
-    assert!(plain_block(120, true).contains(&tag_line()));
+    assert!(block(120, true, Depth::None, theme("ocean")).contains(&tag_line()));
 }
 
 #[test]
@@ -185,4 +185,142 @@ fn the_locale_rule_is_that_of_the_script() {
     );
     assert!(!locale_is_utf8(None, None, Some("C")));
     assert!(!locale_is_utf8(None, None, None));
+}
+
+fn color_fixture(theme: &str) -> String {
+    match theme {
+        "ocean" => include_str!("../../../tests/logo/fixtures/color_ocean_120.txt"),
+        "ember" => include_str!("../../../tests/logo/fixtures/color_ember_120.txt"),
+        "matrix" => include_str!("../../../tests/logo/fixtures/color_matrix_120.txt"),
+        _ => panic!("no colour fixture for {theme}"),
+    }
+    .to_string()
+}
+
+/// The logo block as one string, each line ended by `\n`.
+fn block_text(width: usize, utf8: bool, depth: Depth, theme: Theme) -> String {
+    let mut out = String::new();
+    for line in block(width, utf8, depth, theme) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn the_colored_logo_is_byte_for_byte_that_of_the_script_in_true_color() {
+    // Captured from the script on a true-colour terminal of 120 columns.
+    for t in THEMES {
+        assert_eq!(
+            block_text(120, true, Depth::TrueColor, t),
+            color_fixture(t.name),
+            "theme {}: the coloured logo differs from the script's",
+            t.name
+        );
+    }
+}
+
+#[test]
+fn the_themes_are_the_three_of_the_script_and_the_default_is_ocean() {
+    assert_eq!(
+        THEMES.iter().map(|t| t.name).collect::<Vec<_>>(),
+        ["ocean", "ember", "matrix"]
+    );
+    assert_eq!(
+        theme("ember").stops,
+        [(255, 214, 70), (255, 110, 50), (235, 40, 110)]
+    );
+    assert_eq!(
+        theme("matrix").stops,
+        [(190, 255, 120), (40, 220, 110), (0, 140, 120)]
+    );
+    assert_eq!(
+        theme("ocean").stops,
+        [(0, 245, 212), (0, 150, 255), (150, 90, 255)]
+    );
+    assert_eq!(
+        theme("no such theme"),
+        theme("ocean"),
+        "an unknown name is the default"
+    );
+}
+
+#[test]
+fn the_gradient_runs_through_the_three_stops_with_the_script_s_arithmetic() {
+    let stops = theme("ocean").stops;
+    // The ends are the outer stops; the middle is the second stop.
+    assert_eq!(gradient(0, 100, stops), (0, 245, 212));
+    assert_eq!(gradient(100, 100, stops), (150, 90, 255));
+    let (r, g, b) = gradient(50, 100, stops);
+    assert_eq!((r, g, b), (0, 150, 255), "half way is the second stop");
+    // A quarter of the way: first to second stop, 500 of 1000, with integer division.
+    assert_eq!(gradient(25, 100, stops), (0, 197, 233));
+    // Three quarters: second to third stop.
+    assert_eq!(gradient(75, 100, stops), (75, 120, 255));
+    // Beyond the end the colour stays at the last stop.
+    assert_eq!(gradient(150, 100, stops), (150, 90, 255));
+}
+
+#[test]
+fn the_frame_is_darkened_to_45_percent() {
+    assert_eq!(darken((100, 200, 255)), (45, 90, 114));
+    let t = theme("ocean");
+    // The frame glyph at the top left corner of the face.
+    assert_eq!(
+        cell_color('╗', 0, 6, 66, 6, t),
+        darken(gradient(6, span(66, 6), t.stops))
+    );
+    // A letter glyph is not darkened.
+    assert_eq!(
+        cell_color('█', 0, 0, 66, 6, t),
+        gradient(0, span(66, 6), t.stops)
+    );
+}
+
+#[test]
+fn the_escape_sequences_are_those_of_the_script() {
+    assert_eq!(
+        escape((0, 245, 212), Depth::TrueColor),
+        "\x1b[38;2;0;245;212m"
+    );
+    // The 256-palette conversion: each component to 0..=5, the 6 x 6 x 6 cube from index 16.
+    assert_eq!(escape((0, 245, 212), Depth::Palette256), "\x1b[38;5;50m");
+    assert_eq!(escape((255, 255, 255), Depth::Palette256), "\x1b[38;5;231m");
+    assert_eq!(escape((0, 0, 0), Depth::Palette256), "\x1b[38;5;16m");
+    assert_eq!(escape((1, 2, 3), Depth::None), "");
+}
+
+#[test]
+fn the_256_color_rows_use_the_palette_and_no_true_color() {
+    let rows = colored_rows(
+        &Layout::SideBySide.rows(),
+        Depth::Palette256,
+        theme("ocean"),
+    );
+    assert_eq!(rows.len(), 6);
+    assert!(rows
+        .iter()
+        .all(|r| r.contains("\x1b[38;5;") && !r.contains("38;2;")));
+    assert!(rows.iter().all(|r| r.ends_with("\x1b[0m")));
+    assert!(rows.iter().all(|r| r.starts_with("\x1b[K  ")));
+}
+
+#[test]
+fn without_colour_the_block_is_the_plain_one() {
+    assert_eq!(
+        block_text(120, true, Depth::None, theme("ember")),
+        plain_text(120, true)
+    );
+}
+
+#[test]
+fn the_color_is_written_only_when_it_changes() {
+    // In a row, two neighbouring glyphs of one colour share one sequence.
+    let rows = colored_rows(&Layout::SideBySide.rows(), Depth::TrueColor, theme("ocean"));
+    let seqs = rows[0].matches("\x1b[38;2;").count();
+    let glyphs = rows[0].chars().filter(|c| *c != ' ').count() - 2; // minus the K and 0m markers' digits
+    assert!(
+        seqs < glyphs,
+        "fewer sequences than glyphs: {seqs} < {glyphs}"
+    );
 }
