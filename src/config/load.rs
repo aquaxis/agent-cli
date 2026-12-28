@@ -150,7 +150,7 @@ base_url = "http://127.0.0.1:4096"
 # --provider <name> selects the provider.
 #[provider.example]
 #model       = "some-model"
-#base_url    = "https://opencode.ai/zen/go/v1"
+#base_url    = "https://example.invalid/v1"
 #api         = "openai"
 #api_key_env = "EXAMPLE_API_KEY"
 # Select it with kind = "example" or --provider example.

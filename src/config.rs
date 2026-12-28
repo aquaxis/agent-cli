@@ -182,6 +182,8 @@ pub struct ConfiguredProvider {
     /// The variable that holds the key, when the section names one.
     pub api_key_env: Option<String>,
     pub temperature: Option<f32>,
+    /// Total HTTP request timeout in seconds, when the section writes one.
+    pub request_timeout_secs: Option<u64>,
 }
 
 impl ConfiguredProvider {
@@ -216,6 +218,15 @@ impl ConfiguredProvider {
                 )))
             }
         };
+        // The key the section sends is the authentication it sends, so on the
+        // wire that needs one the section has to name the variable itself: the
+        // built-in default of the `claude` kind is the key of Anthropic's own
+        // service and must not reach a section that names another address.
+        // (`from_section` is only asked about sections below `[provider]`; the
+        // kinds keep their defaults wherever their entries are built.)
+        if wire == Wire::Anthropic && entry.api_key_env.is_none() {
+            return Err(missing("api_key_env"));
+        }
         Ok(Self {
             name: name.to_string(),
             model,
@@ -223,6 +234,7 @@ impl ConfiguredProvider {
             wire,
             api_key_env: entry.api_key_env.clone(),
             temperature: entry.temperature,
+            request_timeout_secs: entry.request_timeout_secs,
         })
     }
 }

@@ -140,7 +140,7 @@ api_key_env = "OPENCODE_API_KEY"           # name of the variable, not the key
 # --provider <name> selects the provider.
 #[provider.example]
 #model       = "some-model"
-#base_url    = "https://opencode.ai/zen/go/v1"
+#base_url    = "https://example.invalid/v1"
 #api         = "openai"
 #api_key_env = "EXAMPLE_API_KEY"
 

@@ -29,10 +29,11 @@ fn section(cfg: &Config, name: &str) -> Option<ProviderEntry> {
 #[test]
 fn the_name_alone_decides_the_kind() {
     // A name the program never mentions builds a provider under it on both
-    // wires, and `--provider <name>` selects it.
+    // wires, and `--provider <name>` selects it. The anthropic wire needs the
+    // name of the variable, which its own test asks the refusal for.
     for api in ["openai", "anthropic"] {
         let mut cfg = with_sections(&format!(
-            "[provider.acme]\nmodel = \"some-model\"\nbase_url = \"https://example.invalid/v1\"\napi = \"{api}\"\n"
+            "[provider.acme]\nmodel = \"some-model\"\nbase_url = \"https://example.invalid/v1\"\napi = \"{api}\"\napi_key_env = \"AGENT_CLI_TEST_NAME_DECIDES_KEY\"\n"
         ));
         cfg.apply_overrides(Some("acme"), None);
         assert_eq!(cfg.provider.kind, "acme");
@@ -113,12 +114,18 @@ fn api_names_the_wire_and_the_wrong_word_is_named() {
         other => panic!("{other:?}"),
     }
     let cfg = with_sections(
-        "[provider.acme]\nmodel = \"m\"\nbase_url = \"http://x\"\napi = \"anthropic\"\n",
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"http://x\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_TEST_WIRE_WORD_KEY\"\n",
     );
     match cfg.resolve_kind("acme") {
         Some(ResolvedKind::Configured(c)) => assert_eq!(c.wire, Wire::Anthropic),
         other => panic!("{other:?}"),
     }
+    // And the anthropic one without the name of the variable stays nothing:
+    // its refusal is asked for in its own test.
+    let cfg = with_sections(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"http://x\"\napi = \"anthropic\"\n",
+    );
+    assert!(cfg.resolve_kind("acme").is_none(), "no key, no provider");
     // A word the wires do not know is an error that names the section, the key
     // and the word: the section answers for itself, the build does not happen.
     let cfg =
@@ -239,6 +246,17 @@ fn keys_of_the_section_that_matter_travel_with_it() {
     let entry = section(
         &with_sections(
             "[provider.acme]\nmodel = \"m\"\nbase_url = \"http://x\"\napi = \"anthropic\"\nsome_other_key = 1\ntop_k = 7\n",
+        ),
+        "acme",
+    )
+    .unwrap();
+    assert!(
+        ConfiguredProvider::from_section("acme", &entry).is_err(),
+        "the anthropic wire still needs the name of the variable, which its own test asks",
+    );
+    let entry = section(
+        &with_sections(
+            "[provider.acme]\nmodel = \"m\"\nbase_url = \"http://x\"\napi = \"anthropic\"\nsome_other_key = 1\ntop_k = 7\napi_key_env = \"AGENT_CLI_TEST_UNKNOWN_KEYS_KEY\"\n",
         ),
         "acme",
     )
@@ -384,6 +402,39 @@ fn the_section_of_a_configured_provider_is_answered_and_a_nameless_one_is_not() 
 }
 
 // ── the key of a configured provider ─────────────────────────────────────
+
+#[test]
+fn an_anthropic_section_without_api_key_env_is_refused_naming_key_and_section() {
+    // The `ANTHROPIC_API_KEY` default of the built-in `claude` kind must not
+    // stand in for a section that names no variable: whatever the section's
+    // `base_url` names would be sent the key of Anthropic's own service. With
+    // the built-in variable in the environment the section is refused all the
+    // same, and the refusal names the key and the section.
+    std::env::set_var("ANTHROPIC_API_KEY", "the-key-of-the-builtin-kind");
+    let entry = section(
+        &with_sections(
+            "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\n",
+        ),
+        "acme",
+    )
+    .unwrap();
+    let err = ConfiguredProvider::from_section("acme", &entry)
+        .unwrap_err()
+        .to_string();
+    std::env::remove_var("ANTHROPIC_API_KEY");
+    assert!(err.contains(r#"missing key "api_key_env""#), "{err}");
+    assert!(err.contains("[provider.acme]"), "{err}");
+    // The openai wire asks nothing: without a variable it is keyless.
+    let entry = section(
+        &with_sections(
+            "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\n",
+        ),
+        "acme",
+    )
+    .unwrap();
+    let built = ConfiguredProvider::from_section("acme", &entry).unwrap();
+    assert_eq!(built.api_key_env, None, "no variable is invented");
+}
 
 #[test]
 fn a_blank_key_counts_as_not_set_for_a_configured_provider() {

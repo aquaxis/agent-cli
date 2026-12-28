@@ -2220,7 +2220,7 @@ fn each_file_shows_a_provider_of_the_users_own_switched_off() {
     ] {
         // The example writes `#key = value`; the generated file writes the
         // block in the columns of its own keys, one blank into the comment.
-        let marked = |pad: char| format!("#base_url{pad}   = \"https://opencode.ai/zen/go/v1\"");
+        let marked = |pad: char| format!("#base_url{pad}   = \"https://example.invalid/v1\"");
         let n = text.matches(&marked(' ')[..]).count() + text.matches(&marked('#')[..]).count();
         assert_eq!(n, 1, "{name} holds the block once");
         let blocks = example_blocks(text);
@@ -2236,7 +2236,9 @@ fn each_file_shows_a_provider_of_the_users_own_switched_off() {
         };
         assert_eq!(configured.name, "example");
         assert_eq!(configured.model, "some-model");
-        assert_eq!(configured.base_url, "https://opencode.ai/zen/go/v1");
+        // The address of the documentation, which resolves to nothing: the
+        // sample block must not name a host a copy could reach by accident.
+        assert_eq!(configured.base_url, "https://example.invalid/v1");
         assert_eq!(configured.wire, Wire::OpenAi, "{name}");
         assert_eq!(configured.api_key_env.as_deref(), Some("EXAMPLE_API_KEY"));
     }
@@ -2265,6 +2267,37 @@ fn each_file_loads_as_shipped_with_claude_cli_selected() {
         assert!(
             err.to_string().contains("unknown provider kind"),
             "{name}: {err}"
+        );
+    }
+}
+
+#[test]
+fn the_sample_block_of_the_users_own_names_no_real_host() {
+    // The commented `[provider.example]` block is the form a copy would carry
+    // into a file of its own: its base_url is the documentation's
+    // never-resolving address, not a host a mislaid key could reach.
+    for (name, text) in [
+        ("the generated file", DEFAULT_CONFIG),
+        ("the example", EXAMPLE),
+    ] {
+        let blocks = example_blocks(text);
+        let block = blocks
+            .iter()
+            .find(|b| b.header == "[provider.example]")
+            .unwrap_or_else(|| panic!("{name} has no example block"));
+        let body: String = block
+            .lines
+            .iter()
+            .filter_map(|n| text.lines().nth(*n))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !body.contains("opencode.ai"),
+            "{name}: the sample block names a real host: {body}"
+        );
+        assert!(
+            body.contains("https://example.invalid/v1"),
+            "{name}: the sample block does not name the documentation's address: {body}"
         );
     }
 }

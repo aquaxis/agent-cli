@@ -62,9 +62,18 @@ fn provider_rows(cfg: &Config) -> Vec<String> {
 /// The key status of a configured provider, in the words of the task: with an
 /// `api_key_env` the variable is asked as it is for the other kinds, without
 /// one the need for a key follows the wire the section names.
-fn configured_key_status(_name: &str, entry: &config::ProviderEntry, cfg: &Config) -> String {
+///
+/// The section alone decides. A variable it names is asked under the name of
+/// the section — no kind of the program's, so a blank value counts as not set
+/// whatever kind is selected: the key of a configured provider is the
+/// authentication it sends, on either wire. On the anthropic one the missing
+/// name refuses the build, on the openai one nothing is sent at all.
+fn configured_key_status(name: &str, entry: &config::ProviderEntry, _cfg: &Config) -> String {
     match &entry.api_key_env {
-        Some(env) => env_status(cfg.provider.kind.as_str(), env),
+        Some(env) => match config::api_key_from_env(name, env) {
+            Some(_) => format!("env {env}: set"),
+            None => format!("env {env}: NOT set"),
+        },
         None => match entry.api.as_deref() {
             Some("anthropic") => "needs api_key_env (anthropic wire)".into(),
             _ => "no api_key_env configured (keyless)".into(),

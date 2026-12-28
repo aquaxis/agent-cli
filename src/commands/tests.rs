@@ -522,6 +522,76 @@ fn a_misread_section_prints_its_error_as_the_status() {
     );
 }
 
+#[test]
+fn a_blank_variable_of_a_configured_section_is_never_set() {
+    // The blank value of a configured section's variable is a blank key on
+    // both wires, whatever kind the configuration selects: the section is the
+    // authentication it sends, and a blank is no key. The rule must not
+    // follow the selected kind, or a `claude-cli` selected beside the section
+    // would report a blank as a key in hand.
+    const VAR: &str = "AGENT_CLI_PROVIDERS_BLANK_ROW_KEY";
+    for (at, blank) in ["   ", "", " \t "].into_iter().enumerate() {
+        let var = format!("{VAR}_{at}");
+        std::env::set_var(&var, blank);
+        for kind in ["claude-cli", "coralbricks", "claude"] {
+            for api in ["anthropic", "openai"] {
+                let text = format!(
+                    "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"{api}\"\napi_key_env = \"{var}\"\n"
+                );
+                let mut cfg = providers_cfg(&text);
+                cfg.apply_overrides(Some(kind), None);
+                assert_eq!(
+                    row_for(&cfg, "acme"),
+                    format!("model=m                    env {var}: NOT set"),
+                    "{kind} with api = \"{api}\" and the value {blank:?}: a blank is no key"
+                );
+            }
+        }
+    }
+    std::env::remove_var(VAR);
+}
+
+#[test]
+fn a_configured_section_reports_set_and_not_set_by_its_own_variable() {
+    // An unset variable is not set; a value in it is set — on both wires, and
+    // under a kind whose own rule differs from the section's.
+    const VAR: &str = "AGENT_CLI_PROVIDERS_ROW_STATE_KEY";
+    std::env::remove_var(VAR);
+    let section = format!(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\napi_key_env = \"{VAR}\"\n"
+    );
+    let mut cfg = providers_cfg(&section);
+    cfg.apply_overrides(Some("coralbricks"), None);
+    assert_eq!(
+        row_for(&cfg, "acme"),
+        format!("model=m                    env {VAR}: NOT set")
+    );
+    std::env::set_var(VAR, "acme-key");
+    let mut cfg = providers_cfg(&section);
+    cfg.apply_overrides(Some("coralbricks"), None);
+    assert_eq!(
+        row_for(&cfg, "acme"),
+        format!("model=m                    env {VAR}: set")
+    );
+    std::env::remove_var(VAR);
+}
+
+#[test]
+fn the_rows_of_the_known_kinds_keep_their_blank_counting() {
+    // The blank-counts-as-unset rule of the codex wire stays where it belongs:
+    // the row of the selected kind follows the kind.
+    const VAR: &str = "AGENT_CLI_PROVIDERS_KNOWN_BLANK_KEY";
+    std::env::set_var(VAR, "  ");
+    let cfg = providers_cfg(
+        "[provider.codex]\nmodel = \"m\"\napi_key_env = \"AGENT_CLI_PROVIDERS_KNOWN_BLANK_KEY\"\n",
+    );
+    assert_eq!(
+        row_for(&cfg, "codex"),
+        "model=m                    env AGENT_CLI_PROVIDERS_KNOWN_BLANK_KEY: NOT set"
+    );
+    std::env::remove_var(VAR);
+}
+
 // ── the kind check of `agent-cli doctor` ──────────────────────────────────
 
 /// What the kind check says about `kind`, selected the way `--provider`
@@ -590,4 +660,34 @@ fn the_kind_check_tells_a_broken_section_by_its_error() {
     );
     assert!(!ok);
     assert!(message.contains("grpc"), "{message}");
+}
+
+// ── the api-key line of `agent-cli doctor` ────────────────────────────────
+
+#[test]
+fn the_kind_check_names_a_missing_api_key_env_of_an_anthropic_section() {
+    // The check asks the section through `resolve_kind`, and an anthropic
+    // section without `api_key_env` is refused there by key and section,
+    // whatever the environment holds of the built-in kind's variable.
+    std::env::set_var("ANTHROPIC_API_KEY", "builtin-key");
+    let (ok, message) = kind_check(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\n",
+        "acme",
+    );
+    std::env::remove_var("ANTHROPIC_API_KEY");
+    assert!(!ok, "a section without api_key_env builds no provider");
+    assert!(
+        message.contains("api_key_env") && message.contains("[provider.acme]"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_kind_check_stays_ok_for_a_sound_anthropic_section() {
+    // With the variable named and set, the section answers as before.
+    let (ok, message) = kind_check(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_DOCTOR_SECTION_SET_KEY\"\n",
+        "acme",
+    );
+    assert!(ok, "{message}");
 }

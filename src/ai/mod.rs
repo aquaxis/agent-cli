@@ -231,6 +231,15 @@ pub trait Provider: Send + Sync {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<EventStream<'_>>;
+
+    /// How the HTTP client names itself in its own debug output, so a test can
+    /// ask what timeout a constructed provider would ask with. The debug of a
+    /// backend of its own is enough; backends that build no HTTP client of
+    /// their own say nothing. (Read from the tests alone.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn client_debug(&self) -> String {
+        String::new()
+    }
 }
 
 pub fn build(cfg: &mut Config, source: &ConfigSource) -> Result<Box<dyn Provider>> {

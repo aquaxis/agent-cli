@@ -24,6 +24,7 @@ pub fn build(section: &ConfiguredProvider) -> Result<Box<dyn Provider>> {
         base_url: Some(section.base_url.clone()),
         api_key_env: section.api_key_env.clone(),
         temperature: section.temperature,
+        request_timeout_secs: section.request_timeout_secs,
         ..Default::default()
     };
     Ok(match section.wire {

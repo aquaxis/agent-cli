@@ -1543,3 +1543,112 @@ async fn probe_build_blank_section() {
     }
     std::env::remove_var("AGENT_CLI_PROBE_BLANK_WIRE");
 }
+
+#[tokio::test]
+async fn a_configured_anthropic_section_without_api_key_env_is_refused() {
+    // The section names no variable, and the `ANTHROPIC_API_KEY` default of the
+    // `claude` kind must not step in for a section that names another address.
+    // The key of Anthropic's own service has to reach the address of the
+    // section, so the construction fails before anything is asked.
+    std::env::remove_var("ANTHROPIC_API_KEY");
+    let stub = Stub::new(vec![]);
+    let extra = "model = \"m\"\napi = \"anthropic\"\n";
+    let err = build_error("acme", &stub.url, extra).await;
+    assert!(err.contains("api_key_env"), "{err}");
+    assert!(err.contains("[provider.acme]"), "{err}");
+}
+
+#[tokio::test]
+async fn a_configured_anthropic_section_is_refused_with_anthropic_api_key_set() {
+    // Even with the built-in variable of the `claude` kind in the environment
+    // the section is refused: `from_section` asks for the key before the
+    // variable of any kind is read, so the key of Anthropic's own service is
+    // never sent to the address the section names.
+    std::env::set_var("ANTHROPIC_API_KEY", "the-key-of-the-builtin-kind");
+    let stub = Stub::new(vec![]);
+    let extra = "model = \"m\"\napi = \"anthropic\"\n";
+    let err = build_error("acme", &stub.url, extra).await;
+    std::env::remove_var("ANTHROPIC_API_KEY");
+    assert!(err.contains("api_key_env"), "{err}");
+    assert!(err.contains("[provider.acme]"), "{err}");
+}
+
+#[tokio::test]
+async fn a_configured_anthropic_section_without_api_key_env_is_refused_by_try_resolve_kind() {
+    // The same refusal where the name is only resolved: the doctor asks here.
+    let src = "[provider]\nkind = \"claude\"\n[provider.acme]\nmodel = \"m\"\nbase_url = \"http://example.invalid\"\napi = \"anthropic\"\n";
+    let cfg: Config = toml::from_str(src).unwrap();
+    let err = cfg
+        .try_resolve_kind("acme")
+        .expect_err("no api_key_env, no provider");
+    let text = err.to_string();
+    assert!(text.contains("api_key_env"), "{text}");
+    assert!(text.contains("[provider.acme]"), "{text}");
+}
+
+#[tokio::test]
+async fn the_claude_kind_still_takes_anthropic_api_key_without_api_key_env() {
+    // The built-in `claude` kind keeps its default: no `api_key_env`, the
+    // variable `ANTHROPIC_API_KEY` is read as it always was.
+    std::env::set_var("ANTHROPIC_API_KEY", "builtin-key");
+    let stub = Stub::new(vec![message(&[text_block("hi")], "end_turn")]);
+    let mut cfg: Config = toml::from_str(&format!(
+        "[provider]\nkind = \"claude\"\n[provider.claude]\nbase_url = \"{}\"\n",
+        stub.url
+    ))
+    .unwrap();
+    let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+        .unwrap_or_else(|e| panic!("the built-in kind keeps its default: {e}"));
+    let events = ask(&*p, &[user("go")]).await;
+    std::env::remove_var("ANTHROPIC_API_KEY");
+    assert_eq!(text(&events), "hi");
+    assert_eq!(stub.x_api_key(0), Some("builtin-key".to_string()));
+}
+
+#[test]
+fn a_configured_request_timeout_secs_reaches_the_http_client_of_both_wires() {
+    // The seconds of the section become the total timeout of the client: what
+    // the documents say of `request_timeout_secs` of a configured section.
+    // No request is sent: the client's own debug naming is what is asked, and
+    // reqwest prints the total timeout of a built client in it.
+    for api in ["openai", "anthropic"] {
+        let section = format!(
+            "[provider]\nkind = \"claude\"\n[provider.acme]\nmodel = \"m\"\nbase_url = \"http://127.0.0.1:9\"\napi = \"{api}\"\napi_key_env = \"AGENT_CLI_WIRE_CONFIGURED_TIMEOUT_KEY\"\nrequest_timeout_secs = 5\n"
+        );
+        std::env::set_var("AGENT_CLI_WIRE_CONFIGURED_TIMEOUT_KEY", "k");
+        let mut cfg: Config = toml::from_str(&section).unwrap();
+        cfg.apply_overrides(Some("acme"), None);
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{api}: {e}"));
+        let shown = format!("{:?}", p.client_debug());
+        std::env::remove_var("AGENT_CLI_WIRE_CONFIGURED_TIMEOUT_KEY");
+        assert!(
+            shown.contains("TotalTimeout: 5s"),
+            "{api}: the five seconds are not the client's timeout: {shown}"
+        );
+        assert!(
+            !shown.contains("900s"),
+            "{api}: the default is in the way: {shown}"
+        );
+    }
+}
+
+#[test]
+fn a_configured_section_without_request_timeout_secs_keeps_the_default() {
+    for api in ["openai", "anthropic"] {
+        let section = format!(
+            "[provider]\nkind = \"claude\"\n[provider.acme]\nmodel = \"m\"\nbase_url = \"http://127.0.0.1:9\"\napi = \"{api}\"\napi_key_env = \"AGENT_CLI_WIRE_CONFIGURED_TIMEOUT_KEY\"\n"
+        );
+        std::env::set_var("AGENT_CLI_WIRE_CONFIGURED_TIMEOUT_KEY", "k");
+        let mut cfg: Config = toml::from_str(&section).unwrap();
+        cfg.apply_overrides(Some("acme"), None);
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{api}: {e}"));
+        let shown = format!("{:?}", p.client_debug());
+        std::env::remove_var("AGENT_CLI_WIRE_CONFIGURED_TIMEOUT_KEY");
+        assert!(
+            shown.contains("TotalTimeout: 900s"),
+            "{api}: the default has gone missing: {shown}"
+        );
+    }
+}

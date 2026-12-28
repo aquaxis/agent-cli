@@ -345,6 +345,12 @@ impl Provider for ClaudeProvider {
         &self.kind_label
     }
 
+    /// The client names its total timeout in its own debug output, which is
+    /// what a test asks for: no request has to go out for it.
+    fn client_debug(&self) -> String {
+        format!("{:?}", self.client)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             streaming: true,
