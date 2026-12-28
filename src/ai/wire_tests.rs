@@ -1652,3 +1652,434 @@ fn a_configured_section_without_request_timeout_secs_keeps_the_default() {
         );
     }
 }
+
+// ── the four kinds built by the configured construction ───────────────────
+
+/// The kinds the table of built-in defaults names, each with the section lines
+/// `extra`. Every one of them is a provider of a section of the user's own as
+/// far as the construction is concerned: `ai::build` resolves the kind, lays
+/// the defaults of the table over what the section leaves unset, and hands the
+/// whole thing to the same builder a `[provider.<name>]` section takes.
+async fn table_kind_builds_from_its_section(kind: &str, extra: &str) {
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let body = format!(
+        "[provider]\nkind = \"{kind}\"\n[provider.\"{kind}\"]\nbase_url = \"{}\"\n{extra}\n",
+        stub.url
+    );
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    let p = crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap();
+    assert_eq!(p.name(), kind, "{kind}: the name stays the kind");
+    let events = ask(&*p, &[user("go")]).await;
+    assert_eq!(text(&events), "hi", "{kind}");
+}
+
+#[tokio::test]
+async fn the_kind_of_the_table_builds_and_answers_under_its_name() {
+    for (kind, extra) in CHAT {
+        if kind == "opencode" {
+            // No kind of the table: it keeps its own construction and address.
+            continue;
+        }
+        table_kind_builds_from_its_section(kind, extra).await;
+    }
+}
+
+/// `kind` chosen with the key alone, no section at all: the defaults of the
+/// table are what the provider reports. No request is sent and no key is read
+/// for the three kinds that name none; coralbricks' variable is asked about by
+/// `resolve_kind` alone, which reads nothing from the environment.
+#[test]
+fn the_kind_alone_takes_the_defaults_of_the_table() {
+    for (kind, model, base_url, key) in [
+        ("strata", "strata", "http://127.0.0.1:8080/v1", None),
+        ("maya", "maya", "http://127.0.0.1:8080/v1", None),
+        (
+            "coralbricks",
+            "coralbricks/glm-5.4-value",
+            "https://inference.coralbricks.ai/v1",
+            Some("CORALBRICKS_API_KEY"),
+        ),
+        // The address of the table, with the `/v1` the rule of the table puts
+        // behind the pathless default.
+        ("llama.cpp", "default", "http://127.0.0.1:8080/v1", None),
+    ] {
+        let cfg: Config = toml::from_str(&format!("[provider]\nkind = \"{kind}\"\n")).unwrap();
+        let resolved = match cfg.resolve_kind(kind) {
+            Some(crate::config::ResolvedKind::Configured(resolved)) => resolved,
+            other => panic!("{kind}: {other:?}"),
+        };
+        assert_eq!(resolved.name, kind, "{kind}");
+        assert_eq!(resolved.model, model, "{kind}: the model of the table");
+        assert_eq!(
+            resolved.base_url, base_url,
+            "{kind}: the address of the table"
+        );
+        assert_eq!(resolved.wire, crate::config::Wire::OpenAi, "{kind}");
+        assert_eq!(
+            resolved.api_key_env.as_deref(),
+            key,
+            "{kind}: the variable of the table"
+        );
+    }
+}
+
+/// Each key written into the section wins over the default of the table, and
+/// the address of a kind with a rule is read as the same one the kind alone
+/// produces. No request is sent: the client's debug names the timeout, and the
+/// request is asked about in its own test.
+#[test]
+fn each_key_written_into_the_section_wins_over_the_table() {
+    for (kind, lines, model, key) in [
+        ("strata", "model = \"own\"", Some("own"), None),
+        (
+            "maya",
+            "api_key_env = \"OWN_VAR\"",
+            Some("maya"),
+            Some("OWN_VAR"),
+        ),
+        (
+            "coralbricks",
+            "model = \"own\"",
+            Some("own"),
+            Some("CORALBRICKS_API_KEY"),
+        ),
+        (
+            "llama.cpp",
+            "model = \"own\"\ntop_k = 80",
+            Some("own"),
+            None,
+        ),
+    ] {
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = \"{kind}\"\n[provider.\"{kind}\"]\n{lines}\n"
+        ))
+        .unwrap();
+        let resolved = match cfg.resolve_kind(kind) {
+            Some(crate::config::ResolvedKind::Configured(c)) => c,
+            other => panic!("{kind}: {other:?}"),
+        };
+        assert_eq!(resolved.name, kind, "{kind}");
+        assert_eq!(resolved.model, model.unwrap(), "{kind}: {lines}");
+        if let Some(key) = key {
+            assert_eq!(
+                resolved.api_key_env.as_deref(),
+                Some(key),
+                "{kind}: {lines}"
+            );
+        }
+    }
+}
+
+/// llama.cpp's address, and its alone: whatever the section says, the request
+/// goes to the `/v1/chat/completions` of it, so no address the file names and
+/// none `kind = "llama.cpp"` alone puts there is doubled.
+#[tokio::test]
+async fn llamacpp_addresses_are_read_by_the_one_rule() {
+    // A written address without a path — what the generated file and the
+    // documents have, a trailing `/` included — gets the `/v1`, as the kind
+    // alone produces it. One with the `/v1` in it, and one with a path of
+    // another shape, are kept as they are.
+    for (extra, path) in [
+        ("written", "/v1/chat/completions"),
+        ("written_v1", "/v1/chat/completions"),
+        ("written_slash", "/v1/chat/completions"),
+        ("written_agent", "/v1/agent/chat/completions"),
+    ] {
+        let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+        let extra = match extra {
+            "written" => format!("base_url = \"{}\"", stub.url),
+            "written_v1" => format!("base_url = \"{}/v1\"", stub.url),
+            "written_slash" => format!("base_url = \"{}/\"", stub.url),
+            "written_agent" => format!("base_url = \"{}/v1/agent\"", stub.url),
+            _ => unreachable!(),
+        };
+        let body = format!("[provider]\nkind = \"llama.cpp\"\n[provider.\"llama.cpp\"]\n{extra}\n");
+        let mut cfg: Config = toml::from_str(&body).unwrap();
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap();
+        ask(&*p, &[user("go")]).await;
+        assert_eq!(stub.paths(), [path], "{extra}");
+    }
+    // The default of the table is the same address the written one without a
+    // path resolves to, with a section and without one.
+    for section in ["", "[provider.\"llama.cpp\"]\n"] {
+        let cfg: Config =
+            toml::from_str(&format!("[provider]\nkind = \"llama.cpp\"\n{section}")).unwrap();
+        let resolved = match cfg.resolve_kind("llama.cpp") {
+            Some(crate::config::ResolvedKind::Configured(resolved)) => resolved,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            resolved.base_url, "http://127.0.0.1:8080/v1",
+            "{section:?}: the address of the kind"
+        );
+    }
+    // A query the section has written is what it has written, and no `/v1` is
+    // put behind it: the shape of the address is the one kept.
+    let cfg: Config = toml::from_str(
+        "[provider]\nkind = \"llama.cpp\"\n[provider.\"llama.cpp\"]\nbase_url = \"http://127.0.0.1:8080?x=1\"\n",
+    )
+    .unwrap();
+    let resolved = match cfg.resolve_kind("llama.cpp") {
+        Some(crate::config::ResolvedKind::Configured(resolved)) => resolved,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(resolved.base_url, "http://127.0.0.1:8080?x=1");
+}
+
+/// The request of each of the four on the stand-in server: the address as its
+/// section names it, the model of the table, the key of it, and no sampling
+/// key when none is written. The section writes the address without the `/v1`
+/// llama.cpp's table entry puts behind it, so all four end at
+/// `{base}/v1/chat/completions`.
+#[tokio::test]
+async fn the_requests_of_the_four_kinds_are_what_the_defaults_say() {
+    for (kind, model, key, section) in [
+        ("strata", "strata", false, "[provider.strata]\n"),
+        ("maya", "maya", false, "[provider.maya]\n"),
+        (
+            "coralbricks",
+            "coralbricks/glm-5.4-value",
+            true,
+            "[provider.coralbricks]\napi_key_env = \"AGENT_CLI_WIRE_KINDS_KEY\"\n",
+        ),
+        ("llama.cpp", "default", false, "[provider.\"llama.cpp\"]\n"),
+    ] {
+        std::env::set_var("AGENT_CLI_WIRE_KINDS_KEY", "k");
+        let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+        let body = format!(
+            "[provider]\nkind = \"{kind}\"\n{section}base_url = \"{}/v1\"\n",
+            stub.url
+        );
+        let mut cfg: Config = toml::from_str(&body).unwrap();
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let events = ask(&*p, &[user("go")]).await;
+        assert_eq!(text(&events), "hi", "{kind}");
+        assert_eq!(stub.paths(), ["/v1/chat/completions"], "{kind}");
+        assert_eq!(stub.body(0)["model"], model, "{kind}");
+        // The key of the kind, and no other: coralbricks names its variable,
+        // the keyless kinds send no header at all.
+        let sent_key = if key {
+            Some("bearer k".to_string())
+        } else {
+            None
+        };
+        assert_eq!(stub.authorization(0), sent_key, "{kind}");
+        let sent = stub.body(0);
+        for sampling in [
+            "max_tokens",
+            "top_k",
+            "top_p",
+            "min_p",
+            "repeat_penalty",
+            "repeat_last_n",
+            "seed",
+        ] {
+            assert!(
+                sent.get(sampling).is_none(),
+                "{kind}: nothing written, nothing sent: {sampling}"
+            );
+        }
+    }
+    std::env::remove_var("AGENT_CLI_WIRE_KINDS_KEY");
+}
+
+/// A sampling key written in the section reaches the request with the same
+/// name as before — all seven of them, as far as the section names one — and
+/// the ones absent from it are not sent. A configured provider on the openai
+/// wire sends them the same way, one on the anthropic wire none. Nothing is
+/// written into a section of the kinds that the tests before this one have
+/// left out: `temperature` of the llama.cpp section is the one key of the
+/// wire the four carry that the earlier test left at its default.
+#[tokio::test]
+async fn sampling_keys_of_the_section_are_sent_where_the_wire_takes_them() {
+    const KEY: &str = "AGENT_CLI_WIRE_SAMPLING_KEY";
+    std::env::set_var(KEY, "k");
+    for (kind, section, api) in [
+        // llama.cpp: the kind whose section the documents describe them in.
+        ("llama.cpp", "[provider.\"llama.cpp\"]\n", ""),
+        // A provider of the user's own on the same wire.
+        (
+            "acme-openai",
+            "[provider.acme-openai]\n",
+            "api = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_SAMPLING_KEY\"\n",
+        ),
+        // And one on the other wire, which sends none of them.
+        (
+            "acme-anthropic",
+            "[provider.acme-anthropic]\n",
+            "api = \"anthropic\"\napi_key_env = \"AGENT_CLI_WIRE_SAMPLING_KEY\"\n",
+        ),
+    ] {
+        let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+        let kind_section = if kind.starts_with("acme") {
+            format!("base_url = \"{}\"\nmodel = \"m\"\n{api}", stub.url)
+        } else {
+            format!("base_url = \"{}\"\n{api}", stub.url)
+        };
+        let body = format!(
+            "[provider]\nkind = \"{kind}\"\n{section}{kind_section}\
+             max_tokens = 1024\ntemperature = 0.2\ntop_k = 80\ntop_p = 0.95\n\
+             min_p = 0.05\nrepeat_penalty = 1.05\nrepeat_last_n = 64\nseed = 7\n"
+        );
+        let mut cfg: Config = toml::from_str(&body).unwrap();
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        ask(&*p, &[user("go")]).await;
+        let sent = stub.body(0);
+        if kind.ends_with("anthropic") {
+            for sampling in [
+                // The keys of the llama.cpp server that are no key of the
+                // anthropic wire: the sampling of the model, which
+                // `ClaudeProvider` has nothing to say of.
+                "top_k",
+                "top_p",
+                "min_p",
+                "repeat_penalty",
+                "repeat_last_n",
+                "seed",
+            ] {
+                assert!(
+                    sent.get(sampling).is_none(),
+                    "{kind}: the anthropic wire sends no sampling key: {sampling}"
+                );
+            }
+        } else {
+            for (key, value) in [
+                ("max_tokens", json!(1024)),
+                ("temperature", json!(0.2_f32)),
+                ("top_k", json!(80)),
+                ("top_p", json!(0.95_f32)),
+                ("min_p", json!(0.05_f32)),
+                ("repeat_penalty", json!(1.05_f32)),
+                ("repeat_last_n", json!(64)),
+                ("seed", json!(7)),
+            ] {
+                assert_eq!(sent[key], value, "{kind}");
+            }
+        }
+    }
+    std::env::remove_var(KEY);
+}
+
+/// The keys a section does not name are not sent: each one left out alone from
+/// `[provider."llama.cpp"]`, the wire it shares with the four, stays out of the
+/// body.
+#[tokio::test]
+async fn a_sampling_key_left_out_of_the_section_is_not_sent() {
+    let all = [
+        "max_tokens = 1024",
+        "temperature = 0.2",
+        "top_k = 80",
+        "top_p = 0.95",
+        "min_p = 0.05",
+        "repeat_penalty = 1.05",
+        "repeat_last_n = 64",
+        "seed = 7",
+    ];
+    let names = [
+        "max_tokens",
+        "temperature",
+        "top_k",
+        "top_p",
+        "min_p",
+        "repeat_penalty",
+        "repeat_last_n",
+        "seed",
+    ];
+    for (at, absent) in names.iter().enumerate() {
+        let written: Vec<&str> = all
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != at)
+            .map(|(_, line)| *line)
+            .collect();
+        let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+        let body = format!(
+            "[provider]\nkind = \"llama.cpp\"\n[provider.\"llama.cpp\"]\nbase_url = \"{}\"\n{}\n",
+            stub.url,
+            written.join("\n")
+        );
+        let mut cfg: Config = toml::from_str(&body).unwrap();
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{absent}: {e}"));
+        ask(&*p, &[user("go")]).await;
+        let sent = stub.body(0);
+        assert!(
+            sent.get(absent).is_none(),
+            "{absent}: left out of the section, out of the body"
+        );
+        // The ones beside it are there.
+        for name in names.iter().filter(|n| *n != absent) {
+            assert!(
+                sent.get(*name).is_some(),
+                "{absent}: {name} written into the section is in the body"
+            );
+        }
+    }
+}
+
+/// A section of one of the four that names another wire than the kind's: an
+/// error that names the section, the word and the wire of the kind.
+#[test]
+fn a_section_of_one_of_the_four_with_another_wire_is_named() {
+    for kind in ["strata", "maya", "coralbricks", "llama.cpp"] {
+        let body =
+            format!("[provider]\nkind = \"{kind}\"\n[provider.\"{kind}\"]\napi = \"anthropic\"\n");
+        let mut cfg: Config = toml::from_str(&body).unwrap();
+        let err = match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+            Ok(_) => panic!("{kind}: the anthropic wire is not the kind's"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains(&format!("[provider.{kind}]"))
+                && err.contains("api \"anthropic\"")
+                && err.contains("not \"openai\""),
+            "{kind}: {err}"
+        );
+    }
+    // And the word the kind itself speaks is taken: the section stays the kind.
+    let body = "[provider]\nkind = \"strata\"\n[provider.strata]\napi = \"openai\"\n".to_string();
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    let p = crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap();
+    assert_eq!(p.name(), "strata");
+}
+
+/// CoralBricks without its variable: the construction fails naming it, as it
+/// always has. The variable is taken out of the environment first — it may be
+/// set for the process this test binary runs in, where the key would be read
+/// and the provider built.
+#[test]
+fn coralbricks_without_its_variable_is_named() {
+    std::env::remove_var("CORALBRICKS_API_KEY");
+    let body = "[provider]\nkind = \"coralbricks\"\n[provider.coralbricks]\n\n".to_string();
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    let err = match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+        Ok(_) => panic!("the variable is the key"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("CORALBRICKS_API_KEY") && err.contains("coralbricks"),
+        "{err}"
+    );
+}
+
+/// The rule is llama.cpp's alone: a pathless address written into a section of
+/// another kind stays without the `/v1`, as that kind keeps it.
+#[test]
+fn the_address_rule_of_llamacpp_reaches_no_other_kind() {
+    for kind in ["strata", "maya", "coralbricks"] {
+        let cfg: Config = toml::from_str(&format!(
+            "[provider]\nkind = \"{kind}\"\n[provider.{kind}]\nbase_url = \"http://127.0.0.1:9\"\n"
+        ))
+        .unwrap();
+        let resolved = match cfg.resolve_kind(kind) {
+            Some(crate::config::ResolvedKind::Configured(resolved)) => resolved,
+            other => panic!("{kind}: {other:?}"),
+        };
+        assert_eq!(
+            resolved.base_url, "http://127.0.0.1:9",
+            "{kind}: no rule of llama.cpp"
+        );
+    }
+}

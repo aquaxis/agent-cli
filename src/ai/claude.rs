@@ -51,14 +51,8 @@ impl ClaudeProvider {
     /// Build the provider from a whole section under a name. This is the one
     /// constructor with the rule of the wire; `from_config` only decides which
     /// section and which name the selected kind answers for. A configured
-    /// provider of the user's own arrives here with its section and the name it
-    /// goes by.
-    pub fn from_parts(label: String, entry: ProviderEntry) -> Result<Self> {
-        Self::from_parts_with_source(label, entry, &ConfigSource::default())
-    }
-
-    /// [`ClaudeProvider::from_parts`] with the configuration file named in the
-    /// diagnostics.
+    /// provider of the user's own arrives here with its section, the name it
+    /// goes by, and the configuration file named in the diagnostics.
     pub(crate) fn from_parts_with_source(
         label: String,
         entry: ProviderEntry,

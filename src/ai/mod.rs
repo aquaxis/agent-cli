@@ -39,7 +39,6 @@ pub mod codex;
 pub mod codex_code;
 pub mod configured;
 mod hosted;
-pub mod llamacpp;
 pub mod ollama;
 pub(crate) mod openai_chat;
 pub mod opencode;
@@ -246,33 +245,50 @@ pub fn build(cfg: &mut Config, source: &ConfigSource) -> Result<Box<dyn Provider
     cfg.apply_opencode_go_defaults();
     cfg.apply_codex_wire_defaults();
     let kind = cfg.provider.kind.as_str();
-    // A provider of the user's own is asked first: only its section decides.
-    // The kinds of the table keep the construction they have always had.
+    // A provider of the user's own and each of the four kinds, whose defaults
+    // `Config::resolve_kind` lays over what the section leaves unset, is asked
+    // first: its section alone decides, and it is built under its name.
     if let Some(crate::config::ResolvedKind::Configured(provider)) = cfg.resolve_kind(kind) {
-        return configured::build(&provider);
+        return configured::build(&provider, source);
     }
-    match kind {
-        "claude" => Ok(Box::new(claude::ClaudeProvider::from_config(cfg, source)?)),
-        "claude-cli" => Ok(Box::new(claude_code::ClaudeCodeProvider::from_config(
-            cfg, source,
-        )?)),
-        "codex" | "strata" | "maya" | "coralbricks" => {
+    match cfg.resolve_kind(kind) {
+        // The kinds that keep the construction they have always had. `codex`
+        // holds no defaults to fill in: `CodexProvider::from_config` serves it
+        // alone.
+        Some(crate::config::ResolvedKind::Known("claude")) => {
+            Ok(Box::new(claude::ClaudeProvider::from_config(cfg, source)?))
+        }
+        Some(crate::config::ResolvedKind::Known("claude-cli")) => Ok(Box::new(
+            claude_code::ClaudeCodeProvider::from_config(cfg, source)?,
+        )),
+        Some(crate::config::ResolvedKind::Known("codex")) => {
             Ok(Box::new(codex::CodexProvider::from_config(cfg, source)?))
         }
-        "codex-cli" => Ok(Box::new(codex_code::CodexCodeProvider::from_config(
-            cfg, source,
-        )?)),
-        "ollama" => Ok(Box::new(ollama::OllamaProvider::from_config(cfg, source)?)),
-        "opencode" => Ok(Box::new(opencode::OpenCodeProvider::from_config(
-            cfg, source,
-        )?)),
-        "llama.cpp" => Ok(Box::new(llamacpp::LlamaCppProvider::from_config(
-            cfg, source,
-        )?)),
-        // No kind of the table answers for the name, so this is the name of a
-        // section to act on, or today's error, which names the missing section.
-        other => match cfg.try_resolve_kind(other)? {
-            crate::config::ResolvedKind::Configured(provider) => configured::build(&provider),
+        Some(crate::config::ResolvedKind::Known("codex-cli")) => Ok(Box::new(
+            codex_code::CodexCodeProvider::from_config(cfg, source)?,
+        )),
+        Some(crate::config::ResolvedKind::Known("ollama")) => {
+            Ok(Box::new(ollama::OllamaProvider::from_config(cfg, source)?))
+        }
+        Some(crate::config::ResolvedKind::Known("opencode")) => Ok(Box::new(
+            opencode::OpenCodeProvider::from_config(cfg, source)?,
+        )),
+        // A kind on the table whose section names the other wire:
+        // `resolve_kind` fell back to its name, and `try_resolve_kind` tells
+        // the refusal by the section, the word and the wire of the kind.
+        Some(crate::config::ResolvedKind::Known(name))
+            if crate::config::builtin_defaults(name).is_some() =>
+        {
+            Err(cfg.try_resolve_kind(name).unwrap_err())
+        }
+        // Nothing in the configuration answers for the name — no kind, no
+        // section. `try_resolve_kind` knows its reasons: a section that could
+        // not be read (told by its error) and today's error, which names the
+        // missing section.
+        _ => match cfg.try_resolve_kind(kind)? {
+            crate::config::ResolvedKind::Configured(provider) => {
+                configured::build(&provider, source)
+            }
             crate::config::ResolvedKind::Known(name) => Err(AppError::provider(
                 name,
                 format!("unknown provider kind: {name}"),

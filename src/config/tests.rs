@@ -1866,12 +1866,22 @@ fn http_backend(kind: &str, entry: ProviderEntry) -> String {
             )
         }
         "llama.cpp" => {
-            // All it adds to a request is optional and read from the section.
-            let p = crate::ai::llamacpp::LlamaCppProvider::from_config(&cfg, &source).unwrap();
+            // All it adds to a request is optional and read from the section:
+            // built by the configured construction now, under the name of the
+            // kind. What the request holds is the section's own keys, so the
+            // shape of the entry stands for it as before; the default address
+            // is resolved by the kind's rule (`/v1` behind a pathless one).
+            let provider = crate::ai::build(&mut cfg, &source).unwrap();
             let mut entry = cfg.provider.llamacpp.unwrap();
             entry.model = None;
             entry.base_url = None;
-            format!("{} {} {:?} {entry:?}", p.base_url, p.model, p.api_key)
+            format!(
+                "{} {} {:?} {:?}",
+                provider.name(),
+                provider.model(),
+                provider.client_debug().contains("900s"),
+                entry.temperature
+            )
         }
         _ => {
             let p = crate::ai::opencode::OpenCodeProvider::from_config(&cfg, &source).unwrap();
@@ -2299,5 +2309,92 @@ fn the_sample_block_of_the_users_own_names_no_real_host() {
             body.contains("https://example.invalid/v1"),
             "{name}: the sample block does not name the documentation's address: {body}"
         );
+    }
+}
+
+// ── D30: the four kinds built by the configured construction ─────────────
+
+/// `kind = "<kind>"` alone, a section with the `api` of the kind, an empty
+/// section and one that repeats the defaults: every shape builds a provider
+/// that answers as the kind has always answered, and `config show` writes the
+/// configuration it loaded as before.
+#[test]
+fn the_four_kinds_build_the_same_whatever_the_section_says() {
+    // CoralBricks' variable may be set for the process the tests run in where
+    // the key would be read and the provider built; the build refuses without
+    // one, so this test sets a value of its own.
+    std::env::set_var("CORALBRICKS_API_KEY", "d30-key");
+    let kind_of = |kind: &str, section: &str| -> Box<dyn crate::ai::Provider> {
+        let mut cfg: Config =
+            toml::from_str(&format!("[provider]\nkind = \"{kind}\"\n{section}")).unwrap();
+        let before = toml::Value::try_from(&cfg).unwrap();
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{kind} with {section:?}: {e}"));
+        // The kind stays what it was: `config show` writes the file back
+        // as it stands.
+        let after = toml::Value::try_from(&cfg).unwrap();
+        assert_eq!(
+            after["provider"]["kind"], before["provider"]["kind"],
+            "{kind}"
+        );
+        p
+    };
+    for kind in ["strata", "maya", "coralbricks", "llama.cpp"] {
+        for section in [
+            String::new(),
+            format!("[provider.{kind}]\n"),
+            format!("[provider.{kind}]\napi = \"openai\"\n"),
+            format!("[provider.\"{kind}\"]\n\n"),
+        ] {
+            let p = kind_of(kind, &section);
+            assert_eq!(p.name(), kind, "{kind} with {section:?}");
+        }
+    }
+    std::env::remove_var("CORALBRICKS_API_KEY");
+}
+
+/// Every key the table names for a kind, laid over the section: the four
+/// resolve to the shape of the table wherever the section leaves a key unset,
+/// and a written key wins.
+#[test]
+fn the_table_fills_exactly_what_the_section_leaves_unset() {
+    let cases = [
+        ("strata", "strata", "http://127.0.0.1:8080/v1", None),
+        ("maya", "maya", "http://127.0.0.1:8080/v1", None),
+        (
+            "coralbricks",
+            "coralbricks/glm-5.4-value",
+            "https://inference.coralbricks.ai/v1",
+            Some("CORALBRICKS_API_KEY"),
+        ),
+        ("llama.cpp", "default", "http://127.0.0.1:8080/v1", None),
+    ];
+    for (kind, model, base_url, key) in cases {
+        for section in [String::new(), format!("[provider.{kind}]\n")] {
+            let cfg: Config =
+                toml::from_str(&format!("[provider]\nkind = \"{kind}\"\n{section}")).unwrap();
+            let resolved = match cfg.resolve_kind(kind) {
+                Some(ResolvedKind::Configured(resolved)) => resolved,
+                other => panic!("{kind} with {section:?}: {other:?}"),
+            };
+            assert_eq!(resolved.model, model, "{kind} with {section:?}");
+            assert_eq!(resolved.base_url, base_url, "{kind} with {section:?}");
+            assert_eq!(resolved.wire, Wire::OpenAi, "{kind} with {section:?}");
+            assert_eq!(resolved.name, kind, "{kind} with {section:?}");
+            assert_eq!(
+                resolved.api_key_env.as_deref(),
+                key,
+                "{kind} with {section:?}"
+            );
+            // The sampling keys are unset where the section has none.
+            for unset in ["max_tokens", "top_k", "top_p", "seed"] {
+                let none = match unset {
+                    "top_k" | "top_p" => resolved.top_k.is_none() && resolved.top_p.is_none(),
+                    "seed" => resolved.seed.is_none(),
+                    _ => resolved.max_tokens.is_none(),
+                };
+                assert!(none, "{kind} with {section:?}: {unset} is unset");
+            }
+        }
     }
 }

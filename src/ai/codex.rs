@@ -23,22 +23,35 @@ pub struct CodexProvider {
     pub base_url: String,
     pub model: String,
     pub temperature: Option<f32>,
+    /// The sampling keys of this wire, from the section: each is written into
+    /// the request body only when it is set, under the name the llama.cpp
+    /// server takes (an absent key is omitted so the server applies its own
+    /// default). The other backends on the wire are the kinds
+    /// `strata`, `maya` and `coralbricks`, which hold these fields in
+    /// their sections as well.
+    pub max_tokens: Option<u32>,
+    pub top_k: Option<u32>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub repeat_last_n: Option<i32>,
+    pub seed: Option<u64>,
     pub client: reqwest::Client,
     pub context: ProviderContext,
-    /// The configured kind this provider serves. The codex wire backs
-    /// `"codex"` and the kinds with a section of their own (`"strata"`,
-    /// `"maya"`, `"coralbricks"`), and the provider reports which one the
-    /// user actually configured, so banner rows, registry entries and
-    /// diagnostics name it truthfully. A provider configured in a section
-    /// of the user's own reports the section's name, which is known to this
+    /// The configured kind this provider serves. `"codex"` with its section;
+    /// a provider configured in a section of the user's own — one of the four
+    /// kinds included, whose section `Config::resolve_kind` has filled with
+    /// the defaults of the table — with its name, which is known to this
     /// process only as a name, hence the `String`.
     kind_label: String,
 }
 
 impl CodexProvider {
     pub fn from_config(cfg: &Config, source: &ConfigSource) -> Result<Self> {
-        // Every kind on this wire is served from its own section with its own
-        // defaults, and keeps its name as the label.
+        // The only kind this constructor is left to serve: its section, under
+        // its own name. The four kinds whose defaults live in the table of
+        // built-in defaults are built by the configured construction (see
+        // `ai::build`), which arrives here through `from_parts`.
         let (kind_label, entry) = match cfg.codex_wire_entry(&cfg.provider.kind) {
             Some(own) => own,
             None => (
@@ -56,13 +69,7 @@ impl CodexProvider {
     /// constructor with the rule of the wire; `from_config` only decides which
     /// section and which name the selected kind answers for. A configured
     /// provider of the user's own arrives here with its section and the name it
-    /// goes by.
-    pub fn from_parts(label: String, entry: ProviderEntry) -> Result<Self> {
-        Self::from_parts_with_source(label, entry, &ConfigSource::default())
-    }
-
-    /// [`CodexProvider::from_parts`] with the configuration file named in
-    /// the diagnostics.
+    /// goes by, and the configuration file named in the diagnostics.
     pub(crate) fn from_parts_with_source(
         label: String,
         entry: ProviderEntry,
@@ -96,10 +103,57 @@ impl CodexProvider {
             base_url,
             model,
             temperature: entry.temperature,
+            max_tokens: entry.max_tokens,
+            top_k: entry.top_k,
+            top_p: entry.top_p,
+            min_p: entry.min_p,
+            repeat_penalty: entry.repeat_penalty,
+            repeat_last_n: entry.repeat_last_n,
+            seed: entry.seed,
             client,
             context,
             kind_label: label,
         })
+    }
+
+    /// The body of the request, from the history and the tools: each sampling
+    /// key is written only when it is set — an absent key is omitted, so the
+    /// server applies its own default — while the keys the wire is named for
+    /// (`model`, `stream`, `messages`, `tools`) are always there.
+    fn build_body(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "stream": true,
+            "messages": to_plain_openai_messages(messages),
+        });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(to_openai_tools(tools));
+        }
+        if let Some(t) = self.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(v) = self.max_tokens {
+            body["max_tokens"] = json!(v);
+        }
+        if let Some(v) = self.top_k {
+            body["top_k"] = json!(v);
+        }
+        if let Some(v) = self.top_p {
+            body["top_p"] = json!(v);
+        }
+        if let Some(v) = self.min_p {
+            body["min_p"] = json!(v);
+        }
+        if let Some(v) = self.repeat_penalty {
+            body["repeat_penalty"] = json!(v);
+        }
+        if let Some(v) = self.repeat_last_n {
+            body["repeat_last_n"] = json!(v);
+        }
+        if let Some(v) = self.seed {
+            body["seed"] = json!(v);
+        }
+        body
     }
 }
 
@@ -136,18 +190,7 @@ impl Provider for CodexProvider {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<EventStream<'_>> {
-        let mut body = json!({
-            "model": self.model,
-            "stream": true,
-            "messages": to_plain_openai_messages(messages),
-        });
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(to_openai_tools(tools));
-        }
-        if let Some(t) = self.temperature {
-            body["temperature"] = json!(t);
-        }
-
+        let body = self.build_body(messages, tools);
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let request = self
             .client
@@ -266,6 +309,29 @@ mod tests {
         let outcome = handle_codex_frame("not-json", &mut state);
         assert!(outcome.events.is_empty());
         assert!(!outcome.done);
+    }
+
+    /// A chunk with an empty `content` adds no text, so a stream of empty
+    /// deltas is no answer of its own. (Carried over from the llama.cpp
+    /// provider, which shared this parser: the two frames go through the same
+    /// `openai_chat` handler.)
+    #[test]
+    fn empty_content_chunks_are_ignored() {
+        let evs = collect(&[
+            r#"{"choices":[{"delta":{"content":""}}]}"#,
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+        ]);
+        let texts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| {
+                if let ProviderEvent::Text { delta } = e {
+                    Some(delta.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(texts, vec!["ok".to_string()]);
     }
 
     fn provider_from(toml_src: &str) -> CodexProvider {
@@ -415,5 +481,86 @@ mod tests {
             lower.contains("authorization: bearer strata-pin-key"),
             "keyed codex must keep the bearer header on the wire: {raw}"
         );
+    }
+
+    // ── The sampling keys of the wire, from the section ──────────────────────
+    // (`src/ai/llamacpp.rs` carried them before the provider was folded into
+    // this one; the bodies these tests ask for are the same on the wire, so
+    // they live here now, asked through `build_body`.)
+
+    /// A bare provider with no sampling key set, then `tweak` sets the ones a
+    /// body test needs.
+    fn bare_provider(tweak: impl FnOnce(&mut CodexProvider)) -> CodexProvider {
+        let mut p = provider_from("[provider]\nkind = \"codex\"\n\n[provider.codex]\n");
+        p.max_tokens = None;
+        p.top_k = None;
+        p.top_p = None;
+        p.min_p = None;
+        p.repeat_penalty = None;
+        p.repeat_last_n = None;
+        p.seed = None;
+        tweak(&mut p);
+        p
+    }
+
+    fn one_user() -> Vec<Message> {
+        vec![Message::User {
+            content: "hi".to_string(),
+        }]
+    }
+
+    /// With no sampling key set, the body carries only the base keys — no
+    /// `temperature` and no sampling key — i.e. the body of a request the
+    /// provider put on the line before these fields reached this wire.
+    #[test]
+    fn build_body_omits_unset_sampling_fields() {
+        let p = bare_provider(|_| {});
+        let body = p.build_body(&one_user(), &[]);
+        let obj = body.as_object().unwrap();
+        assert_eq!(obj.get("model").and_then(|v| v.as_str()), Some("gpt-4.1"));
+        assert_eq!(obj.get("stream").and_then(|v| v.as_bool()), Some(true));
+        assert!(obj.contains_key("messages"));
+        for k in [
+            "temperature",
+            "max_tokens",
+            "top_k",
+            "top_p",
+            "min_p",
+            "repeat_penalty",
+            "repeat_last_n",
+            "seed",
+            "tools",
+        ] {
+            assert!(!obj.contains_key(k), "unset field `{k}` must be omitted");
+        }
+    }
+
+    /// Each set sampling key is forwarded under its server field name with the
+    /// configured value (the `-n 1024`, `--repeat-penalty 1.05`, `--top_k 80`
+    /// case, plus the rest).
+    #[test]
+    fn build_body_forwards_set_sampling_fields() {
+        let p = bare_provider(|p| {
+            p.temperature = Some(0.2);
+            p.max_tokens = Some(1024);
+            p.top_k = Some(80);
+            p.top_p = Some(0.95);
+            p.min_p = Some(0.05);
+            p.repeat_penalty = Some(1.05);
+            p.repeat_last_n = Some(64);
+            p.seed = Some(7);
+        });
+        let body = p.build_body(&one_user(), &[]);
+        // Integer fields compare exactly; float fields are compared against the
+        // same f32 widening the serializer applies (avoids f32→f64 precision
+        // noise, e.g. 0.2_f32 serializing as 0.20000000298…).
+        assert_eq!(body["max_tokens"], json!(1024));
+        assert_eq!(body["top_k"], json!(80));
+        assert_eq!(body["repeat_last_n"], json!(64));
+        assert_eq!(body["seed"], json!(7));
+        assert_eq!(body["temperature"], json!(0.2_f32));
+        assert_eq!(body["top_p"], json!(0.95_f32));
+        assert_eq!(body["min_p"], json!(0.05_f32));
+        assert_eq!(body["repeat_penalty"], json!(1.05_f32));
     }
 }

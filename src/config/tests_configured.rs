@@ -331,13 +331,22 @@ fn two_configured_providers_keep_their_keys_and_addresses_apart() {
 
 #[test]
 fn a_known_name_is_known_whatever_is_below_it() {
-    // A section of a known kind never becomes a configured provider, and the
-    // name alone keeps the defaults.
+    // A section of a known kind that is not one of the four on the table never
+    // becomes a configured provider, and the name alone keeps the defaults.
     for kind in KNOWN_KINDS {
         let cfg = known(
             kind,
             &format!("[provider.\"{kind}\"]\napi_key_env = \"KEY_ENV\"\n"),
         );
+        if super::builtin_defaults(kind).is_some() {
+            // One of the four: the section answers as a provider built by the
+            // configured construction, under the name of the kind.
+            let Some(ResolvedKind::Configured(configured)) = cfg.resolve_kind(kind) else {
+                panic!("{kind} is on the table: it answers as a configured provider");
+            };
+            assert_eq!(configured.name, *kind, "{kind}: the name is the kind");
+            continue;
+        }
         assert!(
             matches!(cfg.resolve_kind(kind), Some(ResolvedKind::Known(_))),
             "{kind}"
