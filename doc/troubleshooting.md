@@ -831,7 +831,8 @@ lacks a key it needs. There are no built-in defaults for such a section:
 `model`, `base_url` and `api` must all be written out.
 
 - Add the key the message names: in `[provider.acme]`, `model = "some-model"`, `base_url = "https://…"` and `api = "openai"`.
-- If the section was never meant to be a provider, leave the key `api` out of it: a section without `api` is kept and has no effect, as every unknown section was before. See [`doc/config.md`](config.md#provider-name-a-provider-of-your-own-configured-provider).
+- For `missing key "api_key_env"`: the section speaks the `"anthropic"` wire, which always sends a key. Write `api_key_env = "ACME_API_KEY"`. No key of another variable is used in its place, so that a key is never sent to an address the section names without the section asking for it.
+- If the section was never meant to be a provider, leave the key `api` out of it: a section without `api` is kept and has no effect, as every unknown section was before. See [`doc/config.md`](config.md#a-provider-of-your-own-configured-providers).
 
 ### `config error: [provider.<name>] api "<word>" is not "openai" or "anthropic"`
 

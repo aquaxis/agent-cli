@@ -963,6 +963,7 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 Three errors name the section, and each names what it is about:
 
 - `config error: [provider.acme] missing key "model"` (also `base_url`, `api`) — the section lacks one of the three keys it needs. Write the model, the URL and the wire; there is no default to fall back on.
+- `config error: [provider.acme] missing key "api_key_env"` — the section speaks the `"anthropic"` wire and names no variable for its key. That wire always sends a key, so write `api_key_env = "…"`; no key of another variable is used in its place.
 - `config error: [provider.acme] api "grpc" is not "openai" or "anthropic"` — the key `api` must carry one of those two words. Correct it, or leave `api` out to make the section an ordinary kept-and-ignored one.
 - `provider error (acme): … env var ACME_API_KEY not set` — on the `"anthropic"` wire the key is required: add `api_key_env`, or set the variable it names. Blank counts as not set.
 
