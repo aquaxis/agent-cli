@@ -1,6 +1,6 @@
 [package]
 name = "agent-cli"
-version = "0.79.1"
+version = "0.80.0"
 edition = "2021"
 license = "MIT"
 description = "Standalone multi-agent CLI with Claude Code-equivalent functionality"
