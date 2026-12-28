@@ -9,7 +9,7 @@
 - Standalone — no tmux required. Just run `agent-cli` (the no-arg form is equivalent to `agent-cli run`).
 - Claude Code-equivalent REPL with built-in tools and thinking, implemented from scratch — the REPL and tools never call out to the `claude` CLI. (Driving that CLI is what the separate `claude-cli` backend below does; the generated configuration selects it.)
 - Main agent and sub-agents — on a terminal, the agent you type to gives every prompt to a sub-agent and reports the answer when it is complete. The prompt stays free, several prompts can run at the same time, and tool calls are still approved by you. See [Main agent and sub-agents](#main-agent-and-sub-agents).
-- Eleven backends: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`.
+- Eleven backends: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`; plus providers of your own — a `[provider.<name>]` section with `api` is one, on the OpenAI or the Anthropic wire. See [A provider of your own](#a-provider-of-your-own).
 - Multi-agent coordination — separate processes exchange prompts via `/send <peer> <text>` (a report that costs the peer no turn, or an ask that waits for its answer, with `--report` / `--ask`).
 - Detached agents — `agent-cli spawn` (or `/spawn`) creates a headless peer in its own session that outlives the launcher; stop it with `agent-cli stop <peer>` (or `/stop`). While a peer you spawned runs, the REPL shows a row with its name and elapsed time above the prompt.
 - Groups — tag a launched cohort with `--group <id>` (detached children inherit it); filter with `agent-cli list --group <id>` and discover running cohorts with `agent-cli groups`.
@@ -53,6 +53,8 @@
 | opencode | OpenCode — dual mode (see below) | `claude-sonnet-4-5` |
 | opencode-go | OpenCode Go cloud (auto-configured shortcut) | `qwen3.8-max` |
 | llama.cpp | OpenAI-compatible `/v1/chat/completions` (SSE) | `default` |
+
+A `[provider.<name>]` section with `api` is **a provider of your own** — additional to the eleven kinds; see [A provider of your own](#a-provider-of-your-own).
 
 `opencode` selects its mode by API-key presence:
 
@@ -375,6 +377,33 @@ base_url = "http://127.0.0.1:8080"
 # repeat_last_n  = 64     # --repeat-last-n
 # seed           = 0      # --seed
 ```
+
+### A provider of your own
+
+A section below `[provider]` whose name is none of the eleven kinds above and
+which carries the key `api` is a provider of your own: it needs no support in the
+program, and the two wires it can speak are the ones the built-ins already use.
+
+```toml
+[provider]
+kind = "acme"          # or: agent-cli --provider acme
+
+[provider.acme]
+model       = "some-model"
+base_url    = "https://example.invalid/v1"
+api         = "openai"        # "openai" = Chat Completions, "anthropic" = Messages
+api_key_env = "ACME_API_KEY"  # optional on "openai", needed on "anthropic"
+```
+
+`model` and `base_url` are required and `api` must be `"openai"` or `"anthropic"`
+— there are no built-in defaults, and a missing or wrong key stops the start with
+an error naming the section (`[provider.acme] missing key "model"`,
+`[provider.acme] api "grpc" is not "openai" or "anthropic"`). Without
+`api_key_env`, the `"openai"` wire sends no key and the `"anthropic"` one fails
+to start. A section without `api` is kept and has no effect, as before. The
+generated configuration and [`example/config.example.toml`](example/config.example.toml)
+show one as a commented `[provider.example]` block. See
+[`doc/config.md`](doc/config.md#a-provider-of-your-own-configured-providers).
 
 ### Opt-in context-efficiency features
 

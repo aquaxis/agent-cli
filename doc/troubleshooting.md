@@ -10,6 +10,7 @@ The first commands to try when something goes wrong are `agent-cli doctor` and `
 - Run `export ANTHROPIC_API_KEY=...` and try again. Without a key you can use the installed Claude Code: `kind = "claude-cli"`.
 - If using `direnv`, check that `.envrc` has been `direnv allow`ed.
 - The message names the variable of the selected backend. With `coralbricks` it is `CORALBRICKS_API_KEY`, while the documents of that service say `CORAL_API_KEY`: set the first, or `api_key_env = "CORAL_API_KEY"` in `[provider.coralbricks]`. With `codex`, `strata`, `maya` and `coralbricks` an empty variable counts as not set. If the server needs no key, remove `api_key_env`.
+- A section of your own (`[provider.<name>]` with `api`) behaves the same on the `"anthropic"` wire — `api_key_env` is required there, and the start fails with the variable named; see [Config File Issues](#config-file-issues).
 
 ### Getting `HTTP 401: ...` responses
 
@@ -822,6 +823,32 @@ For detailed troubleshooting, see [`doc/personas.md`](personas.md) section 11 "T
 
 - The config file may be missing or have a broken `[provider.claude]` section.
 - Check the TOML structure with `agent-cli config show`.
+
+### `config error: [provider.<name>] missing key "model"` (also `base_url`, `api`)
+
+A `[provider.<name>]` section of your own — one that carries the key `api` —
+lacks a key it needs. There are no built-in defaults for such a section:
+`model`, `base_url` and `api` must all be written out.
+
+- Add the key the message names: in `[provider.acme]`, `model = "some-model"`, `base_url = "https://…"` and `api = "openai"`.
+- If the section was never meant to be a provider, leave the key `api` out of it: a section without `api` is kept and has no effect, as every unknown section was before. See [`doc/config.md`](config.md#provider-name-a-provider-of-your-own-configured-provider).
+
+### `config error: [provider.<name>] api "<word>" is not "openai" or "anthropic"`
+
+The key `api` names the wire, and only two words are spoken: `"openai"` (Chat
+Completions, `Authorization: Bearer <key>`) and `"anthropic"` (Messages,
+`x-api-key`).
+
+- Write `api = "openai"` or `api = "anthropic"` in the named section.
+- Or leave `api` out — the section then stays an ordinary kept-and-ignored one.
+
+### `provider error (<name>): … env var <VARIABLE> not set` with a `[provider.<name>]` section
+
+On the `"anthropic"` wire the key is required: either the section names no
+`api_key_env` at all, or the variable it names is unset or blank.
+
+- Set `api_key_env = "<VARIABLE>"` in the section and put the key into that variable (`export <VARIABLE>=…`). A blank value counts as not set.
+- If the service needs no key, set `api = "openai"` instead: on that wire a section without `api_key_env` sends no key header at all.
 
 ## Build / Install Issues
 

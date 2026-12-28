@@ -146,7 +146,7 @@ It is the tool-level equivalent of the `agent-cli spawn` subcommand /
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `name` | string | No | Display name for the new agent |
-| `provider` | string | No | Backend override (`claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`) |
+| `provider` | string | No | Backend override (`claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`), or the name of a `[provider.<name>]` section with `api` — a provider of your own (see [`config.md`](config.md#provider-name-a-provider-of-your-own-configured-provider)) |
 | `model` | string | No | Model override |
 | `persona` | string | No | Persona file path |
 | `group` | string | No | Group id for the new agent; omit to inherit this agent's group (see [`usage.md`](usage.md) "Groups") |

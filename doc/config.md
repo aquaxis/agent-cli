@@ -116,6 +116,7 @@ run without a question. The sections of the other backends are filled in, except
 [provider.ollama]           # ollama backend-specific settings
 [provider.opencode]         # opencode backend (local serve / OpenCode Zen)
 [provider."llama.cpp"]      # llama.cpp server-specific settings (key must be quoted)
+[provider.<name>]           # a provider of your own (a section with the key `api`)
 
 [runtime]                   # Runtime behavior and paths
 [tools]                     # Tool-wide settings
@@ -137,7 +138,7 @@ run without a question. The sections of the other backends are filled in, except
 
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
-| `kind` | string | none; the generated file has `"claude-cli"` | Yes | Backend to use: `"claude"` / `"claude-cli"` / `"codex"` / `"codex-cli"` / `"strata"` / `"maya"` / `"coralbricks"` / `"ollama"` / `"opencode"` / `"opencode-go"` / `"llama.cpp"` |
+| `kind` | string | none; the generated file has `"claude-cli"` | Yes | Backend to use: `"claude"` / `"claude-cli"` / `"codex"` / `"codex-cli"` / `"strata"` / `"maya"` / `"coralbricks"` / `"ollama"` / `"opencode"` / `"opencode-go"` / `"llama.cpp"`, or the name of a configured provider (a `[provider.<name>]` section below, with the key `api`) |
 
 ### `[provider.claude]` / `[provider.codex]` / `[provider.strata]` / `[provider.maya]` / `[provider.coralbricks]` / `[provider.ollama]` / `[provider.opencode]` / `[provider."llama.cpp"]`
 
@@ -186,6 +187,69 @@ Per-backend defaults:
 | opencode | `claude-sonnet-4-5` | `http://127.0.0.1:4096` (local) / `https://opencode.ai/zen/v1` (when key set) | (none = local; set = cloud, e.g. `OPENCODE_API_KEY`) |
 | opencode-go | `qwen3.8-max` (also defaults `api = "openai"`) | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
 | llama.cpp | `default` | `http://127.0.0.1:8080` | (optional) |
+| `[provider.<name>]` section | (none: you write the model and the URL) | (none: you write the URL) | yours, `api_key_env`, optional on `"openai"`, required on `"anthropic"` |
+
+### A provider of your own: configured providers
+
+A configured provider is a section named `[provider.<name>]` below `[provider]`.
+
+A section below `[provider]` whose name is none of the eleven kinds above and
+which carries the key `api` is a **configured provider**: a backend described
+entirely by its section, built and displayed — startup banner, `agent-cli
+providers`, errors — under the name you picked. It is selected the same way a
+built-in kind is: `kind = "<name>"` or `--provider <name>` for the process, the
+`provider` argument of the `spawn` tool for an agent of its own; `--model` and a
+persona's `model` / `temperature` reach its section as they reach the section of
+a built-in kind. Besides the four keys below, only `temperature` (of the section,
+or from a persona) and `request_timeout_secs` have an effect; every other key in
+the section is carried and ignored.
+
+| Key | Type | Default | Required | Description |
+|------|----|------|------|------|
+| `model` | string | none | Yes | Model name to use |
+| `base_url` | string | none | Yes | Endpoint URL |
+| `api` | string | none | Yes | Wire format: `"openai"` (Chat Completions, `Authorization: Bearer <key>`) or `"anthropic"` (Messages, `x-api-key`). No other value is accepted |
+| `api_key_env` | string | unset | No | Environment variable holding the key (not its value). On the `"openai"` wire it may be left out: without it no key header is sent. On the `"anthropic"` wire a key is needed: without `api_key_env` the start fails with an error naming the section, and a variable that is unset or blank fails the start with an error naming the variable |
+
+There are no built-in defaults for a configured provider: `model` and `base_url`
+must be written out. Each missing one stops the start with an error naming the
+section and the key — `[provider.acme] missing key "model"` — and `api` given
+any other word than the two above names the word:
+`[provider.acme] api "grpc" is not "openai" or "anthropic"`.
+
+The rule that makes such a section a provider is the key `api` alone: a section
+below `[provider]` whose name is not a built-in kind and which **does not** carry
+`api` is kept as it always was and has no effect. Selecting its name still fails
+with today's unknown-kind message, which names the missing section and says what
+a section of one's own needs:
+
+```
+unknown provider kind; a section [provider.<name>] below [provider] with the key
+"api" would name a provider of your own
+```
+
+A built-in kind keeps its own section and its own defaults whatever the keys in
+it are — the key `api` in one stays the one the kind already reads, the cloud
+wire of `opencode`. `agent-cli providers` lists configured providers after the
+built-in kinds, with model and key status, and `agent-cli doctor` counts the kind
+as known, so a broken section is reported there with its error. One faulty
+configured section does not stop the others: a sound one beside it builds and
+runs, and the broken one is told with its error only when its name is asked for.
+Both the generated configuration and
+[`example/config.example.toml`](../example/config.example.toml) carry one
+switched-off commented block showing the form, `[provider.example]`; remove the
+`#` from its lines to use one.
+
+```toml
+[provider]
+kind = "acme"          # or: agent-cli --provider acme
+
+[provider.acme]
+model       = "some-model"
+base_url    = "https://example.invalid/v1"
+api         = "openai"      # "openai" = Chat Completions, "anthropic" = Messages
+api_key_env = "ACME_API_KEY"  # optional on "openai", needed on "anthropic"
+```
 
 ### `[provider.claude-cli]`
 
@@ -585,6 +649,19 @@ kind = "opencode-go"
 api_key_env = "OPENCODE_API_KEY"
 ```
 
+### 4.1c Minimal Configuration (a provider of your own)
+
+```toml
+[provider]
+kind = "acme"          # or: agent-cli --provider acme
+
+[provider.acme]
+model       = "some-model"
+base_url    = "https://example.invalid/v1"
+api         = "openai"        # "openai" = Chat Completions, "anthropic" = Messages
+api_key_env = "ACME_API_KEY"  # optional on "openai", needed on "anthropic"
+```
+
 ### 4.2 Recommended Configuration (claude as primary, ollama reserved for verification)
 
 ```toml
@@ -880,6 +957,16 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 
 - Cause: A non-existent path was specified via `--config` or `AGENT_CLI_CONFIG` (explicit paths are not auto-generated).
 - Resolution: Verify the path, or use the default path (`agent-cli setup` creates the file).
+
+### Symptom: A configured `[provider.<name>]` section stops the start
+
+Three errors name the section, and each names what it is about:
+
+- `config error: [provider.acme] missing key "model"` (also `base_url`, `api`) — the section lacks one of the three keys it needs. Write the model, the URL and the wire; there is no default to fall back on.
+- `config error: [provider.acme] api "grpc" is not "openai" or "anthropic"` — the key `api` must carry one of those two words. Correct it, or leave `api` out to make the section an ordinary kept-and-ignored one.
+- `provider error (acme): … env var ACME_API_KEY not set` — on the `"anthropic"` wire the key is required: add `api_key_env`, or set the variable it names. Blank counts as not set.
+
+See [`doc/troubleshooting.md`](troubleshooting.md) "Config File Issues" for the same three with their remedies.
 
 ## 10. Applying Configuration Changes and Restarting
 

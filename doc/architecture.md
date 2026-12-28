@@ -125,6 +125,7 @@ src/
 │   ├── openai_chat.rs      ... Chat Completions helpers: messages, stream parser (codex / strata / maya / coralbricks, opencode cloud, llama.cpp)
 │   ├── ollama.rs           ... Ollama /api/chat (NDJSON, tool_calls)
 │   ├── opencode.rs         ... OpenCode local session API / Zen cloud (OpenAI- or Anthropic-compatible via `api`)
+│   ├── configured.rs       ... the provider a `[provider.<name>]` section of the user's own describes: carries it into the wire's constructor (`api` = "openai" -> `CodexProvider::from_parts`, "anthropic" -> `ClaudeProvider::from_parts`)
 │   ├── llamacpp.rs         ... llama.cpp /v1/chat/completions (OpenAI-compatible)
 │   ├── tool_bridge.rs      ... tool definition format conversion
 │   └── stream.rs           ... SSE frame assembly
@@ -394,7 +395,7 @@ least one member is alive.
 ```rust
 #[async_trait]
 trait Provider {
-    fn name(&self) -> &'static str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "maya" | "coralbricks" | "ollama" | "opencode" | "llama.cpp"
+    fn name(&self) -> &str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "maya" | "coralbricks" | "ollama" | "opencode" | "llama.cpp", or the name of a [provider.<name>] section (a configured provider)
     fn capabilities(&self) -> Capabilities;
     fn model(&self) -> &str;
     fn turn_can_move(&self) -> bool;      // default: false; whether a request can be dropped halfway
@@ -417,6 +418,8 @@ enum ProviderEvent {
 ```
 
 Each backend normalizes its internal representation into the same `ProviderEvent` sequence before passing it upstream.
+
+**A configured provider** — a `[provider.<name>]` section of the user's own with the key `api` — is built by `ai::build`, which asks `Config::resolve_kind` for the selected name: a section no built-in kind answers for reaches `ai/configured.rs`, which hands `model`, `base_url`, `api_key_env` and `temperature` to `CodexProvider::from_parts` (`api = "openai"`, the Chat Completions wire) or `ClaudeProvider::from_parts` (`api = "anthropic"`, the Messages wire) under the name of the section, so the two existing wires serve it and no third wire exists. `config::ConfiguredProvider::from_section` holds the rules of the section (`model` and `base_url` required, `api` one of the two words); no built-in default fills anything in.
 
 ## 6. Persona Mechanism
 

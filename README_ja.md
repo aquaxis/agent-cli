@@ -9,7 +9,7 @@
 - スタンドアロン — tmux 不要。`agent-cli` を実行するだけです（引数なしは `agent-cli run` と等価）。
 - ゼロから実装した Claude Code 相当の REPL。組み込みツールと思考機能を備えます（REPL とツール自体は `claude` CLI を呼び出しません）。`claude` CLI を駆動するのは後述の `claude-cli` バックエンドで、自動生成される設定はこれを選択します。
 - メインエージェントとサブエージェント — 端末で起動すると、入力先のエージェントはすべてのプロンプトをサブエージェントに渡し、回答がそろった時点で報告します。プロンプトは空いたままなので、複数のプロンプトを同時に進められます。ツール呼び出しの承認はこれまでどおり利用者が行います。[メインエージェントとサブエージェント](#メインエージェントとサブエージェント)を参照してください。
-- 11 のバックエンド: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`。
+- 11 のバックエンド: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`。加えて自分のプロバイダも使えます — `api` キーを含む `[provider.<name>]` セクションはプロバイダになり、OpenAI または Anthropic のワイヤで動きます。[自分のプロバイダ](#自分のプロバイダ)を参照。
 - マルチエージェント連携 — 別々のプロセスが `/send <peer> <text>` でプロンプトを交換します（`--report` でターンなしのレポート、`--ask` で回答を待つ ask も指定可能）。
 - デタッチドエージェント — `agent-cli spawn`（または `/spawn`）は、起動元プロセスに依存せず独自セッションで動くヘッドレスなピアを作成します。`agent-cli stop <peer>`（または `/stop`）で停止します。自分が起動したピアの稼働中は、その名前と経過時間がプロンプトの上に 1 行で表示されます。
 - グループ — 起動したコホートを `--group <id>` でタグ付け（デタッチドな子が継承）。`agent-cli list --group <id>` で絞り込み、`agent-cli groups` で稼働中のコホートを検出します。
@@ -53,6 +53,8 @@
 | opencode | OpenCode — デュアルモード（下記参照） | `claude-sonnet-4-5` |
 | opencode-go | OpenCode Go クラウド（自動設定ショートカット） | `qwen3.8-max` |
 | llama.cpp | OpenAI 互換 `/v1/chat/completions` (SSE) | `default` |
+
+`api` キーを含む `[provider.<name>]` セクションは **自分のプロバイダ** になります — 11 の kind に追加されるものであり、11 種自体はそのままです。[自分のプロバイダ](#自分のプロバイダ)を参照。
 
 `opencode` は API キーの有無でモードを選択します:
 
@@ -374,6 +376,34 @@ base_url = "http://127.0.0.1:8080"
 # repeat_last_n  = 64     # --repeat-last-n
 # seed           = 0      # --seed
 ```
+
+### 自分のプロバイダ
+
+`[provider]` の下で上の 11 種のどれでもない名前のセクションが `api` キーを
+持っていれば、それは自分のプロバイダになります。プログラム側の対応は不要で、
+話せる 2 つのワイヤは組み込みのバックエンドがすでに使っているものです:
+
+```toml
+[provider]
+kind = "acme"          # または: agent-cli --provider acme
+
+[provider.acme]
+model       = "some-model"
+base_url    = "https://example.invalid/v1"
+api         = "openai"        # "openai" = Chat Completions、"anthropic" = Messages
+api_key_env = "ACME_API_KEY"  # "openai" では任意、"anthropic" では必須
+```
+
+`model` と `base_url` は必須で、`api` は `"openai"` か `"anthropic"` でなければ
+なりません。そのようなセクションには組み込みのデフォルトがなく、不足や誤りは
+セクション名つきのエラーで起動を止めます（`[provider.acme] missing key "model"`、
+`[provider.acme] api "grpc" is not "openai" or "anthropic"`）。`api_key_env`
+がなければ、`"openai"` のワイヤはキーを送らず、`"anthropic"` のものは起動に
+失敗します。`api` を含まないセクションはこれまでどおり保持され、何の効果も
+ありません。自動生成される設定と
+[`example/config.example.toml`](example/config.example.toml)
+には、コメントアウトされた `[provider.example]` の形で例が載っています。
+詳しくは [`doc/config.md`](doc/config.md#a-provider-of-your-own-configured-providers) を参照。
 
 ### オプトインのコンテキスト効率化機能
 

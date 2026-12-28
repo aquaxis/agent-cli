@@ -2,6 +2,32 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **A section of your own below `[provider]` names a provider of its own.** A section whose name is none of the eleven built-in kinds and which carries the key `api` is a **configured provider**: every setting stands in its section, and the provider is built and displayed — the startup banner, `agent-cli providers`, errors — under the name of the section.
+
+  ```toml
+  [provider]
+  kind = "acme"          # or: agent-cli --provider acme
+
+  [provider.acme]
+  model       = "some-model"
+  base_url    = "https://example.invalid/v1"
+  api         = "openai"      # "openai" = Chat Completions, "anthropic" = Messages
+  api_key_env = "ACME_API_KEY"  # optional on "openai", needed on "anthropic"
+  ```
+
+  - `model` and `base_url` are required, and `api` must be `"openai"` or `"anthropic"`: there are no built-in defaults for such a section. A missing key stops the start with an error naming the section and the key — `[provider.acme] missing key "model"` — and a wrong word names itself: `[provider.acme] api "grpc" is not "openai" or "anthropic"`.
+  - The `"openai"` wire sends `Authorization: Bearer <key>` and is keyless without `api_key_env` (no header at all); the `"anthropic"` wire needs a key: without `api_key_env` the start fails with an error naming the section, and a variable that is unset or blank fails the start with an error naming the variable — no request without a key goes out.
+  - `--provider <name>`, `kind = "<name>"`, the `spawn` tool's `provider` argument, a persona's `model` / `temperature`, and `--model` all select and act on it. Besides the four keys above, only `temperature` and `request_timeout_secs` of the section have an effect; other keys are carried and ignored. Only the two HTTP wires exist — no Responses API, and no new wire for other protocols.
+  - `agent-cli providers` lists such sections after the built-in kinds, with model and key status; `agent-cli doctor` counts the kind as known and reports a broken section with its error.
+  - A section without the key `api` is kept and has no effect, as before, and selecting its name still fails with `unknown provider kind; a section [provider.<name>] below [provider] with the key "api" would name a provider of your own`.
+  - The generated configuration and `example/config.example.toml` carry one commented, switched-off block showing the form, `[provider.example]`. The eleven built-in kinds are unchanged, and the key `api` keeps its meaning for `opencode`.
+
+Docs updated: README.md, README_ja.md, doc/architecture.md, doc/config.md, doc/tools.md, doc/troubleshooting.md, doc/usage.md, example/config.example.toml.
+
 ## [0.79.1]
 
 ### Changed

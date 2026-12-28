@@ -26,10 +26,10 @@ agent-cli [--config <path>] <subcommand>
 | `agent-cli groups` | Detect and list the groups currently running as processes, with member counts. See [Groups](#groups) |
 | `agent-cli send <peer> <text>` | Send a prompt to a peer and exit (does not wait for a response) |
 | `agent-cli ask <peer> <text> [--timeout <secs>]` | Send a prompt to a peer, wait for its AI response, print it, and exit (default timeout 120 seconds) |
-| `agent-cli providers` | Show available backend status |
-| `agent-cli doctor` | Sanity-check config, permissions, clipboard route, MCP servers, API key or CLI binary, registry and log directories, `bash`, and the connection to the provider, which it tries with a short request |
+| `agent-cli providers` | Show available backend status. The eleven built-in kinds first, then each `[provider.<name>]` section of your configuration with its model and key status ([`doc/config.md`](config.md#provider-name-a-provider-of-your-own-configured-provider)) |
+| `agent-cli doctor` | Sanity-check config, permissions, clipboard route, MCP servers, API key or CLI binary, registry and log directories, `bash`, and the connection to the provider, which it tries with a short request. The name of a configured provider counts as known there, and a broken one is reported with its error |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild agent-cli from `main` (or `--ref`) via `cargo`. See [Updating](#updating) |
-| `agent-cli selftest [--provider <name>]` | Run smoke test |
+| `agent-cli selftest [--provider <name>]` | Run smoke test; `--provider` may name a configured provider of your own as well |
 | `agent-cli setup` | Create `~/.config/agent-cli/config.toml` with the defaults if it does not exist. See [Creating the configuration](#creating-the-configuration) |
 | `agent-cli config show` | Print current configuration |
 | `agent-cli config edit` | Open config in `$EDITOR` |
@@ -43,7 +43,7 @@ A command that prints, such as `list` or `providers`, ends quietly with exit cod
 | Option | Description |
 |--------|-------------|
 | `--name <name>` | Agent display name |
-| `--provider <kind>` | Override backend: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp` |
+| `--provider <kind>` | Override backend: `claude` / `claude-cli` / `codex` / `codex-cli` / `strata` / `maya` / `coralbricks` / `ollama` / `opencode` / `opencode-go` / `llama.cpp`, or the name of a `[provider.<name>]` section with `api` — a provider of your own ([`doc/config.md`](config.md#provider-name-a-provider-of-your-own-configured-provider)) |
 | `--model <model>` | Override model |
 | `--persona <path>` | Explicit persona file path |
 | `--group <id>` | Group this agent joins; detached children inherit it. Overrides the `[runtime] group` config key. See [Groups](#groups) |
