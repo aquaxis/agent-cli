@@ -59,9 +59,8 @@ pub(super) fn anchor_on_screen(below: usize, height: usize) -> bool {
 /// turn's zone owning the rows above the prompt, or the logo scrolled off the
 /// top of the screen.
 pub(super) async fn run_logo_animation(plan: LogoAnimation) {
-    tracing::debug!(target: "agent_cli::app", "logo animation: {}", plan.style.name());
-    let frames = logo::animation(
-        plan.style,
+    tracing::debug!(target: "agent_cli::app", "logo animation: standard (decode, sweep)");
+    let frames = logo::standard_animation(
         &plan.rows,
         plan.widest,
         plan.depth,

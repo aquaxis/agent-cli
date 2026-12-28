@@ -285,7 +285,9 @@ pub fn block(width: usize, utf8: bool, depth: Depth, theme: Theme) -> Vec<String
     lines
 }
 
-/// The four animation styles of the script, in the order it names them.
+/// The animation styles of the script, in the order it names them. The
+/// startup logo plays `Decode` and then `Sweep` (the standard sequence); the
+/// other two are part of the frames the script defines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     Decode,
@@ -294,34 +296,9 @@ pub enum Style {
     Flow,
 }
 
-/// The names of the four styles, in the order the script names them.
-pub const STYLE_NAMES: [&str; 4] = ["decode", "sweep", "glitch", "flow"];
-
-/// Every value `[ui] logo_animation` accepts: the four styles, `random` and
-/// `none`.
-pub const ANIMATION_SETTINGS: [&str; 6] = ["decode", "sweep", "glitch", "flow", "random", "none"];
-
-impl Style {
-    /// The style named `name`; `None` for any other word.
-    pub fn from_name(name: &str) -> Option<Style> {
-        match name {
-            "decode" => Some(Style::Decode),
-            "sweep" => Some(Style::Sweep),
-            "glitch" => Some(Style::Glitch),
-            "flow" => Some(Style::Flow),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Style::Decode => "decode",
-            Style::Sweep => "sweep",
-            Style::Glitch => "glitch",
-            Style::Flow => "flow",
-        }
-    }
-}
+/// Every value `[ui] logo_animation` accepts: `"decode"` plays the standard
+/// animation (decode, then sweep), `"none"` switches the animation off.
+pub const ANIMATION_SETTINGS: [&str; 2] = ["decode", "none"];
 
 /// The characters the script's noise is drawn from: the block shades need a
 /// UTF-8 terminal.
@@ -527,20 +504,36 @@ pub fn animation(
     frames
 }
 
-/// Which style an animation setting asks for: `None` for `none`, a random one
-/// of the four for `random`, the named one otherwise; an unknown word is the
-/// default `decode`.
-pub fn style_of(setting: &str, seed: u64) -> Option<Style> {
-    match setting {
-        "none" => None,
-        "random" => {
-            let names = STYLE_NAMES;
-            Some(
-                Style::from_name(names[Rng::new(seed).below(names.len())]).unwrap_or(Style::Decode),
-            )
-        }
-        other => Some(Style::from_name(other).unwrap_or(Style::Decode)),
-    }
+/// Whether the setting lets the startup logo animate: `none` switches it off,
+/// every other value plays the standard sequence (below).
+pub fn animation_enabled(setting: &str) -> bool {
+    setting != "none"
+}
+
+/// The standard animation of the startup logo: the decode animation followed
+/// by the sweep animation, one after the other, as running the reference
+/// script with `--anim decode` and then `--anim sweep` shows it. Each part
+/// ends with the logo itself; the last frame of the sequence is the logo, so
+/// the logo stands at the end of each part.
+pub fn standard_animation(
+    rows: &[String],
+    widest: usize,
+    depth: Depth,
+    theme: Theme,
+    utf8: bool,
+    seed: u64,
+) -> Vec<(Vec<String>, u64)> {
+    let mut frames = animation(Style::Decode, rows, widest, depth, theme, utf8, seed);
+    frames.extend(animation(
+        Style::Sweep,
+        rows,
+        widest,
+        depth,
+        theme,
+        utf8,
+        seed ^ 0xA5A5_A5A5_A5A5_A5A5,
+    ));
+    frames
 }
 
 /// Whether the animation plays, by the script's rule for its own frames: a

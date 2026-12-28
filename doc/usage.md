@@ -552,7 +552,7 @@ At startup agent-cli draws the framed `AGENT CLI` face, coloured by a diagonal g
 | `ember` | `255 214 70`, `255 110 50`, `235 40 110` |
 | `matrix` | `190 255 120`, `40 220 110`, `0 140 120` |
 
-`[ui] logo_animation` picks the animation that runs as the logo is drawn: `decode` (default — noise that turns into the letters from the top left to the bottom right), `sweep` (a band of light passes over the face), `glitch` (noise that settles into the image), `flow` (the colours flow along the gradient) or `random` (one of the four at each start). `none` turns it off. The animation plays only on a terminal with colour whose screen is wide and tall enough for the layout; the caret is hidden while it runs.
+`[ui] logo_animation` picks whether the logo animates as it is drawn: `decode` (default) plays the standard animation — the decode animation (noise that turns into the letters from the top left to the bottom right) followed by the sweep animation (a band of light passing over the face), one after the other — and `none` turns the animation off. The animation plays only on a terminal with colour whose screen is wide and tall enough for the layout; the caret is hidden while it runs.
 
 The prompt is drawn under the logo at once and stays usable while the logo animates: what you type is echoed in the prompt, and `Enter` submits the line, so the agent starts working before the animation ends. The frames are redrawn above the prompt and never land in its rows; a key does not end the animation.
 

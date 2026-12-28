@@ -335,8 +335,8 @@ pub(super) fn logo_theme_report(logo_theme: &str) -> Vec<String> {
     }
 }
 
-/// The line `doctor` prints on `[ui] logo_animation`: the style in use, or
-/// the default with the reason when the written name is not one of the six.
+/// The line `doctor` prints on `[ui] logo_animation`: the value in use, or
+/// the default with the reason when the written name is not one of the two.
 /// Pure, so it is a unit test.
 pub(super) fn logo_animation_report(logo_animation: &str) -> Vec<String> {
     let known = crate::app::logo_animations();
@@ -345,7 +345,7 @@ pub(super) fn logo_animation_report(logo_animation: &str) -> Vec<String> {
     } else {
         vec![format!(
             "[doctor] logo animation   : decode ([ui] logo_animation \"{logo_animation}\" is not one of {}; the default is shown)",
-            known.join(", ")
+            known.join(" or ")
         )]
     }
 }

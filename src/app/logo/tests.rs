@@ -336,16 +336,43 @@ fn side_rows() -> (Vec<String>, usize) {
 }
 
 #[test]
-fn the_animation_styles_are_the_four_of_the_script_and_the_setting_values() {
-    assert_eq!(STYLE_NAMES, ["decode", "sweep", "glitch", "flow"]);
-    assert_eq!(
-        ANIMATION_SETTINGS,
-        ["decode", "sweep", "glitch", "flow", "random", "none"]
+fn the_setting_switches_the_standard_animation_on_or_off() {
+    assert_eq!(ANIMATION_SETTINGS, ["decode", "none"]);
+    assert!(animation_enabled("decode"));
+    assert!(!animation_enabled("none"));
+    // Any other word plays the standard animation too (the default).
+    assert!(animation_enabled("sparkle"));
+}
+
+#[test]
+fn the_standard_animation_is_decode_and_then_sweep() {
+    let (rows, widest) = side_rows();
+    let frames = standard_animation(&rows, widest, Depth::TrueColor, theme("ocean"), true, 3);
+    let decode = animation(
+        Style::Decode,
+        &rows,
+        widest,
+        Depth::TrueColor,
+        theme("ocean"),
+        true,
+        3,
     );
-    for name in STYLE_NAMES {
-        assert_eq!(Style::from_name(name).unwrap().name(), name);
-    }
-    assert!(Style::from_name("sparkle").is_none());
+    let sweep = animation(
+        Style::Sweep,
+        &rows,
+        widest,
+        Depth::TrueColor,
+        theme("ocean"),
+        true,
+        3 ^ 0xA5A5_A5A5_A5A5_A5A5,
+    );
+    assert_eq!(frames.len(), decode.len() + sweep.len());
+    assert_eq!(&frames[..decode.len()], &decode[..]);
+    assert_eq!(&frames[decode.len()..], &sweep[..]);
+    // The last frame of each part is the logo itself.
+    let logo = colored_rows(&rows, Depth::TrueColor, theme("ocean"));
+    assert_eq!(frames[decode.len() - 1].0, logo);
+    assert_eq!(frames.last().unwrap().0, logo);
 }
 
 #[test]
@@ -459,21 +486,6 @@ fn the_sweep_and_flow_frames_are_those_of_the_script() {
             "{name}: the frames differ from the script's"
         );
     }
-}
-
-#[test]
-fn the_style_setting_picks_a_style_and_none_gives_no_animation() {
-    assert_eq!(style_of("decode", 1), Some(Style::Decode));
-    assert_eq!(style_of("sweep", 1), Some(Style::Sweep));
-    assert_eq!(style_of("glitch", 1), Some(Style::Glitch));
-    assert_eq!(style_of("flow", 1), Some(Style::Flow));
-    assert_eq!(style_of("none", 1), None);
-    // random is one of the four, the same for the same seed.
-    let a = style_of("random", 42).unwrap();
-    assert!(STYLE_NAMES.contains(&a.name()));
-    assert_eq!(style_of("random", 42), Some(a));
-    // An unknown word falls back to the default, decode.
-    assert_eq!(style_of("sparkle", 1), Some(Style::Decode));
 }
 
 #[test]

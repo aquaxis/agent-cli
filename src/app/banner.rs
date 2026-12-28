@@ -81,16 +81,16 @@ pub(super) fn print_header(
     if !logo::animation_fits(width, height, widest, rows.len(), depth) {
         return None;
     }
-    let seed = logo_seed();
-    let style = logo::style_of(logo_animation, seed)?;
+    if !logo::animation_enabled(logo_animation) {
+        return None;
+    }
     Some(LogoAnimation {
         rows,
         widest,
         depth,
         theme: logo_theme,
         utf8,
-        style,
-        seed,
+        seed: logo_seed(),
     })
 }
 
@@ -104,7 +104,6 @@ pub(super) struct LogoAnimation {
     pub depth: logo::Depth,
     pub theme: logo::Theme,
     pub utf8: bool,
-    pub style: logo::Style,
     pub seed: u64,
 }
 

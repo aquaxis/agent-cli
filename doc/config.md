@@ -506,7 +506,7 @@ provider    = "tavily"
 | `mouse_select` | bool | `true` | Drag the left button over the log to select it; the selection is copied to the clipboard on release. The copied range is what was highlighted at release. Only active while `mouse_scroll` is on |
 | `copy_command` | string | `""` | Command a copied selection is piped to (e.g. `"wl-copy"`, `"xclip -selection clipboard"`). Empty writes it to the terminal as OSC 52, which works over SSH — inside tmux both the bare and the passthrough form are written, and `agent-cli doctor` reports which tmux settings deliver each |
 | `logo_theme` | string | `"ocean"` | Colour theme of the startup logo: `"ocean"`, `"ember"` or `"matrix"`. An unknown name shows the default `"ocean"` and `agent-cli doctor` names it. See "The startup logo" in [`doc/usage.md`](usage.md) |
-| `logo_animation` | string | `"decode"` | Animation of the startup logo: `"decode"`, `"sweep"`, `"glitch"`, `"flow"`, `"random"` (one of the four at each start) or `"none"` (no animation). An unknown name shows the default `"decode"` and `agent-cli doctor` names it |
+| `logo_animation` | string | `"decode"` | Animation of the startup logo: `"decode"` (the standard animation — the decode animation followed by the sweep animation) or `"none"` (no animation). An unknown name shows the default `"decode"` and `agent-cli doctor` names it |
 
 ### `[shell]`
 
@@ -951,7 +951,7 @@ stdout and stderr are decided independently, so `agent-cli run > answer.txt` sta
 | `mouse_select = true` (default) | Dragging the left button over the log selects it and copies the selection on release. `false` keeps the wheel but leaves dragging to the terminal |
 | `copy_command` | Where a copied selection goes. Empty (the default) writes it to the terminal as OSC 52, which works over SSH; set it to a command — `"wl-copy"`, `"xclip -selection clipboard"` — and the text is piped to that instead |
 | `logo_theme` | The colours of the startup logo: `"ocean"` (default), `"ember"` or `"matrix"` |
-| `logo_animation` | The animation of the startup logo: `"decode"` (default), `"sweep"`, `"glitch"`, `"flow"`, `"random"` or `"none"`. It plays only on a terminal with colour whose screen is wide and tall enough for the logo; with `"none"`, or where it cannot play, the logo is printed at once |
+| `logo_animation` | The animation of the startup logo: `"decode"` (default — the decode animation followed by the sweep animation) or `"none"`. It plays only on a terminal with colour whose screen is wide and tall enough for the logo; with `"none"`, or where it cannot play, the logo is printed at once |
 
 The scrollback needs stdin **and** stderr to be interactive terminals: with piped or redirected output, and in `agent-cli serve`, no transcript is kept and nothing changes. The keyboard is untouched — `↑` / `↓` stay on the input history and the arrows stay in the line being edited.
 

@@ -142,8 +142,8 @@ fn the_logo_theme_report_names_the_theme_or_the_default_with_the_reason() {
 #[test]
 fn the_logo_animation_report_names_the_style_or_the_default_with_the_reason() {
     assert_eq!(
-        logo_animation_report("sweep"),
-        ["[doctor] logo animation   : sweep"]
+        logo_animation_report("decode"),
+        ["[doctor] logo animation   : decode"]
     );
     assert_eq!(
         logo_animation_report("none"),
@@ -156,9 +156,7 @@ fn the_logo_animation_report_names_the_style_or_the_default_with_the_reason() {
         "{}",
         lines[0]
     );
-    assert!(lines[0].contains(
-        "[ui] logo_animation \"sparkle\" is not one of decode, sweep, glitch, flow, random, none"
-    ));
+    assert!(lines[0].contains("[ui] logo_animation \"sparkle\" is not one of decode or none"));
 }
 
 #[test]

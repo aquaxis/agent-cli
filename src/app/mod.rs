@@ -40,7 +40,7 @@ mod logo_anim;
 use self::logo_anim::*;
 pub use logo::theme_names as logo_themes;
 /// The values `[ui] logo_animation` accepts, for `doctor`.
-pub fn logo_animations() -> [&'static str; 6] {
+pub fn logo_animations() -> [&'static str; 2] {
     logo::ANIMATION_SETTINGS
 }
 mod output;

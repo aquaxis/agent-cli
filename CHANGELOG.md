@@ -2,6 +2,14 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **The startup logo plays the standard animation: the decode animation followed by the sweep animation, one after the other.** `[ui] logo_animation` now switches the animation on or off — `decode` (default) plays the standard sequence (decode, then sweep), `none` turns it off; an unknown name shows the default and `agent-cli doctor` names it. The other styles of the reference script (`glitch`, `flow`, `random`) are no longer selectable through the setting.
+
+Docs updated: doc/usage.md, doc/config.md, README.md, README_ja.md.
+
 ## [0.82.0]
 
 ### Added

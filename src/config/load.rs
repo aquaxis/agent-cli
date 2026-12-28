@@ -219,8 +219,7 @@ mouse_select     = true
 copy_command     = ""
 # The colour theme of the startup logo: "ocean", "ember" or "matrix".
 logo_theme       = "ocean"
-# The animation of the startup logo: "decode", "sweep", "glitch", "flow",
-# "random" or "none".
+# The animation of the startup logo: "decode" (decode then sweep) or "none".
 logo_animation   = "decode"
 
 [spawn]
