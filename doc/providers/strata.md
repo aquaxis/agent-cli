@@ -18,7 +18,7 @@ Strata is a free, open-source **local inference engine** that runs
 kind = "strata"
 ```
 
-That is the whole configuration. `kind = "strata"` is a convenience alias of the codex provider with Strata's defaults filled in:
+That is the whole configuration. `kind = "strata"` is served the way a provider of your own is: in agent-cli it speaks the same Chat Completions wire as the `codex` backend, with Strata's defaults filled in from the program's one table of built-in defaults (`BUILT_IN_DEFAULTS` in `src/config.rs`):
 
 | Key | Default | Notes |
 |-----|---------|-------|
@@ -26,11 +26,11 @@ That is the whole configuration. `kind = "strata"` is a convenience alias of the
 | `model` | `strata` | The engine serves **any model name** — the id is name-agnostic; the quant/family (`--model iq2_xs`, `--family coder`) is chosen at engine launch, not per request |
 | `api_key_env` | *(none)* | **No `Authorization` header is sent at all.** Strata's loopback endpoint accepts any key, so none is configured |
 
-The alias keeps the codex wire and diagnostics, and **agent-cli keeps calling the kind `strata` everywhere it is displayed** — the startup banner's `provider` row, the registry and `/list`, selftest and the `providers` listing, and the `provider error (strata)` prefixes. Internally the codex provider serves the `[provider.strata]` slot (defaults and overrides as above), and a `[provider.codex]` table in the file is never consulted.
+The kind keeps the codex wire and diagnostics, and **agent-cli keeps calling the kind `strata` everywhere it is displayed** — the startup banner's `provider` row, the registry and `/list`, selftest and the `providers` listing, and the `provider error (strata)` prefixes. The kind is built as a configured provider from its own `[provider.strata]` section (defaults and overrides as above), and a `[provider.codex]` table in the file is never consulted.
 
 ## Explicit table / overrides
 
-A `[provider.strata]` table overrides field by field; the keyless defaults fill only the fields it leaves unset (the same shape `opencode-go` uses against `[provider.opencode]`):
+A `[provider.strata]` table overrides field by field; the defaults fill only the fields it leaves unset (the same shape a provider of your own gets, its keys written out):
 
 ```toml
 [provider]
@@ -56,11 +56,11 @@ kind = "strata"
 api_key_env = "STRATA_API_KEY"
 ```
 
-A configured variable that is not set or empty is the usual codex-provider construction error (`env var STRATA_API_KEY not set`) — a typo must not become a silent unauthenticated request.
+A configured variable that is not set or empty is the usual construction error of the wire (`env var STRATA_API_KEY not set`) — a typo must not become a silent unauthenticated request.
 
 ## Keyless codex in general
 
-The keyless form is a property of the codex provider now, not of the alias: `[provider.codex]` **without `api_key_env`** connects keyless the same way — useful for any OpenAI-compatible server that requires no authentication. A codex config that names an `api_key_env` needs a key in that variable.
+The keyless form is a property of the codex wire now, not of this kind: `[provider.codex]` **without `api_key_env`** connects keyless the same way — useful for any OpenAI-compatible server that requires no authentication. A codex config that names an `api_key_env` needs a key in that variable.
 
 ## Supported Features
 

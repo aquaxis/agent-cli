@@ -89,7 +89,7 @@ src/
 │   └── selftest.rs         ... `selftest` and its five stages
 ├── update.rs               ... `update` self-update (GitHub lookup + cargo install)
 ├── aiprj.rs                ... `--setup-aiprj`: question / download and run of the aiprj installer / notice
-├── config.rs               ... Config / what the start adds to it: overrides, provider aliases, paths
+├── config.rs               ... Config / what the start adds to it: overrides, the table of the kinds a section serves, paths
 ├── config/
 │   ├── sections.rs         ... the sections of the file with their defaults
 │   ├── layers.rs           ... ConfigSource, the chain of files / merge / legacy spellings
@@ -112,7 +112,7 @@ src/
 │   │   └── lines.rs        ... stdout lines -> ProviderEvent
 │   ├── hosted.rs           ... agent-cli's own tools for claude-cli / codex-cli: selection, names, wire formats (pure)
 │   ├── cli_child.rs        ... what claude-cli and codex-cli share: executable lookup, enum keys, stderr tail, turn clock
-│   ├── codex.rs            ... OpenAI Chat Completions (SSE, function calling; keyless capable); also the kinds `strata`, `maya`, `coralbricks`
+│   ├── codex.rs            ... OpenAI Chat Completions (SSE, function calling; keyless capable); the wire of `codex` and of every configured provider with `api = "openai"` (`strata`, `maya`, `coralbricks`, `llama.cpp` among them)
 │   ├── codex_code.rs       ... Codex CLI as a child process: the provider
 │   ├── codex_code/
 │   │   ├── settings.rs     ... `[provider.codex-cli]`: read, checked, transport chosen
@@ -122,11 +122,10 @@ src/
 │   │   ├── exec.rs         ... `codex exec --json` for `items` / `oneshot`
 │   │   └── spacing.rs      ... line ends between the messages of a turn
 │   ├── pairing.rs          ... tool calls and their results go out in pairs: unmatched halves are left out
-│   ├── openai_chat.rs      ... Chat Completions helpers: messages, stream parser (codex / strata / maya / coralbricks, opencode cloud, llama.cpp)
+│   ├── openai_chat.rs      ... Chat Completions helpers: messages, stream parser (codex and the kinds it serves, opencode cloud, llama.cpp)
 │   ├── ollama.rs           ... Ollama /api/chat (NDJSON, tool_calls)
 │   ├── opencode.rs         ... OpenCode local session API / Zen cloud (OpenAI- or Anthropic-compatible via `api`)
-│   ├── configured.rs       ... the provider a `[provider.<name>]` section of the user's own describes: carries it into the wire's constructor (`api` = "openai" -> `CodexProvider::from_parts`, "anthropic" -> `ClaudeProvider::from_parts`)
-│   ├── llamacpp.rs         ... llama.cpp /v1/chat/completions (OpenAI-compatible)
+│   ├── configured.rs       ... the provider a `[provider.<name>]` section describes — one of the user's own, or one of the four kinds with a table of defaults: carries it into the wire's constructor (`api` = "openai" -> `CodexProvider::from_parts_with_source`, "anthropic" -> `ClaudeProvider::from_parts_with_source`)
 │   ├── tool_bridge.rs      ... tool definition format conversion
 │   └── stream.rs           ... SSE frame assembly
 ├── tools/
@@ -395,7 +394,7 @@ least one member is alive.
 ```rust
 #[async_trait]
 trait Provider {
-    fn name(&self) -> &str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "maya" | "coralbricks" | "ollama" | "opencode" | "llama.cpp", or the name of a [provider.<name>] section (a configured provider)
+    fn name(&self) -> &str;       // "claude" | "claude-cli" | "codex" | "codex-cli" | "strata" | "maya" | "coralbricks" | "ollama" | "opencode" | "llama.cpp", or the name of a [provider.<name>] section (a configured provider, the four kinds on the table of defaults among them)
     fn capabilities(&self) -> Capabilities;
     fn model(&self) -> &str;
     fn turn_can_move(&self) -> bool;      // default: false; whether a request can be dropped halfway
@@ -419,7 +418,7 @@ enum ProviderEvent {
 
 Each backend normalizes its internal representation into the same `ProviderEvent` sequence before passing it upstream.
 
-**A configured provider** — a `[provider.<name>]` section of the user's own with the key `api` — is built by `ai::build`, which asks `Config::resolve_kind` for the selected name: a section no built-in kind answers for reaches `ai/configured.rs`, which hands `model`, `base_url`, `api_key_env` and `temperature` to `CodexProvider::from_parts` (`api = "openai"`, the Chat Completions wire) or `ClaudeProvider::from_parts` (`api = "anthropic"`, the Messages wire) under the name of the section, so the two existing wires serve it and no third wire exists. `config::ConfiguredProvider::from_section` holds the rules of the section (`model` and `base_url` required, `api` one of the two words); no built-in default fills anything in.
+**A configured provider** — a `[provider.<name>]` section of the user's own, or one of the four kinds on the table of built-in defaults (`strata`, `maya`, `coralbricks`, `llama.cpp`) — is built by `ai::build`, which asks `Config::resolve_kind` for the selected name. The name resolves to `ai/configured.rs`, which hands the section's keys — `model`, `base_url`, `api_key_env`, `temperature` and, on the Chat Completions wire, the sampling keys (`max_tokens`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`, `seed`) — to `CodexProvider::from_parts_with_source` (`api = "openai"`, the Chat Completions wire) or `ClaudeProvider::from_parts_with_source` (`api = "anthropic"`, the Messages wire) under the name of the section, so the two existing wires serve it and no third wire exists. `config::ConfiguredProvider::from_section` holds the rules of the section (`model` and `base_url` required for one of the user's own, `api` one of the two words); the four kinds' defaults — wire, model, address, key variable, and llama.cpp's rule for the address — are laid over what its section leaves unset from the one table `BUILT_IN_DEFAULTS` in `src/config.rs`, which `apply_codex_wire_defaults` / `codex_wire_entry` also serve to `commands.rs` (the `providers` listing) and `commands/doctor.rs`. `src/ai/llamacpp.rs` is gone: `LlamaCppProvider` was folded into the wire, whose requests for `llama.cpp` are the v0.80.0 ones except that a `base_url` ending in `/v1` now ends at `/chat/completions` rather than being doubled.
 
 ## 6. Persona Mechanism
 

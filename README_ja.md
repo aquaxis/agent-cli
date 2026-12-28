@@ -78,7 +78,7 @@
 `GET {base_url}/models` で確認できます。`[provider.opencode]`
 で個別に上書きすることもできます。下記の設定例を参照してください。
 
-**`strata`** は codex プロバイダのエイリアスで、Strata ローカル推論エンジン
+**`strata`** は、自分のプロバイダと同じ仕組みで組み上げられ、Strata ローカル推論エンジン
 (github.com/Niko1221/Strata — 自分の PC 上で動く OpenAI 互換サーバ)のデフォルト値を
 埋めたものです。`kind = "strata"` だけで接続できます — `base_url`
 (`http://127.0.0.1:8080/v1`) と `model`(`strata`)は自動設定され、**API キーは
@@ -357,7 +357,7 @@ api_key_env = "OPENCODE_API_KEY"   # 必須フィールドはこれだけ
 # base_url、api、model は自動設定; 必要に応じて [provider.opencode] で上書き可能
 ```
 
-**llama.cpp** — `llama-server` の OpenAI 互換 `/v1/chat/completions`。TOML キーにドットを含むため `"llama.cpp"` を引用符で囲みます。サンプリングのパラメータは `llama-cli` のフラグに対応しており、すべて省略可能です（省略すると → サーバー自身のデフォルト）:
+**llama.cpp** — `llama-server` の OpenAI 互換 `/v1/chat/completions`。TOML キーにドットを含むため `"llama.cpp"` を引用符で囲みます。自分のプロバイダと同じ仕組みで、種類ごとのデフォルトが組み込まれます。サンプリングのパラメータは `llama-cli` のフラグに対応しており、すべて省略可能です（省略すると → サーバー自身のデフォルト）。同じキーは `api = "openai"` の `[provider.<name>]` セクションでも使えます:
 
 ```toml
 [provider]
@@ -395,9 +395,11 @@ api_key_env = "ACME_API_KEY"  # "openai" では任意、"anthropic" では必須
 ```
 
 `model` と `base_url` は必須で、`api` は `"openai"` か `"anthropic"` でなければ
-なりません。そのようなセクションには組み込みのデフォルトがなく、不足や誤りは
+なりません。自分のプロバイダのセクションに組み込みのデフォルトはなく、不足や誤りは
 セクション名つきのエラーで起動を止めます（`[provider.acme] missing key "model"`、
-`[provider.acme] api "grpc" is not "openai" or "anthropic"`）。`api_key_env`
+`[provider.acme] api "grpc" is not "openai" or "anthropic"`。ただし `strata`、
+`maya`、`coralbricks`、`llama.cpp` の 4 種は同じコードで組み立てられ、
+デフォルトを持ちます）。`api_key_env`
 がなければ、`"openai"` のワイヤはキーを送らず、`"anthropic"` のものは起動に
 失敗します。`api` を含まないセクションはこれまでどおり保持され、何の効果も
 ありません。自動生成される設定と

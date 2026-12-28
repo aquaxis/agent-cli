@@ -1,6 +1,6 @@
 # llama.cpp Backend
 
-This backend uses the OpenAI-compatible API (`/v1/chat/completions`) provided by a [llama.cpp](https://github.com/ggerganov/llama.cpp) server.
+This backend uses the OpenAI-compatible API (`/v1/chat/completions`) provided by a [llama.cpp](https://github.com/ggerganov/llama.cpp) server. It is built the way a [provider of your own](../config.md#a-provider-of-your-own-configured-providers) is — the `kind = "llama.cpp"` section with the defaults of the table laid over what it leaves unset — and rides the Chat Completions wire of the `codex` backend, so a `base_url` ending in `/v1` is used as it is (an address without a path gets the `/v1`).
 
 ## Prerequisites
 
@@ -23,6 +23,11 @@ model    = "default"
 base_url = "http://127.0.0.1:8080"
 api_key_env = "LLAMACPP_API_KEY"   # optional; only for Bearer-auth builds
 ```
+
+Keyless unless the section names a variable. One it names has to hold a key: a
+variable that is not set or empty stops the start
+(`env var LLAMACPP_API_KEY not set`), the way a configured provider's variable
+behaves.
 
 ## Sampling Parameters
 
@@ -59,7 +64,11 @@ seed           = 0      # --seed (reproducibility)
 
 `top_k`, `min_p`, `repeat_penalty`, `repeat_last_n`, and `seed` are llama.cpp
 extensions to the OpenAI schema; the llama.cpp server honors them on
-`/v1/chat/completions`. (Apart from `max_tokens` and `temperature`, these options apply to the `llama.cpp` backend only.)
+`/v1/chat/completions`. The same keys work on any provider of your own with
+`api = "openai"`, which sends them exactly as this kind does; see
+[the configured-provider section of `doc/config.md`](../config.md#a-provider-of-your-own-configured-providers).
+Apart from `max_tokens`, the one key of the set `claude` and `opencode` also
+take, none of them reaches any other built-in kind.
 
 ## Supported Features
 
@@ -96,5 +105,6 @@ Any OpenAI-compatible chat model that runs on llama.cpp (e.g. `llama3`, `qwen2.5
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `connection refused` | Server not running | `./llama-server ...` |
+| `env var <NAME> not set` at startup | `[provider."llama.cpp"]` names an `api_key_env` whose variable is unset or empty | Export the variable, or remove `api_key_env` for the keyless connection |
 | Response is empty string only | Template not supported | Build / start with `--jinja` enabled |
 | Tools not called | Model does not support function calling | Use a different model, or operate without tools |

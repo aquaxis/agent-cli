@@ -9,7 +9,7 @@ The first commands to try when something goes wrong are `agent-cli doctor` and `
 - The environment variable specified by `api_key_env` in your config is not set.
 - Run `export ANTHROPIC_API_KEY=...` and try again. Without a key you can use the installed Claude Code: `kind = "claude-cli"`.
 - If using `direnv`, check that `.envrc` has been `direnv allow`ed.
-- The message names the variable of the selected backend. With `coralbricks` it is `CORALBRICKS_API_KEY`, while the documents of that service say `CORAL_API_KEY`: set the first, or `api_key_env = "CORAL_API_KEY"` in `[provider.coralbricks]`. With `codex`, `strata`, `maya` and `coralbricks` an empty variable counts as not set. If the server needs no key, remove `api_key_env`.
+- The message names the variable of the selected backend. With `coralbricks` it is `CORALBRICKS_API_KEY`, while the documents of that service say `CORAL_API_KEY`: set the first, or `api_key_env = "CORAL_API_KEY"` in `[provider.coralbricks]`. With `codex`, `strata`, `maya`, `coralbricks` and `llama.cpp` an empty variable counts as not set. If the server needs no key, remove `api_key_env`.
 - A section of your own (`[provider.<name>]` with `api`) behaves the same on the `"anthropic"` wire — `api_key_env` is required there, and the start fails with the variable named; see [Config File Issues](#config-file-issues).
 
 ### Getting `HTTP 401: ...` responses

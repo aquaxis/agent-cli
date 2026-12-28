@@ -145,10 +145,10 @@ run without a question. The sections of the other backends are filled in, except
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
 | `model` | string | Per-backend default | No | Model name to use |
-| `api_key_env` | string | Per-backend default | Cond. | Environment variable name holding the API key (not the value itself). For `opencode`, presence selects cloud (Zen) vs local mode. For `codex`, `strata`, `maya` and `coralbricks`, a variable that is named here but not set or empty stops the start; without a key, leave `api_key_env` out (not possible with `coralbricks`) |
+| `api_key_env` | string | Per-backend default | Cond. | Environment variable name holding the API key (not the value itself). For `opencode`, presence selects cloud (Zen) vs local mode. For `codex`, `strata`, `maya`, `coralbricks` and `llama.cpp`, a variable that is named here but not set or empty stops the start; without a key, leave `api_key_env` out (not possible with `coralbricks`) |
 | `base_url` | string | Per-backend default | Cond. | Endpoint URL. Override when using a proxy or compatible server |
 | `thinking` | bool | `true` (only meaningful for claude) | Cond. | Ask for thinking (`claude` only), in the form the model takes. `false` switches it off where the model allows that; a warning in the log output names a Claude model that may think all the same. See [`doc/providers/claude.md`](providers/claude.md#thinking-and-temperature) |
-| `max_tokens` | int | `32000` (`4096` for Claude models before 3.7); `llama.cpp`: the server's default | No | Most output tokens of one answer, thinking included. Used by `claude`, `opencode` with `api = "anthropic"`, and `llama.cpp`. Must not exceed the model's maximum. An answer cut off by it is reported, and the prompt counts as failed unless complete tool calls came with it |
+| `max_tokens` | int | `32000` (`4096` for Claude models before 3.7); `llama.cpp`: the server's default | No | Most output tokens of one answer, thinking included. Used by `claude`, `opencode` with `api = "anthropic"`, and `llama.cpp` — the last also as a [provider of your own](#a-provider-of-your-own-configured-providers) with `api = "openai"` forwards it. Must not exceed the model's maximum. An answer cut off by it is reported, and the prompt counts as failed unless complete tool calls came with it |
 | `prompt_cache` | bool | `false` (**claude only**) | No | Opt-in Anthropic prompt caching (`cache_control` on system / tools / conversation tail). See §11 |
 | `persistent_session` | bool | `false` (**opencode local only**) | No | Opt-in: reuse one OpenCode server session across turns. See §11 |
 | `api` | string | `"openai"` (**opencode cloud only**) | No | Cloud wire format: `"openai"` → `{base}/chat/completions`; `"anthropic"` → `{base}/messages`. Pair with the matching `base_url` (e.g. `https://opencode.ai/zen/go/v1`) |
@@ -159,8 +159,11 @@ run without a question. The sections of the other backends are filled in, except
 
 #### `llama.cpp` sampling keys
 
-These are accepted on any `[provider.*]` table but consumed only by the
-`llama.cpp` backend, except `max_tokens` (see above). They mirror the `llama-cli`
+These are accepted on any `[provider.*]` table and sent by the
+`llama.cpp` backend, and — on the same wire and by the same provider — by any
+[provider of your own](#a-provider-of-your-own-configured-providers) with
+`api = "openai"`. `max_tokens` is the exception (see above): `claude` and
+`opencode` on the `anthropic` wire use it too. The keys mirror the `llama-cli`
 flags of the same name.
 All are optional — omit a key and the server's own default applies.
 
@@ -189,9 +192,22 @@ Per-backend defaults:
 | llama.cpp | `default` | `http://127.0.0.1:8080` | (optional) |
 | `[provider.<name>]` section | (none: you write the model and the URL) | (none: you write the URL) | yours, `api_key_env`, optional on `"openai"`, required on `"anthropic"` |
 
+`strata`, `maya`, `coralbricks` and `llama.cpp` are served by the same
+mechanism as a [`[provider.<name>]` section of your own](#a-provider-of-your-own-configured-providers):
+their kind name and their section are read as one configuration, with the
+defaults of the table above (one table in the program, `BUILT_IN_DEFAULTS`)
+laid over whatever the section leaves unset. `kind = "<kind>"` therefore
+selects a provider the same way a section does, and each keeps its kind name
+everywhere it is displayed. The defaults themselves, and the errors, are the
+ones described above and in the per-backend guides.
+
 ### A provider of your own: configured providers
 
 A configured provider is a section named `[provider.<name>]` below `[provider]`.
+The section, with the four kinds whose defaults a table of the program serves,
+is one construction: what is said here of a section of your own holds for those
+kinds' sections too, except where a default of their table stands behind a key
+they leave unset.
 
 A section below `[provider]` whose name is none of the eleven kinds above and
 which carries the key `api` is a **configured provider**: a backend described
@@ -200,9 +216,11 @@ providers`, errors — under the name you picked. It is selected the same way a
 built-in kind is: `kind = "<name>"` or `--provider <name>` for the process, the
 `provider` argument of the `spawn` tool for an agent of its own; `--model` and a
 persona's `model` / `temperature` reach its section as they reach the section of
-a built-in kind. Besides the four keys below, only `temperature` (of the section,
-or from a persona) and `request_timeout_secs` have an effect; every other key in
-the section is carried and ignored.
+a built-in kind. Besides the four keys below, `temperature` (of the section,
+or from a persona), `request_timeout_secs` and the
+[sampling keys below](#llamacpp-sampling-keys) have an effect — on the
+`api = "openai"` wire all of them, on the `api = "anthropic"` one `max_tokens`
+as `claude` takes it; every other key in the section is carried and ignored.
 
 | Key | Type | Default | Required | Description |
 |------|----|------|------|------|
@@ -211,11 +229,18 @@ the section is carried and ignored.
 | `api` | string | none | Yes | Wire format: `"openai"` (Chat Completions, `Authorization: Bearer <key>`) or `"anthropic"` (Messages, `x-api-key`). No other value is accepted |
 | `api_key_env` | string | unset | No | Environment variable holding the key (not its value). On the `"openai"` wire it may be left out: without it no key header is sent. On the `"anthropic"` wire a key is needed: without `api_key_env` the start fails with an error naming the section, and a variable that is unset or blank fails the start with an error naming the variable |
 
-There are no built-in defaults for a configured provider: `model` and `base_url`
+A section of one of the four kinds served by the same table
+(`[provider.strata]`, `[provider.maya]`, `[provider.coralbricks]`,
+`[provider."llama.cpp"]`) is different: its name is a built-in kind, and the
+defaults of the table stand behind what the section leaves unset, so `model`
+and `base_url` are not needed there. A section of your own with any other name
+has no defaults at all: `model` and `base_url`
 must be written out. Each missing one stops the start with an error naming the
 section and the key — `[provider.acme] missing key "model"` — and `api` given
 any other word than the two above names the word:
 `[provider.acme] api "grpc" is not "openai" or "anthropic"`.
+(One of the four kinds accepts `api` too, but only with the word its kind
+speaks — all four speak `"openai"`.)
 
 The rule that makes such a section a provider is the key `api` alone: a section
 below `[provider]` whose name is not a built-in kind and which **does not** carry
@@ -367,7 +392,7 @@ naming more tools: [`doc/tools.md`](tools.md#tools-of-agent-cli-in-claude-code-a
 
 `opencode` runs in two modes selected by **API-key presence**: no resolved key → **local** mode against a running `opencode serve` (native session API); key resolved → **cloud** mode against OpenCode Zen (OpenAI-compatible). `opencode-go` is a convenience alias that fills in `base_url` with the Go endpoint, `api` with `"openai"`, `model` with one the Go endpoint serves, and `api_key_env` with `"OPENCODE_API_KEY"`, wherever `[provider.opencode]` leaves them unset or still has the local values of the generated file (`http://127.0.0.1:4096`, `claude-sonnet-4-5`). See [`doc/providers/opencode.md`](providers/opencode.md).
 
-`strata` runs the same OpenAI Chat Completions wire as `codex` against the **Strata** local engine with no key: `kind = "strata"` keeps its kind — sessions, the startup banner, the registry and provider errors all display **`strata`** — and builds from `[provider.strata]` with `base_url` `http://127.0.0.1:8080/v1` and `model` `strata` prefilled; `api_key_env` stays unset, so no `Authorization` header is sent (keyless). A `[provider.strata]` table, if present, overrides field by field; keyless defaults fill only the fields it leaves unset, and a `[provider.codex]` table in the same file is never consulted. Strata binds to loopback by default, and the server must be running before the session starts — a down engine surfaces as a connection error on the first request. See [`doc/providers/strata.md`](providers/strata.md).
+`strata` runs the same OpenAI Chat Completions wire as `codex` against the **Strata** local engine with no key: `kind = "strata"` keeps its kind — sessions, the startup banner, the registry and provider errors all display **`strata`** — and builds from `[provider.strata]` with `base_url` `http://127.0.0.1:8080/v1` and `model` `strata` prefilled; `api_key_env` stays unset, so no `Authorization` header is sent (keyless). A `[provider.strata]` table, if present, overrides field by field; the defaults of the table fill only the fields it leaves unset, and a `[provider.codex]` table in the same file is never consulted. Strata binds to loopback by default, and the server must be running before the session starts — a down engine surfaces as a connection error on the first request. See [`doc/providers/strata.md`](providers/strata.md).
 
 `maya` and `coralbricks` use the same wire. Each reads only its own section, fills the keys that are unset with the defaults above, and is displayed under its own name.
 
@@ -931,7 +956,7 @@ Configuration changes take effect after restarting `agent-cli`. Dynamic switchin
 
 ### Symptom: Process exits immediately after startup
 
-- Cause: The environment variable specified by `api_key_env` is not set. For `codex`, `strata`, `maya` and `coralbricks`, an empty one counts as not set.
+- Cause: The environment variable specified by `api_key_env` is not set. For `codex`, `strata`, `maya`, `coralbricks` and `llama.cpp`, an empty one counts as not set.
 - Diagnosis: Run `agent-cli doctor`. It will display `api key env : ANTHROPIC_API_KEY ... NOT set`.
 - Resolution: `export` the environment variable, or switch to a different `provider.kind`.
 

@@ -79,7 +79,7 @@ models only (`claude-*` is on `.../zen/v1`); list what it serves with
 `GET {base_url}/models`. You can still override any field in
 `[provider.opencode]`. See the configuration example below.
 
-**`strata`** is a convenience alias of the codex provider with the defaults of
+**`strata`** is served the way a provider of your own is, with the defaults of
 the Strata local inference engine (github.com/Niko1221/Strata) — an
 OpenAI-compatible server on your own PC. Set `kind = "strata"` only —
 `base_url` (`http://127.0.0.1:8080/v1`) and `model` (`strata`) are
@@ -358,7 +358,7 @@ api_key_env = "OPENCODE_API_KEY"   # only required field
 # base_url, api, and model are auto-populated; override in [provider.opencode] if needed
 ```
 
-**llama.cpp** — OpenAI-compatible `/v1/chat/completions` of a `llama-server`. Quote `"llama.cpp"` because the TOML key contains a dot. Sampling knobs mirror the `llama-cli` flags and are all optional (omit any → the server's own default):
+**llama.cpp** — OpenAI-compatible `/v1/chat/completions` of a `llama-server`. Quote `"llama.cpp"` because the TOML key contains a dot. Built as a provider of your own is, with the kind's defaults. Sampling knobs mirror the `llama-cli` flags and are all optional (omit any → the server's own default); the same keys work on any `[provider.<name>]` section with `api = "openai"`:
 
 ```toml
 [provider]
@@ -396,9 +396,11 @@ api_key_env = "ACME_API_KEY"  # optional on "openai", needed on "anthropic"
 ```
 
 `model` and `base_url` are required and `api` must be `"openai"` or `"anthropic"`
-— there are no built-in defaults, and a missing or wrong key stops the start with
+— a section of your own has no built-in defaults, and a missing or wrong key stops the start with
 an error naming the section (`[provider.acme] missing key "model"`,
-`[provider.acme] api "grpc" is not "openai" or "anthropic"`). Without
+`[provider.acme] api "grpc" is not "openai" or "anthropic"`; the four kinds
+`strata`, `maya`, `coralbricks` and `llama.cpp` are built by the same code and
+do have defaults). Without
 `api_key_env`, the `"openai"` wire sends no key and the `"anthropic"` one fails
 to start. A section without `api` is kept and has no effect, as before. The
 generated configuration and [`example/config.example.toml`](example/config.example.toml)

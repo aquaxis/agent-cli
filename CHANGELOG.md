@@ -2,6 +2,22 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Configured providers accept the `llama.cpp` sampling keys.** A `[provider.<name>]` section sends `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n` and `seed` on the `api = "openai"` wire, each into the request body when it is written and none when it is not — the way `[provider."llama.cpp"]` has always worked. On `api = "anthropic"` the section's `max_tokens` reaches the request as `claude`'s does (the 32000 default when it is not written) and none of the other six is sent.
+
+### Changed
+
+- **`strata`, `maya`, `coralbricks` and `llama.cpp` are built by the same code as a provider configured in a section of your own.** `Config::resolve_kind` answers for the four out of one table of defaults in `src/config.rs` (wire, model, address, key variable — and for `llama.cpp` its rule for the address), `ai/configured.rs` carries each section into the constructor of the wire it speaks, and the sampling keys ride that wire in `CodexProvider`. `src/ai/llamacpp.rs` and its `LlamaCppProvider` are gone. Nothing you see changes: `kind = "strata"` alone gives the same defaults and the same requests as before, and each of the four keeps its kind name everywhere it is displayed.
+
+### Fixed
+
+- **A `base_url` ending in `/v1` is no longer doubled for `llama.cpp`.** In v0.80.0 the kind sent to `/v1/v1/chat/completions`; it now sends to `/v1/chat/completions`. Addresses without a path (`http://127.0.0.1:8080`) still get the `/v1` they need.
+
+Docs updated: doc/architecture.md, doc/config.md, doc/troubleshooting.md, doc/providers/strata.md, doc/providers/llamacpp.md, README.md, README_ja.md.
+
 ## [0.80.0]
 
 ### Added
