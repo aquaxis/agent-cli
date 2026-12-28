@@ -621,9 +621,9 @@ pub struct UiConfig {
     /// `"matrix"`. An unknown name is the first, `"ocean"`.
     #[serde(default = "default_logo_theme")]
     pub logo_theme: String,
-    /// The animation of the startup logo: `"decode"`, `"sweep"`, `"glitch"`,
-    /// `"flow"`, `"random"` or `"none"`. An unknown name is the default,
-    /// `"decode"`.
+    /// The animation of the startup logo: `"decode"` (the standard animation:
+    /// the decode animation followed by the sweep animation) or `"none"`. An
+    /// unknown name is the default, `"decode"`.
     #[serde(default = "default_logo_animation")]
     pub logo_animation: String,
 }
