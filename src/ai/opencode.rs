@@ -626,7 +626,7 @@ pub(crate) fn parse_local_parts(parts: &Value) -> Vec<ProviderEvent> {
 
 #[async_trait]
 impl Provider for OpenCodeProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "opencode"
     }
 

@@ -177,7 +177,7 @@ fn to_ollama_messages(messages: &[Message]) -> Vec<Value> {
 
 #[async_trait]
 impl Provider for OllamaProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "ollama"
     }
 

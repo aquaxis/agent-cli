@@ -482,7 +482,7 @@ fn last_user(messages: &[Message]) -> Option<String> {
 
 #[async_trait]
 impl Provider for ClaudeCodeProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "claude-cli"
     }
 

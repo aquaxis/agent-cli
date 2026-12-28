@@ -82,10 +82,25 @@ pub fn expand_path(p: &str) -> Result<PathBuf> {
 /// set. For the kinds on the codex wire a blank value counts as not set: a named
 /// variable without a key must not become a request without one. The other kinds
 /// take the value as it is.
+///
+/// A provider configured in a section of the user's own counts a blank value as
+/// not set too, whichever of the two wires it speaks: its key is the
+/// authentication it sends, so a variable the section names has to hold one. A
+/// name that is neither a known kind nor the word of one of the wires — a
+/// section's name, that is — counts a blank value as not set as well, for the
+/// only ones that arrive under an unknown name are those configured sections.
 pub fn api_key_from_env(kind: &str, env: &str) -> Option<String> {
     let key = std::env::var(env).ok()?;
-    let on_codex_wire = kind == "codex" || CODEX_WIRE_KINDS.iter().any(|k| k.kind == kind);
-    (!on_codex_wire || !key.trim().is_empty()).then_some(key)
+    // The kinds on the codex wire count a blank value as not set, and so does
+    // a provider configured in a section of the user's own: its name is no
+    // kind of the program's, and its key is the authentication it sends, so a
+    // variable the section names has to hold one. Every other kind takes the
+    // value as it is, as it always has.
+    let blank_counts_as_unset = match kind {
+        "codex" | "strata" | "maya" | "coralbricks" => true,
+        other => !KNOWN_KINDS.contains(&other) || CODEX_WIRE_KINDS.iter().any(|k| k.kind == other),
+    };
+    (!blank_counts_as_unset || !key.trim().is_empty()).then_some(key)
 }
 
 /// Format an API key value for masked display.
@@ -148,7 +163,159 @@ const CODEX_WIRE_KINDS: &[CodexWireDefaults] = &[
     },
 ];
 
+/// A provider the program does not know: a section below `[provider]` that the
+/// code holds no field for and that names its wire in the key `api`.
+///
+/// Its name is free — the user picks it, the section carries every setting, and
+/// the provider is built and reported under it. There are no built-in defaults
+/// for a configured provider: `model` and `base_url` are required, and the
+/// construction fails naming the section and the key when one of them is absent.
+#[derive(Debug, Clone)]
+pub struct ConfiguredProvider {
+    /// The name of the section, e.g. `"acme"` for `[provider.acme]`. It is the
+    /// provider's identity everywhere it is displayed.
+    pub name: String,
+    pub model: String,
+    pub base_url: String,
+    /// Which of the two request shapes the service speaks.
+    pub wire: Wire,
+    /// The variable that holds the key, when the section names one.
+    pub api_key_env: Option<String>,
+    pub temperature: Option<f32>,
+}
+
+impl ConfiguredProvider {
+    /// Build a configured provider from its section, which must name the wire
+    /// in `api` and hold `model` and `base_url`. Every error names the section
+    /// and the key it is about.
+    pub fn from_section(name: &str, entry: &ProviderEntry) -> Result<Self> {
+        let section = format!("[provider.{name}]");
+        let missing = |key: &str| AppError::config(format!(r#"{section} missing key "{key}""#));
+        let model = entry
+            .model
+            .as_deref()
+            .ok_or_else(|| missing("model"))?
+            .to_string();
+        let base_url = entry
+            .base_url
+            .as_deref()
+            .ok_or_else(|| missing("base_url"))?
+            .to_string();
+        let word = entry
+            .api
+            .as_deref()
+            .ok_or_else(|| missing("api"))?
+            .trim()
+            .to_ascii_lowercase();
+        let wire = match word.as_str() {
+            "openai" => Wire::OpenAi,
+            "anthropic" => Wire::Anthropic,
+            other => {
+                return Err(AppError::config(format!(
+                    r#"{section} api "{other}" is not "openai" or "anthropic""#
+                )))
+            }
+        };
+        Ok(Self {
+            name: name.to_string(),
+            model,
+            base_url,
+            wire,
+            api_key_env: entry.api_key_env.clone(),
+            temperature: entry.temperature,
+        })
+    }
+}
+
+/// The request shape of a configured provider, named by its `api` key. No new
+/// wire is spoken: "openai" is the Chat Completions of `CodexProvider`,
+/// "anthropic" the Messages of `ClaudeProvider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// OpenAI Chat Completions (`{base}/chat/completions`, `Bearer` key),
+    /// the wire of "codex" and its kinds.
+    OpenAi,
+    /// Anthropic Messages (`{base}/v1/messages`, `x-api-key` key), the wire
+    /// of "claude".
+    Anthropic,
+}
+
+/// What a name below `[provider]` stands for, decided by [`Config::resolve_kind`].
+#[derive(Debug)]
+pub enum ResolvedKind {
+    /// A kind the program knows, named by its field of
+    /// [`crate::config::ProviderRoot`]. Whoever acts on the name asks
+    /// [`ai::SUPPORTED`] and the table of `ai::build`, so the name travels as
+    /// documentation of the word it carries.
+    #[expect(dead_code, reason = "the name is read by whoever matches on the kind")]
+    Known(&'static str),
+    /// A provider of the user's own, described by its section alone.
+    Configured(ConfiguredProvider),
+}
+
+/// The kinds of a configured provider and the names they go by.
+const KNOWN_KINDS: &[&str] = &[
+    "claude",
+    "claude-cli",
+    "codex",
+    "codex-cli",
+    "strata",
+    "maya",
+    "coralbricks",
+    "ollama",
+    "opencode",
+    "opencode-go",
+    "llama.cpp",
+];
+
 impl Config {
+    /// What `kind` names: a kind the program knows, or a provider of the user's
+    /// own from a section of its own below `[provider]`.
+    ///
+    /// A **configured** provider is a section the program holds no field for (it
+    /// stays in `extras`) and that names its wire in the key `api`. Without
+    /// `api` the section stays what it has always been: kept, with no effect.
+    /// This is the only place that knows that rule; `ai::build` and
+    /// `provider_entry` ask here. The key `api` alone decides: a section whose
+    /// other keys are missing or of the wrong type answers as a provider of the
+    /// user's own all the same, and [`ConfiguredProvider::from_section`] is
+    /// where its error is told.
+    pub fn resolve_kind(&self, kind: &str) -> Option<ResolvedKind> {
+        if let Some(canonical) = KNOWN_KINDS.iter().find(|k| **k == kind) {
+            return Some(ResolvedKind::Known(canonical));
+        }
+        // The rule: the key `api` alone makes an unknown section a provider.
+        let entry = self.provider.configured.get(kind)?;
+        let entry = entry.entry()?;
+        Some(ResolvedKind::Configured(
+            ConfiguredProvider::from_section(kind, entry).ok()?,
+        ))
+    }
+
+    /// [`Config::resolve_kind`] with its errors, plus today's error for a name
+    /// nothing in the configuration answers for: the message also says what a
+    /// section of the user's own needs, instead of only "unknown kind".
+    pub fn try_resolve_kind(&self, kind: &str) -> Result<ResolvedKind> {
+        match self.resolve_kind(kind) {
+            Some(resolved) => Ok(resolved),
+            None => match self.provider.configured.get(kind) {
+                Some(ConfiguredSection::Read(entry)) => {
+                    ConfiguredProvider::from_section(kind, entry).map(ResolvedKind::Configured)
+                }
+                Some(ConfiguredSection::Misread(error)) => {
+                    Err(AppError::config(format!("[provider.{kind}]: {error}")))
+                }
+                _ => Err(AppError::provider(
+                    kind,
+                    format!(
+                        "unknown provider kind; a section [provider.{kind}] below [provider] \
+                         with the key \"api\" would name a provider of your own"
+                    ),
+                )),
+            },
+        }
+    }
+
     pub fn provider_entry(&self, kind: &str) -> Option<&ProviderEntry> {
         match kind {
             "claude" => self.provider.claude.as_ref(),
@@ -161,8 +328,19 @@ impl Config {
             "ollama" => self.provider.ollama.as_ref(),
             "opencode" | "opencode-go" => self.provider.opencode.as_ref(),
             "llama.cpp" => self.provider.llamacpp.as_ref(),
-            _ => None,
+            other => self.configured_entry(other),
         }
+    }
+
+    /// The section of a configured provider, so that what acts on the selected
+    /// kind (`--model`, the persona, the doctor) acts on its section: it has to
+    /// answer for its own name as the known kinds answer for theirs. No other
+    /// unknown section does anything — `extras` stays what it has always been.
+    fn configured_entry(&self, kind: &str) -> Option<&ProviderEntry> {
+        self.provider
+            .configured
+            .get(kind)
+            .and_then(ConfiguredSection::entry)
     }
 
     /// Effective group for a launch: CLI `--group` wins, else `[runtime] group`,
@@ -225,7 +403,11 @@ impl Config {
                 Some(self.provider.opencode.get_or_insert_with(Default::default))
             }
             "llama.cpp" => Some(self.provider.llamacpp.get_or_insert_with(Default::default)),
-            _ => None,
+            other => self
+                .provider
+                .configured
+                .get_mut(other)
+                .and_then(ConfiguredSection::entry_mut),
         }
     }
 
@@ -289,9 +471,13 @@ impl Config {
     /// When `provider.kind` is one of [`CODEX_WIRE_KINDS`], fill what is unset
     /// in its section. The kind stays as it is, so it keeps its own name
     /// everywhere it is displayed (the startup banner, the registry, `/list`,
-    /// selftest, provider errors). For any other kind this is a no-op.
+    /// selftest, provider errors). For any other kind — a configured provider
+    /// among them, which holds no defaults of its own — this is a no-op.
     pub fn apply_codex_wire_defaults(&mut self) {
         let kind = self.provider.kind.clone();
+        if !KNOWN_KINDS.contains(&kind.as_str()) {
+            return;
+        }
         if let Some((_, filled)) = self.codex_wire_entry(&kind) {
             if let Some(entry) = self.provider_entry_mut(&kind) {
                 *entry = filled;
@@ -304,7 +490,7 @@ impl Config {
     ///
     /// Built from the section of the kind alone, never from `[provider.codex]`
     /// or that of another kind: the key of one service must not reach another.
-    pub fn codex_wire_entry(&self, kind: &str) -> Option<(&'static str, ProviderEntry)> {
+    pub fn codex_wire_entry(&self, kind: &str) -> Option<(String, ProviderEntry)> {
         let defaults = CODEX_WIRE_KINDS.iter().find(|d| d.kind == kind)?;
         let mut entry = self.provider_entry(kind).cloned().unwrap_or_default();
         entry
@@ -316,7 +502,7 @@ impl Config {
         if entry.api_key_env.is_none() {
             entry.api_key_env = defaults.api_key_env.map(str::to_string);
         }
-        Some((defaults.kind, entry))
+        Some((defaults.kind.to_string(), entry))
     }
 
     #[cfg(test)]
@@ -347,3 +533,5 @@ pub(crate) fn tests_example_entry(kind: &str, changes: &str) -> (ProviderEntry, 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_configured;

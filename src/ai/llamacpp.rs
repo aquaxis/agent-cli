@@ -110,7 +110,7 @@ impl LlamaCppProvider {
 
 #[async_trait]
 impl Provider for LlamaCppProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "llama.cpp"
     }
 

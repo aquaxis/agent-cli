@@ -100,8 +100,10 @@ impl PartialCall {
 /// Intermediate state for OpenAI Chat Completions stream parsing.
 #[derive(Default)]
 pub(crate) struct OpenAiParseState {
-    /// The configured kind, for the notices.
-    kind: &'static str,
+    /// The configured kind, for the notices. A provider configured in a section
+    /// of the user's own arrives here under the name of its section, which is a
+    /// name only, hence the `String`.
+    kind: String,
     calls: Vec<PartialCall>,
     /// What the model says instead of an answer it refuses to give.
     refusal: String,
@@ -112,9 +114,9 @@ pub(crate) struct OpenAiParseState {
 }
 
 impl OpenAiParseState {
-    pub(crate) fn new(kind: &'static str) -> Self {
+    pub(crate) fn new(kind: impl Into<String>) -> Self {
         Self {
-            kind,
+            kind: kind.into(),
             ..Default::default()
         }
     }
@@ -181,7 +183,7 @@ impl OpenAiParseState {
     /// The limit cuts what was written last, so of the calls without arguments
     /// only the last one is in doubt.
     fn cut_off(&mut self) -> Vec<ProviderEvent> {
-        let mut message = length_notice(self.kind);
+        let mut message = length_notice(&self.kind);
         let bare = |c: &PartialCall| c.arguments.trim().is_empty();
         let last = self.calls.pop_if(|c| bare(c));
         let (half, whole) = std::mem::take(&mut self.calls)
@@ -224,7 +226,7 @@ impl OpenAiParseState {
                 | ProviderEvent::UnreadableCall { name, .. } => Some(name.as_str()),
                 _ => None,
             });
-            events = vec![ended_early(self.kind, &names.collect::<Vec<_>>())];
+            events = vec![ended_early(&self.kind, &names.collect::<Vec<_>>())];
         }
         FrameOutcome {
             events,
@@ -260,7 +262,7 @@ pub(crate) fn handle_openai_frame(
         }
     };
     // The service gave up. Nothing after it counts, and no call runs.
-    if let Some(error) = stream_error(state.kind, &v) {
+    if let Some(error) = stream_error(&state.kind, &v) {
         events.push(error);
         return FrameOutcome { events, done: true };
     }

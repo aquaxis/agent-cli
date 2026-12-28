@@ -79,6 +79,14 @@ impl Stub {
         lines.find_map(|l| Some(l.strip_prefix("authorization:")?.trim().to_string()))
     }
 
+    /// The `x-api-key` header of request `at`, which the Anthropic wire puts
+    /// its key under.
+    fn x_api_key(&self, at: usize) -> Option<String> {
+        let seen = self.seen.lock().unwrap();
+        let mut lines = seen[at].1.iter();
+        lines.find_map(|l| Some(l.strip_prefix("x-api-key:")?.trim().to_string()))
+    }
+
     fn paths(&self) -> Vec<String> {
         let seen = self.seen.lock().unwrap();
         seen.iter().map(|(path, _, _)| path.clone()).collect()
@@ -1284,4 +1292,251 @@ async fn a_lost_session_is_replaced_by_one_that_knows_the_conversation() {
     history.extend([called("2", &[]), user("three")]);
     ask(&*p, &history).await;
     assert_eq!(stub.body(5)["parts"][0]["text"], "User: three");
+}
+
+// ── the provider of a section the program does not know ──────────────────
+
+/// The provider a configured section under `section_name` describes, built
+/// through `apply_overrides` (`--provider`) and `ai::build`, the way a run of
+/// the program selects it. `extra` is the whole section except the address.
+fn configured(section_name: &str, url: &str, extra: &str) -> Box<dyn Provider> {
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "k");
+    let body = format!(
+        "[provider]\nkind = \"claude\"\n[provider.{section_name}]\nbase_url = \"{url}\"\n{extra}\n"
+    );
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    cfg.apply_overrides(Some(section_name), None);
+    crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap()
+}
+
+/// [`configured`] with `AGENT_CLI_WIRE_TEST_KEY` left out of the section.
+fn configured_keyless(section_name: &str, url: &str, extra: &str) -> Box<dyn Provider> {
+    let body = format!(
+        "[provider]\nkind = \"claude\"\n[provider.{section_name}]\nbase_url = \"{url}\"\n{extra}\n"
+    );
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    cfg.apply_overrides(Some(section_name), None);
+    crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap()
+}
+
+#[tokio::test]
+async fn a_configured_name_builds_a_provider_under_it_on_both_wires() {
+    for api in ["openai", "anthropic"] {
+        let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+        let extra = format!(
+            "model = \"some-model\"\napi = \"{api}\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n"
+        );
+        let p = configured_keyless("acme", &stub.url, &extra);
+        assert_eq!(p.name(), "acme", "{api}");
+        assert_eq!(p.model(), "some-model", "{api}");
+    }
+}
+
+#[tokio::test]
+async fn a_configured_openai_sends_its_model_a_bearer_and_no_session_header() {
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "acme-key");
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let extra =
+        "model = \"some-model\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+    let p = configured_keyless("acme", &format!("{}/v1", stub.url), extra);
+    let events = ask(&*p, &[user("go")]).await;
+    assert_eq!(text(&events), "hi");
+    assert_eq!(stub.paths(), ["/v1/chat/completions"]);
+    assert_eq!(stub.body(0)["model"], "some-model");
+    assert_eq!(stub.authorization(0), Some("bearer acme-key".to_string()));
+    // The key of no other section reaches it, and no header that belongs to a
+    // known kind comes along.
+    let seen = stub.seen.lock().unwrap()[0].1.clone();
+    assert!(
+        !seen.iter().any(|line| line.contains("x-api-key")),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_keyless_openai_sends_no_authorization_at_all() {
+    std::env::remove_var("AGENT_CLI_WIRE_TEST_KEY");
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let extra = "model = \"some-model\"\napi = \"openai\"\n";
+    let p = configured_keyless("acme", &format!("{}/v1", stub.url), extra);
+    assert!(p.complete_stream(&[user("go")], &[]).await.is_ok());
+    assert_eq!(stub.authorization(0), None, "no key, no header");
+    assert_eq!(stub.body(0)["model"], "some-model");
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "k");
+}
+
+#[tokio::test]
+async fn a_configured_anthropic_sends_its_model_and_the_x_api_key() {
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "acme-key");
+    let stub = Stub::new(vec![message(&[text_block("hi")], "end_turn")]);
+    let extra = "model = \"other-maker-1\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+    let p = configured_keyless("acme", &stub.url, extra);
+    let events = ask(&*p, &[user("go")]).await;
+    assert_eq!(text(&events), "hi");
+    assert_eq!(stub.paths(), ["/v1/messages"]);
+    assert_eq!(stub.body(0)["model"], "other-maker-1");
+    assert_eq!(stub.x_api_key(0), Some("acme-key".to_string()));
+    assert!(
+        stub.authorization(0).is_none(),
+        "the Anthropic wire carries its key under its own header"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_anthropic_without_a_key_is_refused_by_name_and_by_key() {
+    std::env::remove_var("AGENT_CLI_TEST_UNSET_KEY");
+    let stub = Stub::new(vec![]);
+    let extra = "model = \"m\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_TEST_UNSET_KEY\"\n";
+    let err = build_error("acme", &stub.url, extra).await;
+    assert!(
+        err.contains("acme") && err.contains("env var AGENT_CLI_TEST_UNSET_KEY not set"),
+        "{err}"
+    );
+    assert!(err.contains("AGENT_CLI_TEST_UNSET_KEY"), "{err}");
+}
+
+#[tokio::test]
+async fn a_blank_key_variable_is_refused_by_name_on_both_wires() {
+    for (at, blank) in ["", " \t "].into_iter().enumerate() {
+        let env = format!("AGENT_CLI_TEST_BLANK_KEY_{at}");
+        std::env::set_var(&env, blank);
+        for api in ["openai", "anthropic"] {
+            let extra = format!("model = \"m\"\napi = \"{api}\"\napi_key_env = \"{env}\"\n");
+            let stub = Stub::new(vec![]);
+            let err = build_error(&format!("blank{at}"), &stub.url, &extra).await;
+            assert!(err.contains("blank") && err.contains(&env), "{api}: {err}");
+        }
+        std::env::remove_var(&env);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_key_of_a_configured_section_is_named_with_the_section() {
+    for (extra, key) in [
+        // The address below stands in for the base_url; the case without one
+        // carries its own.
+        ("api = \"openai\"", "model"),
+        ("model = \"m\"\napi = \"openai\"", "base_url"),
+        ("model = \"m\"", "api"),
+        ("model = \"m\"\napi = \"grpc\"", "grpc"),
+    ] {
+        let stub = Stub::new(vec![]);
+        let address = if key == "base_url" {
+            String::new()
+        } else {
+            format!("base_url = \"{}\"\n", stub.url)
+        };
+        let src = format!("[provider]\nkind = \"claude\"\n[provider.acme]\n{address}{extra}\n");
+        let mut cfg: Config = toml::from_str(&src).unwrap();
+        cfg.apply_overrides(Some("acme"), None);
+        let err = match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+            Ok(_) => panic!("{extra}: this must not build"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("[provider.acme]"), "{extra}: {err}");
+        if key == "grpc" {
+            assert!(err.contains("grpc"), "{err}");
+        } else {
+            assert!(err.contains(key), "{extra}: {err}");
+        }
+    }
+}
+
+/// The error to build the section named, the way a run of the program does.
+async fn build_error(section_name: &str, url: &str, extra: &str) -> String {
+    let src = format!(
+        "[provider]\nkind = \"claude\"\n[provider.{section_name}]\nbase_url = \"{url}\"\n{extra}\n"
+    );
+    let mut cfg: Config = toml::from_str(&src).unwrap();
+    cfg.apply_overrides(Some(section_name), None);
+    match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+        Ok(_) => panic!("these sections build nothing"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A name the program knows keeps its provider; a section of the user's own
+/// beside it changes nothing about it.
+#[tokio::test]
+async fn a_known_kind_is_built_the_way_it_was_beside_a_configured_one() {
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let mut cfg: Config = toml::from_str(&format!(
+        "[provider]\nkind = \"codex\"\n[provider.codex]\nbase_url = \"{}/v1\"\n[provider.acme]\nmodel = \"m\"\napi = \"openai\"\nbase_url = \"http://example.invalid\"\n",
+        stub.url
+    ))
+    .unwrap();
+    let p = crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap();
+    assert_eq!(p.name(), "codex");
+    ask(&*p, &[user("go")]).await;
+    assert_eq!(stub.body(0)["model"], "gpt-4.1", "the default stays");
+}
+
+#[tokio::test]
+async fn a_section_without_api_keeps_its_load_and_builds_nothing() {
+    // A section the program knows nothing of, without `api`: it loads, it is
+    // kept, and it does nothing — the name still builds no provider, as it
+    // always was.
+    let mut cfg: Config = toml::from_str(
+        "[provider]\nkind = \"hintless\"\n[provider.hintless]\nmodel = \"m\"\nbase_url = \"http://x\"\n",
+    )
+    .unwrap();
+    assert!(cfg.provider.extras.contains_key("hintless"));
+    assert!(cfg.provider_entry("hintless").is_none());
+    let err = match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+        Ok(_) => panic!("this is no provider"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("unknown provider kind") && err.contains("hintless"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_is_reported_under_the_configured_name() {
+    // The openai wire prefixes the message with the name of the section.
+    let stub = Stub::new(vec![sse(&[
+        json!({"error": {"message": "overloaded"}}),
+        json!(DONE),
+    ])]);
+    let extra = "model = \"m\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+    let p = configured("acme", &stub.url, extra);
+    let events = ask(&*p, &[user("go")]).await;
+    assert_eq!(
+        errors(&events),
+        ["[provider.acme] error: overloaded"],
+        "{events:?}"
+    );
+    let mid = crate::ai::stream_mid_body(p.name(), p.model(), "boom");
+    assert!(mid.contains("provider acme,"), "{mid}");
+}
+
+/// Two providers of the user's own in one file: each asks at its own address
+/// with its own key, and nothing of the one reaches the other.
+#[tokio::test]
+async fn two_configured_providers_ask_their_own_address_with_their_own_key() {
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "wrong");
+    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY_TWO", "right");
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let extra =
+        "model = \"m-one\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY_TWO\"\n";
+    let p = configured("acme", &format!("{}/v1", stub.url), extra);
+    let events = ask(&*p, &[user("go")]).await;
+    assert_eq!(text(&events), "hi");
+    assert_eq!(stub.authorization(0), Some("bearer right".to_string()));
+    assert_eq!(stub.paths(), ["/v1/chat/completions"]);
+    std::env::remove_var("AGENT_CLI_WIRE_TEST_KEY_TWO");
+}
+
+#[tokio::test]
+async fn probe_build_blank_section() {
+    let src = "[provider]\nkind = \"claude\"\n[provider.acme]\nbase_url = \"http://x\"\nmodel = \"m\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_PROBE_BLANK_WIRE\"\n";
+    std::env::set_var("AGENT_CLI_PROBE_BLANK_WIRE", "  \t ");
+    let mut cfg: Config = toml::from_str(src).unwrap();
+    cfg.apply_overrides(Some("acme"), None);
+    match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+        Ok(_) => println!("BUILT (blank accepted)"),
+        Err(e) => println!("ERR: {e}"),
+    }
+    std::env::remove_var("AGENT_CLI_PROBE_BLANK_WIRE");
 }

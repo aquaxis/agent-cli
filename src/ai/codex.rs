@@ -9,7 +9,7 @@ use crate::ai::tool_bridge::to_openai_tools;
 use crate::ai::{
     Capabilities, EventStream, Message, Provider, ProviderContext, ProviderError, ToolSpec,
 };
-use crate::config::{api_key_from_env, Config, ConfigSource};
+use crate::config::{api_key_from_env, Config, ConfigSource, ProviderEntry};
 use crate::error::{AppError, Result};
 
 pub struct CodexProvider {
@@ -29,8 +29,10 @@ pub struct CodexProvider {
     /// `"codex"` and the kinds with a section of their own (`"strata"`,
     /// `"maya"`, `"coralbricks"`), and the provider reports which one the
     /// user actually configured, so banner rows, registry entries and
-    /// diagnostics name it truthfully.
-    kind_label: &'static str,
+    /// diagnostics name it truthfully. A provider configured in a section
+    /// of the user's own reports the section's name, which is known to this
+    /// process only as a name, hence the `String`.
+    kind_label: String,
 }
 
 impl CodexProvider {
@@ -40,20 +42,39 @@ impl CodexProvider {
         let (kind_label, entry) = match cfg.codex_wire_entry(&cfg.provider.kind) {
             Some(own) => own,
             None => (
-                "codex",
+                "codex".to_string(),
                 cfg.provider
                     .codex
                     .clone()
                     .ok_or_else(|| AppError::provider("codex", "[provider.codex] missing"))?,
             ),
         };
+        Self::from_parts_with_source(kind_label, entry, source)
+    }
+
+    /// Build the provider from a whole section under a name. This is the one
+    /// constructor with the rule of the wire; `from_config` only decides which
+    /// section and which name the selected kind answers for. A configured
+    /// provider of the user's own arrives here with its section and the name it
+    /// goes by.
+    pub fn from_parts(label: String, entry: ProviderEntry) -> Result<Self> {
+        Self::from_parts_with_source(label, entry, &ConfigSource::default())
+    }
+
+    /// [`CodexProvider::from_parts`] with the configuration file named in
+    /// the diagnostics.
+    pub(crate) fn from_parts_with_source(
+        label: String,
+        entry: ProviderEntry,
+        source: &ConfigSource,
+    ) -> Result<Self> {
         // Keyless when there is NO `api_key_env`, neither written nor a default
         // of the kind: no header is sent. A configured variable that is unset
         // or blank is the missing-key construction error.
         let api_key = match &entry.api_key_env {
             None => None,
-            Some(env) => Some(api_key_from_env(kind_label, env).ok_or_else(|| {
-                ProviderError::new(kind_label)
+            Some(env) => Some(api_key_from_env(&label, env).ok_or_else(|| {
+                ProviderError::new(label.clone())
                     .with_body(format!("env var {env} not set"))
                     .with_context(&ProviderContext::new(source, Some(env.clone()), None))
                     .into_app_error()
@@ -77,15 +98,15 @@ impl CodexProvider {
             temperature: entry.temperature,
             client,
             context,
-            kind_label,
+            kind_label: label,
         })
     }
 }
 
 #[async_trait]
 impl Provider for CodexProvider {
-    fn name(&self) -> &'static str {
-        self.kind_label
+    fn name(&self) -> &str {
+        &self.kind_label
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -135,16 +156,17 @@ impl Provider for CodexProvider {
         } else {
             request
         };
+        let label = self.kind_label.as_str();
         let resp = ensure_success!(
             request.json(&body).send().await?,
             "agent_cli::ai::codex",
-            self.kind_label,
+            label,
             &self.context
         )?;
-        let mut state = OpenAiParseState::new(self.kind_label);
+        let mut state = OpenAiParseState::new(self.kind_label.clone());
         Ok(sse_events(
             resp.bytes_stream(),
-            self.kind_label,
+            &self.kind_label,
             &self.model,
             move |frame| match frame {
                 Some(frame) => handle_codex_frame(frame, &mut state),

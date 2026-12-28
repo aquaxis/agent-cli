@@ -10,7 +10,7 @@ use crate::ai::{
     ended_early, tool_use, Capabilities, EventStream, Message, Provider, ProviderContext,
     ProviderError, ProviderEvent, ToolSpec,
 };
-use crate::config::{Config, ConfigSource};
+use crate::config::{api_key_from_env, Config, ConfigSource, ProviderEntry};
 use crate::error::{AppError, Result};
 
 mod tool_loop;
@@ -32,6 +32,10 @@ pub struct ClaudeProvider {
     pub context: ProviderContext,
     /// The answers of the running tool loop, with their thinking.
     tool_loop: ToolLoop,
+    /// The configured kind this provider serves. `"claude"` with its section, a
+    /// provider configured in a section of the user's own with its name, which
+    /// is known to this process only as a name, hence the `String`.
+    kind_label: String,
 }
 
 impl ClaudeProvider {
@@ -41,15 +45,33 @@ impl ClaudeProvider {
             .claude
             .as_ref()
             .ok_or_else(|| AppError::provider("claude", "[provider.claude] missing"))?;
+        Self::from_parts_with_source("claude".to_string(), entry.clone(), source)
+    }
+
+    /// Build the provider from a whole section under a name. This is the one
+    /// constructor with the rule of the wire; `from_config` only decides which
+    /// section and which name the selected kind answers for. A configured
+    /// provider of the user's own arrives here with its section and the name it
+    /// goes by.
+    pub fn from_parts(label: String, entry: ProviderEntry) -> Result<Self> {
+        Self::from_parts_with_source(label, entry, &ConfigSource::default())
+    }
+
+    /// [`ClaudeProvider::from_parts`] with the configuration file named in the
+    /// diagnostics.
+    pub(crate) fn from_parts_with_source(
+        label: String,
+        entry: ProviderEntry,
+        source: &ConfigSource,
+    ) -> Result<Self> {
         let key_env = entry
             .api_key_env
             .clone()
             .unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string());
-        let api_key_raw = std::env::var(&key_env);
-        let context =
-            ProviderContext::new(source, Some(key_env.clone()), api_key_raw.as_deref().ok());
-        let api_key = api_key_raw.map_err(|_| {
-            ProviderError::new("claude")
+        let api_key_raw = api_key_from_env(&label, &key_env);
+        let context = ProviderContext::new(source, Some(key_env.clone()), api_key_raw.as_deref());
+        let api_key = api_key_raw.ok_or_else(|| {
+            ProviderError::new(label.to_string())
                 .with_body(format!("env var {key_env} not set"))
                 .with_context(&context)
                 .into_app_error()
@@ -75,13 +97,13 @@ impl ClaudeProvider {
         let request = thinking.then(|| thinking_request(&model, max_tokens));
         if request == Some(None) {
             tracing::warn!(
-                "[provider.claude] thinking: {model} is asked without thinking; it needs a \
+                "[provider.{label}] thinking: {model} is asked without thinking; it needs a \
                  model that can think and max_tokens above {THINKING_BUDGET}"
             );
         }
         if !thinking && thinks_by_default(&model) && thinking_off(&model).is_none() {
             tracing::warn!(
-                "[provider.claude] thinking: {model} may think although thinking = false; \
+                "[provider.{label}] thinking: {model} may think although thinking = false; \
                  no way to switch it off is known for this model"
             );
         }
@@ -91,7 +113,7 @@ impl ClaudeProvider {
             .filter(|_| takes_temperature(&model, thinks));
         if let Some(t) = entry.temperature.filter(|_| temperature.is_none()) {
             tracing::warn!(
-                "[provider.claude] temperature: {t} is not sent; {model} {}",
+                "[provider.{label}] temperature: {t} is not sent; {model} {}",
                 if takes_temperature(&model, false) {
                     "takes one only with thinking = false"
                 } else {
@@ -110,6 +132,7 @@ impl ClaudeProvider {
             client,
             context,
             tool_loop: ToolLoop::default(),
+            kind_label: label,
         })
     }
 }
@@ -318,8 +341,8 @@ fn set_cache_control_on_message(msg: &mut Value) {
 
 #[async_trait]
 impl Provider for ClaudeProvider {
-    fn name(&self) -> &'static str {
-        "claude"
+    fn name(&self) -> &str {
+        &self.kind_label
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -386,11 +409,12 @@ impl Provider for ClaudeProvider {
             .json(&body)
             .send()
             .await?;
-        let resp = ensure_success!(resp, "agent_cli::ai::claude", "claude", &self.context)?;
-        let mut state = ClaudeParseState::new("claude", self.max_tokens, Some(keeper));
+        let label = self.kind_label.as_str();
+        let resp = ensure_success!(resp, "agent_cli::ai::claude", label, &self.context)?;
+        let mut state = ClaudeParseState::new(label, self.max_tokens, Some(keeper));
         Ok(sse_events(
             resp.bytes_stream(),
-            "claude",
+            label,
             &self.model,
             move |frame| match frame {
                 Some(frame) => handle_frame(frame, &mut state),
@@ -412,7 +436,9 @@ struct PartialCall {
 #[derive(Default)]
 pub(crate) struct ClaudeParseState {
     /// The kind whose table holds the limit, and the limit, for the notice.
-    kind: &'static str,
+    /// A provider configured in a section of the user's own arrives here under
+    /// the name of its section, which is a name only, hence the `String`.
+    kind: String,
     max_tokens: u32,
     /// The call of the open block, or a closed one without usable input: the
     /// next frame tells whether the output limit cut it off.
@@ -427,9 +453,9 @@ pub(crate) struct ClaudeParseState {
 }
 
 impl ClaudeParseState {
-    pub(crate) fn new(kind: &'static str, max_tokens: u32, keeper: Option<Keeper>) -> Self {
+    pub(crate) fn new(kind: impl Into<String>, max_tokens: u32, keeper: Option<Keeper>) -> Self {
         Self {
-            kind,
+            kind: kind.into(),
             max_tokens,
             keeper,
             ..Default::default()
@@ -493,7 +519,7 @@ impl ClaudeParseState {
                 .map(|b| b["name"].as_str().unwrap_or(""))
                 .collect();
             if !calls.is_empty() {
-                events.push(ended_early(self.kind, &calls));
+                events.push(ended_early(&self.kind, &calls));
             }
         }
         FrameOutcome {

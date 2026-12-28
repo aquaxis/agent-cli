@@ -37,6 +37,7 @@ pub mod claude_code;
 pub(crate) mod cli_child;
 pub mod codex;
 pub mod codex_code;
+pub mod configured;
 mod hosted;
 pub mod llamacpp;
 pub mod ollama;
@@ -201,8 +202,10 @@ pub type EventStream<'a> = Pin<Box<dyn Stream<Item = ProviderEvent> + Send + 'a>
 /// drive dialog and tool calls without knowing backend-specific representations.
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// Backend identifier. `"claude"` / `"codex"` / `"ollama"` / `"opencode"` / `"llama.cpp"`.
-    fn name(&self) -> &'static str;
+    /// Backend identifier. `"claude"` / `"codex"` / `"ollama"` / `"opencode"` /
+    /// `"llama.cpp"`, or the name of a section below `[provider]` for a
+    /// provider configured there.
+    fn name(&self) -> &str;
     /// Capabilities provided by this backend.
     fn capabilities(&self) -> Capabilities;
     /// Currently used model name.
@@ -234,6 +237,11 @@ pub fn build(cfg: &mut Config, source: &ConfigSource) -> Result<Box<dyn Provider
     cfg.apply_opencode_go_defaults();
     cfg.apply_codex_wire_defaults();
     let kind = cfg.provider.kind.as_str();
+    // A provider of the user's own is asked first: only its section decides.
+    // The kinds of the table keep the construction they have always had.
+    if let Some(crate::config::ResolvedKind::Configured(provider)) = cfg.resolve_kind(kind) {
+        return configured::build(&provider);
+    }
     match kind {
         "claude" => Ok(Box::new(claude::ClaudeProvider::from_config(cfg, source)?)),
         "claude-cli" => Ok(Box::new(claude_code::ClaudeCodeProvider::from_config(
@@ -252,7 +260,15 @@ pub fn build(cfg: &mut Config, source: &ConfigSource) -> Result<Box<dyn Provider
         "llama.cpp" => Ok(Box::new(llamacpp::LlamaCppProvider::from_config(
             cfg, source,
         )?)),
-        other => Err(AppError::provider(other, "unknown provider kind")),
+        // No kind of the table answers for the name, so this is the name of a
+        // section to act on, or today's error, which names the missing section.
+        other => match cfg.try_resolve_kind(other)? {
+            crate::config::ResolvedKind::Configured(provider) => configured::build(&provider),
+            crate::config::ResolvedKind::Known(_) => Err(AppError::provider(
+                other,
+                format!("unknown provider kind: {other}"),
+            )),
+        },
     }
 }
 
@@ -823,7 +839,7 @@ pub mod testing {
 
     #[async_trait]
     impl Provider for MockProvider {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "mock"
         }
 

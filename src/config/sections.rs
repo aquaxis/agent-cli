@@ -34,7 +34,7 @@ pub struct PermissionsConfig {
     pub default_mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProviderRoot {
     pub kind: String,
     #[serde(default)]
@@ -59,6 +59,126 @@ pub struct ProviderRoot {
     pub llamacpp: Option<ProviderEntry>,
     #[serde(flatten)]
     pub extras: BTreeMap<String, toml::Value>,
+    /// The sections below `[provider]` that the program holds no field for and
+    /// that name their wire in the key `api`: the providers of the user's own.
+    /// Filled in as the configuration is read (see [`ProviderRoot::deserialize`]);
+    /// not written out again, so what a file loads as stays what it was written
+    /// as. [`super::Config::resolve_kind`] is the only reader.
+    #[serde(skip_serializing)]
+    pub configured: BTreeMap<String, ConfiguredSection>,
+}
+
+/// A section below `[provider]` the program holds no field for, as the
+/// configuration tells it: either read as a [`ProviderEntry`] — the keys the
+/// program knows, the rest of the section ignored — or, when a key in it has
+/// the wrong type, the error that says so.
+#[derive(Debug, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the read section is the usual case"
+)]
+pub enum ConfiguredSection {
+    /// The section as the program knows its keys.
+    Read(ProviderEntry),
+    /// A key of the wrong type; the section has no effect. Read at build time,
+    /// the error is told instead of a provider.
+    Misread(String),
+}
+
+impl ConfiguredSection {
+    /// The section, when it could be read.
+    pub(super) fn entry(&self) -> Option<&ProviderEntry> {
+        match self {
+            Self::Read(entry) => Some(entry),
+            Self::Misread(_) => None,
+        }
+    }
+
+    /// The section, when it could be read.
+    pub(super) fn entry_mut(&mut self) -> Option<&mut ProviderEntry> {
+        match self {
+            Self::Read(entry) => Some(entry),
+            Self::Misread(_) => None,
+        }
+    }
+}
+
+/// The sections below `[provider]` that name their wire in the key `api`.
+///
+/// Only those are taken: a section without `api` is none of the program's
+/// business and stays where it is, in `extras`, with no effect. A section that
+/// does name it is read as a [`ProviderEntry`]; a key of the wrong type makes
+/// it `Misread` with the error, rather than a load that fails — a configuration
+/// of many providers keeps loading when one of them is broken, and the fault is
+/// told when the broken one is asked for.
+pub(super) fn configured_sections(
+    extras: &BTreeMap<String, toml::Value>,
+) -> BTreeMap<String, ConfiguredSection> {
+    extras
+        .iter()
+        .filter_map(|(name, value)| {
+            value.as_table()?.get("api")?;
+            let entry = value.clone().try_into();
+            Some((
+                name.clone(),
+                match entry {
+                    Ok(entry) => ConfiguredSection::Read(entry),
+                    Err(e) => ConfiguredSection::Misread(e.to_string()),
+                },
+            ))
+        })
+        .collect()
+}
+
+impl<'de> Deserialize<'de> for ProviderRoot {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// The keys of `[provider]` as they stand in the file.
+        #[derive(serde::Deserialize)]
+        struct Fields {
+            kind: String,
+            #[serde(default)]
+            claude: Option<ProviderEntry>,
+            #[serde(default, rename = "claude-cli")]
+            claude_code: Option<ProviderEntry>,
+            #[serde(default)]
+            codex: Option<ProviderEntry>,
+            #[serde(default, rename = "codex-cli")]
+            codex_code: Option<ProviderEntry>,
+            #[serde(default)]
+            strata: Option<ProviderEntry>,
+            #[serde(default)]
+            maya: Option<ProviderEntry>,
+            #[serde(default)]
+            coralbricks: Option<ProviderEntry>,
+            #[serde(default)]
+            ollama: Option<ProviderEntry>,
+            #[serde(default)]
+            opencode: Option<ProviderEntry>,
+            #[serde(default, rename = "llama.cpp")]
+            llamacpp: Option<ProviderEntry>,
+            #[serde(flatten)]
+            extras: BTreeMap<String, toml::Value>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Ok(Self {
+            kind: fields.kind,
+            claude: fields.claude,
+            claude_code: fields.claude_code,
+            codex: fields.codex,
+            codex_code: fields.codex_code,
+            strata: fields.strata,
+            maya: fields.maya,
+            coralbricks: fields.coralbricks,
+            ollama: fields.ollama,
+            opencode: fields.opencode,
+            llamacpp: fields.llamacpp,
+            extras: fields.extras.clone(),
+            configured: configured_sections(&fields.extras),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

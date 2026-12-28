@@ -544,7 +544,7 @@ impl CodexCodeProvider {
 
 #[async_trait]
 impl Provider for CodexCodeProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "codex-cli"
     }
 

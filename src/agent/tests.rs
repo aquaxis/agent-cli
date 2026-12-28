@@ -492,7 +492,7 @@ impl StepProvider {
 
 #[async_trait::async_trait]
 impl Provider for StepProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "steps"
     }
     fn capabilities(&self) -> crate::ai::Capabilities {
