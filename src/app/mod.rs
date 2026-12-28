@@ -35,6 +35,7 @@ mod indicator;
 mod input_loop;
 mod keys;
 mod line_loop;
+mod logo;
 mod output;
 mod overlay;
 mod paint;
