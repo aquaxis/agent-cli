@@ -247,7 +247,6 @@ pub enum ResolvedKind {
     /// [`crate::config::ProviderRoot`]. Whoever acts on the name asks
     /// [`ai::SUPPORTED`] and the table of `ai::build`, so the name travels as
     /// documentation of the word it carries.
-    #[expect(dead_code, reason = "the name is read by whoever matches on the kind")]
     Known(&'static str),
     /// A provider of the user's own, described by its section alone.
     Configured(ConfiguredProvider),

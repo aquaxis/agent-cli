@@ -20,61 +20,112 @@ pub async fn providers(cfg: &Config) -> Result<()> {
     println!("Active provider: {}", cfg.provider.kind);
     println!();
     println!("Supported backends:");
-    for kind in ai::SUPPORTED {
-        let entry = cfg.provider_entry(kind);
-        let model = entry
-            .and_then(|e| e.model.clone())
-            .unwrap_or_else(|| "-".into());
-        let key_status = match (*kind, entry) {
-            ("claude" | "codex" | "strata" | "maya", Some(e)) => match &e.api_key_env {
-                Some(env) => env_status(kind, env),
-                None => "no api_key_env configured (keyless)".into(),
-            },
-            // Needs a key and has a default for the name of the variable.
-            ("coralbricks", _) => cfg
-                .codex_wire_entry(kind)
-                .and_then(|(_, e)| e.api_key_env)
-                .map_or_else(|| "no config".into(), |env| env_status(kind, &env)),
-            ("ollama", Some(_)) | ("llama.cpp", Some(_)) => "local server".into(),
-            // A key selects the cloud. `opencode-go` is always there and
-            // has a default for the name of the variable.
-            ("opencode", Some(_)) | ("opencode-go", Some(_)) => {
-                let mut cfg = cfg.clone();
-                cfg.provider.kind = kind.to_string();
-                cfg.apply_opencode_go_defaults();
-                match cfg.provider.opencode.and_then(|e| e.api_key_env) {
-                    Some(env) => env_status(kind, &env),
-                    None => "local server".into(),
-                }
-            }
-            // No API key of its own: it runs the Claude Code CLI, which brings
-            // its own authentication. What matters is whether the binary exists.
-            ("claude-cli", entry) => {
-                let raw = entry
-                    .and_then(|e| e.bin.clone())
-                    .unwrap_or_else(|| "claude".into());
-                match ai::claude_code::resolve_bin(&raw) {
-                    Ok(path) => format!("bin {}", path.display()),
-                    Err(_) => format!("bin {raw}: NOT found"),
-                }
-            }
-            // Same shape as claude-cli: no api_key_env — the provider runs
-            // the codex CLI, which carries its own authentication. What
-            // matters is whether the binary exists.
-            ("codex-cli", entry) => {
-                let raw = entry
-                    .and_then(|e| e.bin.clone())
-                    .unwrap_or_else(|| "codex".into());
-                match ai::codex_code::resolve_bin(&raw) {
-                    Ok(path) => format!("bin {}", path.display()),
-                    Err(_) => format!("bin {raw}: NOT found"),
-                }
-            }
-            (_, _) => "no config".into(),
-        };
-        println!("  - {kind:<12} model={model:<20} {key_status}");
+    for line in provider_rows(cfg) {
+        println!("{line}");
+    }
+    let sections = cfg.provider.configured.len();
+    match sections {
+        0 => {}
+        1 => println!("  (the one above is a [provider.<name>] section of the configuration file)"),
+        n => println!("  (the {n} above are [provider.<name>] sections of the configuration file)"),
     }
     Ok(())
+}
+
+/// The rows of `agent-cli providers`: one per backend, the built-in kinds
+/// first (in the order of [`ai::SUPPORTED`]), then the providers a
+/// `[provider.<name>]` section of the configuration file describes, in name
+/// order. Pure, so the shape is pinned by tests.
+fn provider_rows(cfg: &Config) -> Vec<String> {
+    let mut rows: Vec<String> = ai::SUPPORTED
+        .iter()
+        .map(|kind| provider_row(kind.to_string(), cfg))
+        .collect();
+
+    // A provider of the user's own: the section is all it has. A section the
+    // load could not read is listed as well — with the fault as its status —
+    // so the file's own shape is what `providers` reports.
+    for (name, section) in &cfg.provider.configured {
+        let (model, key_status) = match section {
+            config::ConfiguredSection::Read(entry) => {
+                let model = entry.model.clone().unwrap_or_else(|| "-".into());
+                let status = configured_key_status(name, entry, cfg);
+                (model, status)
+            }
+            config::ConfiguredSection::Misread(error) => ("-".into(), error.clone()),
+        };
+        rows.push(format!("  - {name:<12} model={model:<20} {key_status}"));
+    }
+    rows
+}
+
+/// The key status of a configured provider, in the words of the task: with an
+/// `api_key_env` the variable is asked as it is for the other kinds, without
+/// one the need for a key follows the wire the section names.
+fn configured_key_status(_name: &str, entry: &config::ProviderEntry, cfg: &Config) -> String {
+    match &entry.api_key_env {
+        Some(env) => env_status(cfg.provider.kind.as_str(), env),
+        None => match entry.api.as_deref() {
+            Some("anthropic") => "needs api_key_env (anthropic wire)".into(),
+            _ => "no api_key_env configured (keyless)".into(),
+        },
+    }
+}
+
+/// The row of `kind`, in the shape every backend is listed in.
+fn provider_row(kind: String, cfg: &Config) -> String {
+    let entry = cfg.provider_entry(kind.as_str());
+    let model = entry
+        .and_then(|e| e.model.clone())
+        .unwrap_or_else(|| "-".into());
+    let key_status = match (kind.as_str(), entry) {
+        ("claude" | "codex" | "strata" | "maya", Some(e)) => match &e.api_key_env {
+            Some(env) => env_status(kind.as_str(), env),
+            None => "no api_key_env configured (keyless)".into(),
+        },
+        // Needs a key and has a default for the name of the variable.
+        ("coralbricks", _) => cfg
+            .codex_wire_entry(kind.as_str())
+            .and_then(|(_, e)| e.api_key_env)
+            .map_or_else(|| "no config".into(), |env| env_status(kind.as_str(), &env)),
+        ("ollama", Some(_)) | ("llama.cpp", Some(_)) => "local server".into(),
+        // A key selects the cloud. `opencode-go` is always there and
+        // has a default for the name of the variable.
+        ("opencode", Some(_)) | ("opencode-go", Some(_)) => {
+            let mut cfg = cfg.clone();
+            cfg.provider.kind = kind.to_string();
+            cfg.apply_opencode_go_defaults();
+            match cfg.provider.opencode.and_then(|e| e.api_key_env) {
+                Some(env) => env_status(kind.as_str(), &env),
+                None => "local server".into(),
+            }
+        }
+        // No API key of its own: it runs the Claude Code CLI, which brings
+        // its own authentication. What matters is whether the binary exists.
+        ("claude-cli", entry) => {
+            let raw = entry
+                .and_then(|e| e.bin.clone())
+                .unwrap_or_else(|| "claude".into());
+            match ai::claude_code::resolve_bin(&raw) {
+                Ok(path) => format!("bin {}", path.display()),
+                Err(_) => format!("bin {raw}: NOT found"),
+            }
+        }
+        // Same shape as claude-cli: no api_key_env — the provider runs
+        // the codex CLI, which carries its own authentication. What
+        // matters is whether the binary exists.
+        ("codex-cli", entry) => {
+            let raw = entry
+                .and_then(|e| e.bin.clone())
+                .unwrap_or_else(|| "codex".into());
+            match ai::codex_code::resolve_bin(&raw) {
+                Ok(path) => format!("bin {}", path.display()),
+                Err(_) => format!("bin {raw}: NOT found"),
+            }
+        }
+        (_, _) => "no config".into(),
+    };
+    format!("  - {kind:<12} model={model:<20} {key_status}")
 }
 
 fn env_status(kind: &str, env: &str) -> String {

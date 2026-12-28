@@ -1792,8 +1792,15 @@ fn check_example(text: &str) -> std::result::Result<Config, String> {
     let loaded = toml::Value::try_from(&cfg).unwrap();
     let mut ignored = Vec::new();
     lost(&written, Some(&loaded), "", &mut ignored);
-    // An unknown [provider.x] is kept, but nothing reads it.
+    // An unknown [provider.x] is kept, but nothing reads it — with one
+    // exception: a section that names its wire in `api` is a provider of the
+    // user's own, and whoever asked for its name reads it from `configured`.
     ignored.extend(cfg.provider.extras.keys().map(|k| format!(".provider.{k}")));
+    ignored.retain(|k| {
+        !cfg.provider
+            .configured
+            .contains_key(k.trim_start_matches(".provider."))
+    });
     if !ignored.is_empty() {
         return Err(format!("ignored: {}", ignored.join(", ")));
     }
@@ -2200,4 +2207,64 @@ fn the_generated_config_says_what_is_true() {
         assert!(!DEFAULT_CONFIG.contains(stale), "{stale}");
     }
     assert!(DEFAULT_CONFIG.contains("`agent` for stop_agent"));
+}
+
+/// The block the generated file and the example hold switched off, as the
+/// example describes the provider of the user's own: switched on, it loads as
+/// one and answers for its name.
+#[test]
+fn each_file_shows_a_provider_of_the_users_own_switched_off() {
+    for (name, text) in [
+        ("the generated file", DEFAULT_CONFIG),
+        ("the example", EXAMPLE),
+    ] {
+        // The example writes `#key = value`; the generated file writes the
+        // block in the columns of its own keys, one blank into the comment.
+        let marked = |pad: char| format!("#base_url{pad}   = \"https://opencode.ai/zen/go/v1\"");
+        let n = text.matches(&marked(' ')[..]).count() + text.matches(&marked('#')[..]).count();
+        assert_eq!(n, 1, "{name} holds the block once");
+        let blocks = example_blocks(text);
+        let block = blocks
+            .iter()
+            .find(|b| b.header == "[provider.example]")
+            .unwrap_or_else(|| panic!("{name} has no example block"));
+        let cfg =
+            check_example(&switch_on(text, &[block])).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let configured = match cfg.resolve_kind("example") {
+            Some(ResolvedKind::Configured(configured)) => configured,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(configured.name, "example");
+        assert_eq!(configured.model, "some-model");
+        assert_eq!(configured.base_url, "https://opencode.ai/zen/go/v1");
+        assert_eq!(configured.wire, Wire::OpenAi, "{name}");
+        assert_eq!(configured.api_key_env.as_deref(), Some("EXAMPLE_API_KEY"));
+    }
+}
+
+#[test]
+fn each_file_loads_as_shipped_with_claude_cli_selected() {
+    for (name, text) in [
+        ("the generated file", DEFAULT_CONFIG),
+        ("the example", EXAMPLE),
+    ] {
+        let cfg = check_example(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(cfg.provider.kind, "claude-cli", "{name}");
+        assert!(matches!(
+            cfg.resolve_kind("claude-cli"),
+            Some(ResolvedKind::Known("claude-cli"))
+        ));
+        // The block of the provider of the user's own is off, so the name
+        // answers for nothing: no section, no provider, and the error that
+        // says today what a section of one's own would be.
+        assert!(cfg.resolve_kind("example").is_none(), "{name}");
+        assert!(cfg.provider_entry("example").is_none(), "{name}");
+        let err = cfg
+            .try_resolve_kind("example")
+            .expect_err("the block is off");
+        assert!(
+            err.to_string().contains("unknown provider kind"),
+            "{name}: {err}"
+        );
+    }
 }

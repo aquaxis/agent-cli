@@ -1,4 +1,5 @@
 use super::doctor::clipboard_report;
+use super::doctor::{provider_kind_verdict, Verdict};
 use super::launch::{start_sub_agent_with, startable};
 use super::peers::{aggregate_groups, ask_and_receive};
 use super::*;
@@ -381,4 +382,212 @@ registry_dir = {:?}
         result.unwrap_err().to_string().contains("not found"),
         "error should mention peer not found"
     );
+}
+
+// ── the rows of `agent-cli providers` ─────────────────────────────────────
+
+/// A configuration of `text` below `[provider]`, as a file would load it.
+fn providers_cfg(text: &str) -> Config {
+    toml::from_str(&format!("[provider]\nkind = \"claude\"\n{text}")).unwrap()
+}
+
+/// The rows of `providers` that the name is named in, without the leading
+/// `  - name` column: what the columns after it say, from `model=` on.
+fn row_for(cfg: &Config, name: &str) -> String {
+    let rows = provider_rows(cfg);
+    let row = rows
+        .iter()
+        .find(|row| row[4..].split_whitespace().next() == Some(name))
+        .unwrap_or_else(|| panic!("no row for {name}: {rows:?}"));
+    let at = row
+        .find("model=")
+        .unwrap_or_else(|| panic!("no model column: {row}"));
+    row[at..].to_string()
+}
+
+#[test]
+fn the_rows_of_the_known_kinds_keep_their_shape() {
+    // Empty of a configuration: the built-in kinds alone, in the order of
+    // `ai::SUPPORTED`, each in the column shape it has always had.
+    let cfg = providers_cfg("");
+    let rows = provider_rows(&cfg);
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row[4..].split_whitespace().next().unwrap())
+        .collect();
+    let kinds: Vec<&str> = ai::SUPPORTED.to_vec();
+    assert_eq!(names, kinds, "the listed kinds, in the order of SUPPORTED");
+    // Two faces of the shape, chosen so the branch decides: one kind whose
+    // section is absent, one that answers without a section at all.
+    assert_eq!(
+        row_for(&cfg, "codex"),
+        "model=-                    no config"
+    );
+    assert_eq!(
+        row_for(&cfg, "ollama"),
+        "model=-                    no config"
+    );
+
+    // A section that is read: its model is shown, its key status names the
+    // variable.
+    let cfg =
+        providers_cfg("[provider.codex]\nmodel = \"my-gpt\"\napi_key_env = \"CODEX_KEY_ENV\"\n");
+    assert_eq!(
+        row_for(&cfg, "codex"),
+        "model=my-gpt               env CODEX_KEY_ENV: NOT set"
+    );
+}
+
+#[test]
+fn the_rows_of_the_configured_sections_follow_the_known_kinds() {
+    let cfg = providers_cfg(
+        "[provider.acme]\nmodel = \"some-model\"\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\n\n[provider.zed]\nmodel = \"m2\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\n",
+    );
+    let rows = provider_rows(&cfg);
+    // In name order, after the built-ins, in the same column shape.
+    let configured: Vec<String> = rows
+        .iter()
+        .skip(ai::SUPPORTED.len())
+        .map(|row| row[4..].split_whitespace().next().unwrap().to_string())
+        .collect();
+    assert_eq!(configured, ["acme", "zed"], "each section, in name order");
+    assert_eq!(
+        row_for(&cfg, "acme"),
+        "model=some-model           no api_key_env configured (keyless)"
+    );
+    assert_eq!(
+        row_for(&cfg, "zed"),
+        "model=m2                   needs api_key_env (anthropic wire)"
+    );
+}
+
+#[test]
+fn a_configured_section_with_a_variable_names_its_state() {
+    const VAR: &str = "AGENT_CLI_PROVIDERS_ROW_KEY";
+    std::env::remove_var(VAR);
+    // A configured provider's variable is asked the way `api_key_from_env`
+    // asks every kind: whether the value is taken as it is is decided for the
+    // kind the configuration selects, and `claude` — the kind these rows are
+    // asked under — takes it as it is. The unset `VAR` is a not-set status.
+    let cfg = providers_cfg(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_PROVIDERS_ROW_KEY\"\n",
+    );
+    assert_eq!(
+        row_for(&cfg, "acme"),
+        "model=m                    env AGENT_CLI_PROVIDERS_ROW_KEY: NOT set"
+    );
+    std::env::set_var(VAR, "acme-key");
+    assert_eq!(
+        row_for(&cfg, "acme"),
+        "model=m                    env AGENT_CLI_PROVIDERS_ROW_KEY: set"
+    );
+    // The blank-counts-as-unset rule of the codex wire reaches the rows too,
+    // for the kind it belongs to.
+    std::env::set_var(VAR, "  ");
+    let cfg = providers_cfg(
+        "[provider.codex]\nmodel = \"m\"\napi_key_env = \"AGENT_CLI_PROVIDERS_ROW_KEY\"\n",
+    );
+    assert_eq!(
+        row_for(&cfg, "codex"),
+        "model=m                    env AGENT_CLI_PROVIDERS_ROW_KEY: NOT set"
+    );
+    std::env::remove_var(VAR);
+}
+
+#[test]
+fn a_misread_section_prints_its_error_as_the_status() {
+    // The key of the wrong type is told in the status column, under the name
+    // of the section, and the row is listed all the same.
+    let cfg = providers_cfg(
+        "[provider.acme]\nmodel = 3\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\n",
+    );
+    let rows = provider_rows(&cfg);
+    let row = rows
+        .iter()
+        .find(|row| row[4..].split_whitespace().next() == Some("acme"))
+        .unwrap_or_else(|| panic!("no row for acme: {rows:?}"));
+    assert!(
+        row.contains(" model=- "),
+        "a broken section shows no model: {row}"
+    );
+    // The whole error of the load is the status: it names the key that is of
+    // the wrong type, which is what the file's reader has to be told.
+    assert!(row.contains("3"), "{row}");
+    assert!(row.contains("string"), "{row}");
+    assert!(row.contains("model"), "{row}");
+    // The rows of the known kinds are not touched by a broken section.
+    assert_eq!(
+        row_for(&providers_cfg(""), "ollama"),
+        "model=-                    no config"
+    );
+}
+
+// ── the kind check of `agent-cli doctor` ──────────────────────────────────
+
+/// What the kind check says about `kind`, selected the way `--provider`
+/// selects it, and whether the check rates the run well.
+fn kind_check(text: &str, kind: &str) -> (bool, String) {
+    let mut cfg = providers_cfg(text);
+    cfg.apply_overrides(Some(kind), None);
+    match provider_kind_verdict(&cfg, kind) {
+        Verdict::Ok => (true, String::new()),
+        Verdict::Unknown(message) => (false, message),
+    }
+}
+
+#[test]
+fn the_kind_check_answers_ok_for_the_known_kinds_and_a_configured_one() {
+    // Every kind of the table answers, as it always has.
+    for kind in ai::SUPPORTED {
+        assert!(kind_check("", kind).0, "{kind}");
+    }
+    // A provider of the user's own answers as well: the section alone decides.
+    let section = "[provider.acme]\nmodel = \"some-model\"\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\n";
+    assert!(kind_check(section, "acme").0);
+    assert!(kind_check(section, "acme").0, "asked a second time");
+}
+
+#[test]
+fn the_kind_check_keeps_unknown_and_names_the_missing_section() {
+    let (ok, message) = kind_check("", "zz");
+    assert!(!ok);
+    assert!(
+        message.contains("unknown provider kind") && message.contains("[provider.zz]"),
+        "{message}"
+    );
+    // A section without `api` is none of the program's business: the name
+    // stays unknown, and the message says what a section of one's own needs.
+    let (ok, message) = kind_check("[provider.hintless]\nmodel = \"m\"\n", "hintless");
+    assert!(!ok);
+    assert!(
+        message.contains("unknown provider kind") && message.contains("[provider.hintless]"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_kind_check_tells_a_broken_section_by_its_error() {
+    // The key of the wrong type: the section is listed as a provider in the
+    // file, so the error of the section is what the check reports, not
+    // "unknown".
+    let (ok, message) = kind_check(
+        "[provider.acme]\nmodel = 3\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\n",
+        "acme",
+    );
+    assert!(!ok);
+    assert!(message.contains("acme"), "{message}");
+    // A section that was read but misses a key: the same.
+    let (ok, message) = kind_check("[provider.acme]\napi = \"openai\"\n", "acme");
+    assert!(!ok);
+    assert!(
+        message.contains("acme") && message.contains("model"),
+        "{message}"
+    );
+    // A section whose wire is a word the program does not speak.
+    let (ok, message) = kind_check(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"grpc\"\n",
+        "acme",
+    );
+    assert!(!ok);
+    assert!(message.contains("grpc"), "{message}");
 }

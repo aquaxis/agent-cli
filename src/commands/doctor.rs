@@ -74,12 +74,42 @@ async fn check_mcp_servers(cfg: &Config) -> bool {
     ok
 }
 
+/// The verdict of [`check_provider_kind`], before it is printed: whether the
+/// selected kind answers, and what the check says when it does not. Pure, so
+/// the decision is pinned by tests without a run of `doctor`.
+pub(super) fn provider_kind_verdict(cfg: &Config, kind: &str) -> Verdict {
+    if cfg.resolve_kind(kind).is_some() {
+        // A kind the program knows and a provider of the user's own from a
+        // section of the file both answer here.
+        return Verdict::Ok;
+    }
+    // Nothing answers for the name: `try_resolve_kind` still knows its
+    // reasons — a section that could not be read (told by its error) and
+    // today's unknown kind.
+    let error = cfg.try_resolve_kind(kind).unwrap_err().to_string();
+    Verdict::Unknown(error)
+}
+
+/// Outcome of a check that prints `... OK` or its refusal.
+pub(super) enum Verdict {
+    Ok,
+    Unknown(String),
+}
+
 fn check_provider_kind(cfg: &Config) -> bool {
     let kind = cfg.provider.kind.as_str();
     print!("[doctor] provider kind   : {kind} ... ");
-    let known = ai::SUPPORTED.contains(&kind);
-    println!("{}", if known { "OK" } else { "UNKNOWN provider" });
-    known
+    match provider_kind_verdict(cfg, kind) {
+        Verdict::Ok => {
+            println!("OK");
+            true
+        }
+        Verdict::Unknown(message) => {
+            println!("UNKNOWN provider");
+            println!("[doctor]   {message}");
+            false
+        }
+    }
 }
 
 /// Claude Code and Codex Code have no api_key_env: these backends drive the

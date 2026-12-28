@@ -133,6 +133,17 @@ api_key_env = "OPENCODE_API_KEY"           # name of the variable, not the key
 #model    = "claude-sonnet-4-5"
 #base_url = "https://opencode.ai/zen/v1"
 
+# A provider of your own: a [provider.<name>] section that carries the key `api`
+# is one. The four keys below are the whole of it: model and base_url are
+# required, api is "openai" or "anthropic", and api_key_env is optional on the
+# openai wire and required on the anthropic one. kind = "<name>" or
+# --provider <name> selects the provider.
+#[provider.example]
+#model       = "some-model"
+#base_url    = "https://opencode.ai/zen/go/v1"
+#api         = "openai"
+#api_key_env = "EXAMPLE_API_KEY"
+
 # llama.cpp server: doc/providers/llamacpp.md
 [provider."llama.cpp"]
 model          = "default"

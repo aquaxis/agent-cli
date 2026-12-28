@@ -264,9 +264,9 @@ pub fn build(cfg: &mut Config, source: &ConfigSource) -> Result<Box<dyn Provider
         // section to act on, or today's error, which names the missing section.
         other => match cfg.try_resolve_kind(other)? {
             crate::config::ResolvedKind::Configured(provider) => configured::build(&provider),
-            crate::config::ResolvedKind::Known(_) => Err(AppError::provider(
-                other,
-                format!("unknown provider kind: {other}"),
+            crate::config::ResolvedKind::Known(name) => Err(AppError::provider(
+                name,
+                format!("unknown provider kind: {name}"),
             )),
         },
     }

@@ -186,7 +186,7 @@ pub struct RunArgs {
     #[arg(long, global = true)]
     pub group: Option<String>,
 
-    /// AI backend (claude / claude-cli / codex / codex-cli / strata / maya / coralbricks / ollama / opencode / opencode-go / llama.cpp)
+    /// AI backend (claude / claude-cli / codex / codex-cli / strata / maya / coralbricks / ollama / opencode / opencode-go / llama.cpp) or the name of a [provider.<name>] section with api
     #[arg(long, global = true)]
     pub provider: Option<String>,
 
@@ -280,6 +280,20 @@ mod tests {
                 "subcommand `{required}` missing (have: {names:?})"
             );
         }
+    }
+
+    /// The `--provider` help names the kinds the program knows and, since a
+    /// section of the configuration file can be one, what else the name may
+    /// be. Pinned so the clause added for those sections stays in.
+    #[test]
+    fn the_provider_help_names_the_configured_sections_too() {
+        let rendered = Cli::command().render_help().to_string();
+        assert!(
+            rendered.contains("claude / claude-cli / codex / codex-cli / strata / maya / coralbricks / ollama / opencode / opencode-go / llama.cpp) or the name of a [provider.<name>] section with api"),
+            "the help must name the kinds and the sections of one's own: {rendered}"
+        );
+        // The kinds themselves are untouched by the clause.
+        assert!(rendered.contains("llama.cpp)"));
     }
 
     #[test]

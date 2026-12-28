@@ -1321,11 +1321,12 @@ fn configured_keyless(section_name: &str, url: &str, extra: &str) -> Box<dyn Pro
 
 #[tokio::test]
 async fn a_configured_name_builds_a_provider_under_it_on_both_wires() {
+    // A variable of this test's own: other tests of the file set and remove
+    // theirs while this one runs.
+    std::env::set_var("AGENT_CLI_WIRE_CONFIGURED_KEY", "acme-key");
     for api in ["openai", "anthropic"] {
         let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
-        let extra = format!(
-            "model = \"some-model\"\napi = \"{api}\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n"
-        );
+        let extra = format!("model = \"some-model\"\napi = \"{api}\"\napi_key_env = \"AGENT_CLI_WIRE_CONFIGURED_KEY\"\n");
         let p = configured_keyless("acme", &stub.url, &extra);
         assert_eq!(p.name(), "acme", "{api}");
         assert_eq!(p.model(), "some-model", "{api}");
@@ -1334,10 +1335,10 @@ async fn a_configured_name_builds_a_provider_under_it_on_both_wires() {
 
 #[tokio::test]
 async fn a_configured_openai_sends_its_model_a_bearer_and_no_session_header() {
-    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "acme-key");
+    std::env::set_var("AGENT_CLI_WIRE_CONFIGURED_KEY", "acme-key");
     let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
     let extra =
-        "model = \"some-model\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+        "model = \"some-model\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_CONFIGURED_KEY\"\n";
     let p = configured_keyless("acme", &format!("{}/v1", stub.url), extra);
     let events = ask(&*p, &[user("go")]).await;
     assert_eq!(text(&events), "hi");
@@ -1355,21 +1356,22 @@ async fn a_configured_openai_sends_its_model_a_bearer_and_no_session_header() {
 
 #[tokio::test]
 async fn a_configured_keyless_openai_sends_no_authorization_at_all() {
-    std::env::remove_var("AGENT_CLI_WIRE_TEST_KEY");
+    // A name no test sets: the section names no variable, so none is read,
+    // but the keyless case must not depend on what other tests leave behind.
+    std::env::remove_var("AGENT_CLI_WIRE_NEVER_SET_KEY");
     let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
     let extra = "model = \"some-model\"\napi = \"openai\"\n";
     let p = configured_keyless("acme", &format!("{}/v1", stub.url), extra);
     assert!(p.complete_stream(&[user("go")], &[]).await.is_ok());
     assert_eq!(stub.authorization(0), None, "no key, no header");
     assert_eq!(stub.body(0)["model"], "some-model");
-    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "k");
 }
 
 #[tokio::test]
 async fn a_configured_anthropic_sends_its_model_and_the_x_api_key() {
-    std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "acme-key");
+    std::env::set_var("AGENT_CLI_WIRE_CONFIGURED_KEY", "acme-key");
     let stub = Stub::new(vec![message(&[text_block("hi")], "end_turn")]);
-    let extra = "model = \"other-maker-1\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+    let extra = "model = \"other-maker-1\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_WIRE_CONFIGURED_KEY\"\n";
     let p = configured_keyless("acme", &stub.url, extra);
     let events = ask(&*p, &[user("go")]).await;
     assert_eq!(text(&events), "hi");
@@ -1499,7 +1501,8 @@ async fn a_refusal_is_reported_under_the_configured_name() {
         json!({"error": {"message": "overloaded"}}),
         json!(DONE),
     ])]);
-    let extra = "model = \"m\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_TEST_KEY\"\n";
+    let extra =
+        "model = \"m\"\napi = \"openai\"\napi_key_env = \"AGENT_CLI_WIRE_CONFIGURED_KEY\"\n";
     let p = configured("acme", &stub.url, extra);
     let events = ask(&*p, &[user("go")]).await;
     assert_eq!(

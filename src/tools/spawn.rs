@@ -49,7 +49,7 @@ impl Tool for SpawnTool {
     }
 
     fn description(&self) -> &str {
-        "Create a new detached agent-cli peer that runs headless in its own session and does not depend on this process. It shares this agent's config (same registry), so you can reach it afterwards with send_to, see it with list_agents and stop it with stop_agent. The number of live children and the depth of the chain are limited; when a limit is reached this returns an error saying which. The peer exits by itself when its work is done (set exit_when_idle=false to keep it running). Optionally give it a name/provider/model/persona and an initial prompt."
+        "Create a new detached agent-cli peer that runs headless in its own session and does not depend on this process. It shares this agent's config (same registry), so you can reach it afterwards with send_to, see it with list_agents and stop it with stop_agent. The number of live children and the depth of the chain are limited; when a limit is reached this returns an error saying which. The peer exits by itself when its work is done (set exit_when_idle=false to keep it running). Optionally give it a name/provider/model/persona and an initial prompt, or the name of a [provider.<name>] section with api."
     }
 
     fn schema(&self) -> Value {
@@ -57,7 +57,7 @@ impl Tool for SpawnTool {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Display name for the new agent."},
-                "provider": {"type": "string", "description": "Backend override (claude / claude-cli / codex / codex-cli / strata / maya / coralbricks / ollama / opencode / opencode-go / llama.cpp)."},
+                "provider": {"type": "string", "description": "Backend override (claude / claude-cli / codex / codex-cli / strata / maya / coralbricks / ollama / opencode / opencode-go / llama.cpp) or the name of a [provider.<name>] section with api."},
                 "model": {"type": "string", "description": "Model override."},
                 "persona": {"type": "string", "description": "Persona file path."},
                 "group": {"type": "string", "description": "Group id for the new agent. Omit to inherit this agent's group."},
@@ -165,6 +165,27 @@ mod tests {
         assert!(schema["properties"].get("name").is_some());
         assert!(schema["properties"].get("group").is_some());
         assert!(schema["properties"].get("prompt").is_some());
+    }
+
+    /// The `provider` argument names the known kinds and, since a section of
+    /// the configuration file can be a provider, what else the name may be.
+    /// Both descriptions are pinned so the clause stays in the tool the
+    /// agent reads (and in the JSON schema it is sent in).
+    #[test]
+    fn the_spawn_provider_descriptions_name_the_configured_sections_too() {
+        let description = SpawnTool.description();
+        assert!(
+            description.contains("or the name of a [provider.<name>] section with api"),
+            "{description}"
+        );
+        let schema = SpawnTool.schema();
+        let provider = schema["properties"]["provider"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            provider.contains("(claude / claude-cli / codex / codex-cli / strata / maya / coralbricks / ollama / opencode / opencode-go / llama.cpp) or the name of a [provider.<name>] section with api."),
+            "{provider}"
+        );
     }
 
     #[test]

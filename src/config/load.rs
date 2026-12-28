@@ -143,6 +143,18 @@ base_url = "http://127.0.0.1:4096"
 # Opt-in (local mode only): reuse one server session across turns.
 # persistent_session = true
 
+# A provider of your own: a [provider.<name>] section that carries the key `api`
+# is one. The four keys below are the whole of it: model and base_url are
+# required, api is "openai" or "anthropic", and api_key_env is optional on the
+# openai wire and required on the anthropic one. kind = "<name>" or
+# --provider <name> selects the provider.
+#[provider.example]
+#model       = "some-model"
+#base_url    = "https://opencode.ai/zen/go/v1"
+#api         = "openai"
+#api_key_env = "EXAMPLE_API_KEY"
+# Select it with kind = "example" or --provider example.
+
 [provider."llama.cpp"]
 model    = "default"
 base_url = "http://127.0.0.1:8080"
