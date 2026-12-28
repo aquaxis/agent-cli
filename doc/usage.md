@@ -537,10 +537,24 @@ On an interactive terminal the output is colour-coded, so the parts you wrote, t
 | `[tool approval]`, `approve? [y/N]:` | yellow, bold |
 | The command hint above the prompt | dark yellow |
 | `/history` entries | dim |
-| The startup logo | magenta, bold |
+| The startup logo | a gradient of three colours of the theme (below) |
 | The startup rows under it (`id`, `name`, `provider`, …) | not coloured |
 
-Only the ANSI 16 colours are used and only as foreground colours, so your terminal's own palette decides the exact shades and the scheme works on light and dark backgrounds alike.
+Only the ANSI 16 colours are used and only as foreground colours, so your terminal's own palette decides the exact shades and the scheme works on light and dark backgrounds alike. The startup logo is the one exception: it uses true colour where the terminal has it (`COLORTERM` `truecolor` or `24bit`), the nearest of the 256 colours elsewhere, and no colour when the stream has none (`NO_COLOR`, `[ui] color = "never"`, a redirected stream).
+
+### The startup logo
+
+At startup agent-cli draws the framed `AGENT CLI` face, coloured by a diagonal gradient of three stops, with the version as a line under it. The layout follows the terminal's width: both words side by side from 70 columns, one under the other from 48, and the one-line form below that (or without a UTF-8 locale).
+
+| `[ui] logo_theme` | Three stops (RGB) |
+|---|---|
+| `ocean` (default) | `0 245 212`, `0 150 255`, `150 90 255` |
+| `ember` | `255 214 70`, `255 110 50`, `235 40 110` |
+| `matrix` | `190 255 120`, `40 220 110`, `0 140 120` |
+
+`[ui] logo_animation` picks the animation that runs as the logo is drawn: `decode` (default — noise that turns into the letters from the top left to the bottom right), `sweep` (a band of light passes over the face), `glitch` (noise that settles into the image), `flow` (the colours flow along the gradient) or `random` (one of the four at each start). `none` turns it off. The animation plays only on a terminal with colour whose screen is wide and tall enough for the layout; the caret is hidden while it runs.
+
+The prompt is drawn under the logo at once and stays usable while the logo animates: what you type is echoed in the prompt, and `Enter` submits the line, so the agent starts working before the animation ends. The frames are redrawn above the prompt and never land in its rows; a key does not end the animation.
 
 Colour is decided per stream: stdout (the answer, the banner) and stderr (everything else) are judged separately, so `agent-cli run > answer.txt` from a terminal writes a clean file while the status display on screen stays coloured. Redirected output, `agent-cli serve`, `NO_COLOR` and `TERM=dumb` all produce exactly the same plain bytes as before the scheme existed. See `[ui] color` in [`doc/config.md`](config.md) to force it on or off.
 

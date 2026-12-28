@@ -2,6 +2,20 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **The startup logo is the framed `AGENT CLI` face of `agent-cli-logo.sh`.** The filled block face with its spark is gone. The logo is drawn in the layout that fits the terminal's width — both words side by side from 70 columns, one under the other from 48, the one-line form below that, and `>_ AGENT CLI` without a UTF-8 locale — coloured by a diagonal gradient of three stops and followed by the version as a tag line under it. The old width gate (one row too wide withheld the whole logo) is replaced by the layouts, under which a row never wraps. The session rows (`id`, `name`, `provider`, …) under the logo are unchanged.
+- **`[ui] logo_theme` picks the colours of the startup logo.** `ocean` (default), `ember` or `matrix`, with the three stops of the reference script. The logo is drawn in true colour where the terminal has it (`COLORTERM` `truecolor` / `24bit`), the nearest of the 256 colours elsewhere, and without colour when the stream has none (`NO_COLOR`, `[ui] color = "never"`, a redirected stream). An unknown name shows the default and `agent-cli doctor` names it.
+- **`[ui] logo_animation` picks the animation of the startup logo and input stays usable while it runs.** `decode` (default — noise that turns into the letters), `sweep` (a band of light), `glitch` (noise settling into the image), `flow` (the colours flow), `random` (one of the four at each start) or `none`. It plays only on a terminal with colour whose screen is wide and tall enough for the layout, with the caret hidden while it runs. The prompt is drawn under the logo at once: what you type is echoed in the prompt, `Enter` submits the line and the agent starts working before the animation ends, and a key does not end the animation. The frames are redrawn above the prompt and never land in its rows; frames and prompt repaints never mix. An unknown name shows the default `decode` and `agent-cli doctor` names it.
+
+### Changed
+
+- **The startup logo is no longer magenta and bold; it is coloured by `[ui] logo_theme`.** The rest of the output keeps the 16-colour scheme. `doc/usage.md` ("Colours on Screen", "The startup logo"), `doc/config.md`, `doc/architecture.md`, both READMEs and the example configuration are updated.
+
+Docs updated: doc/usage.md, doc/config.md, doc/architecture.md, README.md, README_ja.md.
+
 ## [0.81.0]
 
 ### Added

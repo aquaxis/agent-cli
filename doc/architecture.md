@@ -38,6 +38,8 @@ src/
 │   ├── session.rs          ... what an interactive and a headless start share: Identity / signals (Termination) / connect_mcp / forwarding of peer messages
 │   ├── runners.rs          ... `serve` (run_headless, drain at the end) and `one-shot` (run_oneshot, exit_on_signal)
 │   ├── banner.rs           ... the startup logo and the session's data
+│   ├── logo.rs             ... the logo's face, layouts, themes and frames
+│   ├── logo_anim.rs        ... the logo's animation task (input stays usable)
 │   ├── input_loop.rs       ... run_input_loop: raw or line mode / PromptState / RawModeGuard
 │   ├── raw_loop.rs         ... the raw-mode loop: run_input_loop_raw / RawLoop, its `select!` arms
 │   ├── raw_loop/
