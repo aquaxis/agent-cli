@@ -1829,6 +1829,43 @@ async fn llamacpp_addresses_are_read_by_the_one_rule() {
 /// The request of each of the four on the stand-in server: the address as its
 /// section names it, the model of the table, the key of it, and no sampling
 /// key when none is written. The section writes the address without the `/v1`
+/// The variable llama.cpp's section names is the authentication of the
+/// request, as it was before the kind was built the configured way: a value in
+/// it rides with the request, and a blank one is no key — the build refuses it
+/// naming the variable, as it does for the kinds of the wire it speaks.
+#[tokio::test]
+async fn the_llamacpp_sends_its_written_key_and_refuses_a_blank_one() {
+    const VAR: &str = "AGENT_CLI_WIRE_LLAMACPP_KEY";
+    std::env::set_var(VAR, "llama-key");
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let body = format!(
+        "[provider]\nkind = \"llama.cpp\"\n[provider.\"llama.cpp\"]\nbase_url = \"{}\"\napi_key_env = \"{VAR}\"\n",
+        stub.url
+    );
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+        .unwrap_or_else(|e| panic!("a written key builds: {e}"));
+    ask(&*p, &[user("go")]).await;
+    assert_eq!(
+        stub.authorization(0),
+        Some("bearer llama-key".to_string()),
+        "the written key is the authentication of the request, as it always was"
+    );
+    // A blank value is no key: the variable is named, and the start is refused
+    // under its name.
+    std::env::set_var(VAR, "  ");
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    let err = match crate::ai::build(&mut cfg, &ConfigSource::default()) {
+        Ok(_) => panic!("a blank variable is no key the request can carry"),
+        Err(e) => e.to_string(),
+    };
+    std::env::remove_var(VAR);
+    assert!(
+        err.contains(&format!("env var {VAR} not set")) && err.contains("llama.cpp"),
+        "{err}"
+    );
+}
+
 /// llama.cpp's table entry puts behind it, so all four end at
 /// `{base}/v1/chat/completions`.
 #[tokio::test]

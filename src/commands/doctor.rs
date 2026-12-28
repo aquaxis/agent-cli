@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::print_provider_error;
 use crate::ai;
-use crate::config::{api_key_from_env, Config, ConfigSource};
+use crate::config::{api_key_from_env, Config, ConfigSource, ResolvedKind};
 use crate::error::{AppError, Result};
 
 pub async fn doctor(cfg: &mut Config, source: &ConfigSource) -> Result<()> {
@@ -173,7 +173,45 @@ fn check_api_key(cfg: &Config) -> bool {
         return true;
     }
     println!("NOT set");
-    !matches!(kind, "claude" | "codex" | "strata" | "maya" | "coralbricks")
+    api_key_verdict(cfg, kind)
+}
+
+/// The verdict of [`check_api_key`], before it is printed: whether the variable
+/// the section names, which the environment does not hold, is a failure of this
+/// check. The resolved section decides, not a list of names; pure, so the
+/// decision is pinned by tests without a run of `doctor`.
+pub(super) fn api_key_verdict(cfg: &Config, kind: &str) -> bool {
+    let Some(env) = cfg
+        .provider_entry(kind)
+        .and_then(|entry| entry.api_key_env.as_deref())
+    else {
+        // Nothing written: nothing is asked of the environment. On the openai
+        // wire no key is sent, and on the anthropic one a section that names
+        // no variable builds no provider — the kind check has told its
+        // refusal of that — so this check has nothing to fail for.
+        return true;
+    };
+    if api_key_from_env(kind, env).is_some() {
+        return true;
+    }
+    match cfg.resolve_kind(kind) {
+        // codex and claude ask their key of the environment, as they always
+        // have: a variable their section names has to hold one.
+        Some(ResolvedKind::Known("codex" | "claude")) => false,
+        // A provider built from a section — one of the table's kinds with a
+        // variable of its own, coralbricks' among them, and the others with
+        // one the section wrote, llama.cpp included, or a provider of the
+        // user's own on either wire — sends what that variable holds: on the
+        // openai wire the key the section names, on the anthropic one the key
+        // it asks of the section. A written one the environment cannot answer
+        // is the failure the build reports at the request.
+        Some(ResolvedKind::Configured(_)) => false,
+        // The CLI kinds carry their own authentication and the local servers
+        // are asked for no key, as it always has been: a variable one of them
+        // writes, when the environment lacks it, is no failure of this check —
+        // the request tells what became of it.
+        _ => true,
+    }
 }
 
 fn check_dir(label: &str, dir: &Path) -> bool {

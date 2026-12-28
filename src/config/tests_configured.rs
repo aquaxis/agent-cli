@@ -469,7 +469,12 @@ fn a_blank_key_counts_as_not_set_for_a_configured_provider() {
 #[test]
 fn the_kinds_that_take_a_key_as_it_is_still_do() {
     // The rule the codex kinds lived by is unchanged, and no kind that takes
-    // the value as it is counts an empty one as nothing.
+    // the value as it is counts an empty one as nothing. (`llama.cpp` no
+    // longer takes the value as it is: its variable is asked the way any
+    // configured provider's is, and a blank in it counts as not set, as the
+    // test below of the table's blank counting pins. This is the one test
+    // that pinned the old behaviour of `llama.cpp`, adapted to the rule the
+    // four now share; the kinds that are left were untouched by it.)
     let env = "AGENT_CLI_TEST_BLANK_PLAIN_KEY";
     std::env::set_var(env, "");
     for kind in [
@@ -479,7 +484,6 @@ fn the_kinds_that_take_a_key_as_it_is_still_do() {
         "ollama",
         "opencode",
         "opencode-go",
-        "llama.cpp",
     ] {
         assert_eq!(
             api_key_from_env(kind, env).as_deref(),
@@ -487,8 +491,10 @@ fn the_kinds_that_take_a_key_as_it_is_still_do() {
             "{kind} takes the value as it is"
         );
     }
-    // The codex kinds keep counting a blank as not set.
-    for kind in ["codex", "strata", "maya", "coralbricks"] {
+    // The codex kinds keep counting a blank as not set, llama.cpp now among
+    // them: a variable its section names is the key the authentication of the
+    // request carries, and a blank in it is no key.
+    for kind in ["codex", "strata", "maya", "coralbricks", "llama.cpp"] {
         assert_eq!(api_key_from_env(kind, env), None, "{kind}");
     }
     std::env::set_var(env, "k");

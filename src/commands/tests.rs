@@ -1,5 +1,5 @@
 use super::doctor::clipboard_report;
-use super::doctor::{provider_kind_verdict, Verdict};
+use super::doctor::{api_key_verdict, provider_kind_verdict, Verdict};
 use super::launch::{start_sub_agent_with, startable};
 use super::peers::{aggregate_groups, ask_and_receive};
 use super::*;
@@ -438,6 +438,118 @@ fn the_rows_of_the_known_kinds_keep_their_shape() {
     );
 }
 
+/// A configuration of the table's kind `kind`: the `text` below the section of
+/// its kind, as a file would load it.
+fn table_cfg(kind: &str, more: &str) -> Config {
+    providers_cfg(&format!("[provider.{kind}]\n{more}"))
+}
+
+#[test]
+fn the_rows_of_the_table_kinds_without_a_section_keep_their_text() {
+    // A kind of the table with no section of the file: the table alone names
+    // no section, and the word of the row for it is the one it has always had.
+    let cfg = providers_cfg("");
+    for kind in ["strata", "maya", "llama.cpp"] {
+        assert_eq!(row_for(&cfg, kind), "model=-                    no config");
+    }
+    // coralbricks' variable is the table's own, so its row asks it with no
+    // section of the file as with one: what the environment says of it.
+    std::env::set_var("CORALBRICKS_API_KEY", "table-key");
+    assert_eq!(
+        row_for(&providers_cfg(""), "coralbricks"),
+        "model=-                    env CORALBRICKS_API_KEY: set"
+    );
+    std::env::remove_var("CORALBRICKS_API_KEY");
+    assert_eq!(
+        row_for(&cfg, "coralbricks"),
+        "model=-                    env CORALBRICKS_API_KEY: NOT set"
+    );
+}
+
+#[test]
+fn the_rows_of_the_table_kinds_ask_their_section() {
+    const VAR: &str = "AGENT_CLI_PROVIDERS_TABLE_KIND_KEY";
+    std::env::set_var(VAR, "k");
+    // The variable a section names is asked the way any configured provider's
+    // is: set here, under the name of the kind the section belongs to.
+    let cfg = table_cfg(
+        "strata",
+        &format!("model = \"s\"\napi_key_env = \"{VAR}\"\n"),
+    );
+    assert_eq!(
+        row_for(&cfg, "strata"),
+        format!("model=s                    env {VAR}: set")
+    );
+    // A blank in it counts as not set, for strata as for the rest of the wire.
+    std::env::set_var(VAR, "  ");
+    let cfg = table_cfg(
+        "strata",
+        &format!("model = \"s\"\napi_key_env = \"{VAR}\"\n"),
+    );
+    assert_eq!(
+        row_for(&cfg, "strata"),
+        format!("model=s                    env {VAR}: NOT set")
+    );
+    // A section that names no variable is a keyless one, in the words the rows
+    // have always had.
+    assert_eq!(
+        row_for(&table_cfg("strata", "model = \"s\"\n"), "strata"),
+        "model=s                    no api_key_env configured (keyless)"
+    );
+    assert_eq!(
+        row_for(&table_cfg("maya", "model = \"s\"\n"), "maya"),
+        "model=s                    no api_key_env configured (keyless)"
+    );
+    // llama.cpp's section describes a server: where it names no variable the
+    // row keeps the word for the server the connection is — the variable is
+    // read only of a build that asks for a key.
+    assert_eq!(
+        row_for(&table_cfg("\"llama.cpp\"", "model = \"d\"\n"), "llama.cpp"),
+        "model=d                    local server"
+    );
+    // And coralbricks' section names its own: the row asks that one.
+    std::env::set_var(VAR, "c-key");
+    let cfg = table_cfg(
+        "coralbricks",
+        &format!("model = \"c\"\napi_key_env = \"{VAR}\"\n"),
+    );
+    assert_eq!(
+        row_for(&cfg, "coralbricks"),
+        format!("model=c                    env {VAR}: set")
+    );
+    std::env::remove_var(VAR);
+}
+
+#[test]
+fn a_blank_variable_of_the_llamacpp_section_is_not_set_in_its_row() {
+    // The one change of the rows: the state of a variable of the four is
+    // decided the way a configured provider's is, so a blank value in
+    // llama.cpp's counts as not set too, where it used to be taken as it was.
+    // A blank key must not become a request with an empty bearer, which is
+    // what the row now asks about through `env_status`.
+    const VAR: &str = "AGENT_CLI_PROVIDERS_LLAMACPP_BLANK_KEY";
+    std::env::set_var(VAR, "  ");
+    let cfg = table_cfg(
+        "\"llama.cpp\"",
+        &format!("model = \"d\"\napi_key_env = \"{VAR}\"\n"),
+    );
+    assert_eq!(
+        row_for(&cfg, "llama.cpp"),
+        format!("model=d                    env {VAR}: NOT set")
+    );
+    // And a value in the variable is the key, as a configured provider's is.
+    std::env::set_var(VAR, "llama-key");
+    let cfg = table_cfg(
+        "\"llama.cpp\"",
+        &format!("model = \"d\"\napi_key_env = \"{VAR}\"\n"),
+    );
+    assert_eq!(
+        row_for(&cfg, "llama.cpp"),
+        format!("model=d                    env {VAR}: set")
+    );
+    std::env::remove_var(VAR);
+}
+
 #[test]
 fn the_rows_of_the_configured_sections_follow_the_known_kinds() {
     let cfg = providers_cfg(
@@ -690,4 +802,134 @@ fn the_kind_check_stays_ok_for_a_sound_anthropic_section() {
         "acme",
     );
     assert!(ok, "{message}");
+}
+
+/// The api-key verdict of the configuration, with `kind` selected the way
+/// `--provider` selects it: whether a variable the section names, which the
+/// environment does not hold, is a failure of the check.
+fn api_key_check(text: &str, kind: &str) -> bool {
+    let mut cfg = providers_cfg(text);
+    cfg.apply_overrides(Some(kind), None);
+    api_key_verdict(&cfg, kind)
+}
+
+/// The section of `kind` naming `env` alone, with the model and address the
+/// table fills; `more` are further lines of the section.
+fn table_section(kind: &str, env: &str, more: &str) -> String {
+    // llama.cpp's key carries a dot: it is written the way a file has to write
+    // it, in quotes.
+    let key = if kind == "llama.cpp" {
+        format!("\"{kind}\"")
+    } else {
+        kind.to_string()
+    };
+    format!("[provider.{key}]\napi_key_env = \"{env}\"\n{more}")
+}
+
+#[test]
+fn the_api_key_check_counts_a_blank_variable_of_the_table_kinds_as_not_set() {
+    // The state the line prints is asked through `api_key_from_env`, the way
+    // it is for a configured provider: a blank value is not set for each of
+    // the four, llama.cpp now among the kinds whose blank is printed as NOT
+    // set. The verdict decides by the resolved section: a written variable is
+    // what the build asks of the environment, and it fails the check when the
+    // environment cannot answer.
+    const VAR: &str = "AGENT_CLI_DOCTOR_TABLE_BLANK_KEY";
+    std::env::set_var(VAR, "  ");
+    for kind in ["strata", "maya", "coralbricks", "llama.cpp"] {
+        let section = table_section(kind, VAR, "");
+        let mut cfg = providers_cfg(&section);
+        cfg.apply_overrides(Some(kind), None);
+        assert!(
+            crate::config::api_key_from_env(kind, VAR).is_none(),
+            "{kind}: the line prints NOT set for a blank value"
+        );
+        assert!(
+            !api_key_verdict(&cfg, kind),
+            "{kind}: written and blank, the check fails"
+        );
+    }
+    std::env::remove_var(VAR);
+}
+
+#[test]
+fn the_api_key_check_keeps_the_verdicts_of_the_kinds_it_asked_nothing_of() {
+    // The CLI kinds carry their own authentication and the local servers take
+    // no key: a written variable of theirs that is missing is reported by the
+    // line and is no failure of the check, as it always has been.
+    const VAR: &str = "AGENT_CLI_DOCTOR_LOCAL_KEY";
+    std::env::remove_var(VAR);
+    for kind in [
+        "ollama",
+        "opencode",
+        "opencode-go",
+        "claude-cli",
+        "codex-cli",
+    ] {
+        let section = table_section(kind, VAR, "");
+        assert!(
+            api_key_check(&section, kind),
+            "{kind}: a missing variable is no failure"
+        );
+    }
+    // codex and claude ask their key of the environment; a missing one fails
+    // the check, as it always has.
+    for kind in ["claude", "codex"] {
+        let section = table_section(kind, VAR, "");
+        assert!(
+            !api_key_check(&section, kind),
+            "{kind}: a missing variable is the failure it was"
+        );
+    }
+}
+
+#[test]
+fn the_api_key_check_fails_for_a_configured_providers_missing_variable() {
+    // A provider of the user's own sends what its variable holds, on the
+    // openai wire through the one written: unset, the build names the
+    // variable, so the check fails and the line says NOT set. A blank value is
+    // no key either, for the section is the authentication it sends.
+    const VAR: &str = "AGENT_CLI_DOCTOR_CONFIGURED_KEY";
+    std::env::remove_var(VAR);
+    let section = format!(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"openai\"\napi_key_env = \"{VAR}\"\n"
+    );
+    assert!(
+        !api_key_check(&section, "acme"),
+        "unset, the check fails as the build does"
+    );
+    std::env::set_var(VAR, "  ");
+    assert!(
+        !api_key_check(&section, "acme"),
+        "a blank value is no key for a section's authentication"
+    );
+    // And a value in it is the key: the check has nothing to refuse.
+    std::env::set_var(VAR, "k");
+    assert!(api_key_check(&section, "acme"));
+    std::env::remove_var(VAR);
+}
+
+#[test]
+fn the_api_key_check_stays_out_of_an_anthropic_section_that_names_no_variable() {
+    // The build of such a section is refused naming the key and the section,
+    // and the kind check is where that refusal is told: the api-key line asks
+    // nothing, and the verdict it would be asked for stays well-defined — no
+    // panic, and no failure of a check that has no variable to ask about.
+    let mut cfg = providers_cfg(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\n",
+    );
+    cfg.apply_overrides(Some("acme"), None);
+    assert!(api_key_verdict(&cfg, "acme"));
+    assert!(
+        matches!(provider_kind_verdict(&cfg, "acme"), Verdict::Unknown(_)),
+        "the kind check keeps telling the refusal"
+    );
+    // And a sound section, the variable set, is no failure here either.
+    let var = "AGENT_CLI_DOCTOR_SOUND_SECTION_KEY";
+    std::env::set_var(var, "section-key");
+    let cfg = providers_cfg(
+        "[provider.acme]\nmodel = \"m\"\nbase_url = \"https://example.invalid/v1\"\napi = \"anthropic\"\napi_key_env = \"AGENT_CLI_DOCTOR_SOUND_SECTION_KEY\"\n",
+    );
+    assert!(api_key_verdict(&cfg, "acme"));
+    std::env::remove_var(var);
 }

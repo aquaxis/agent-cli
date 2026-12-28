@@ -82,59 +82,105 @@ fn configured_key_status(name: &str, entry: &config::ProviderEntry, _cfg: &Confi
 }
 
 /// The row of `kind`, in the shape every backend is listed in.
+///
+/// The four kinds on the table of built-in defaults answer as a configured
+/// provider, so their row asks the section the way any section is asked: the
+/// provider the resolution lays over the section decides, and its variable is
+/// asked the way a configured provider's variable is. Where the file carries no
+/// section for the kind, the row keeps the word the kind alone has always had —
+/// the table alone names no section, and the row reports the file.
 fn provider_row(kind: String, cfg: &Config) -> String {
     let entry = cfg.provider_entry(kind.as_str());
     let model = entry
         .and_then(|e| e.model.clone())
         .unwrap_or_else(|| "-".into());
-    let key_status = match (kind.as_str(), entry) {
-        ("claude" | "codex" | "strata" | "maya", Some(e)) => match &e.api_key_env {
-            Some(env) => env_status(kind.as_str(), env),
-            None => "no api_key_env configured (keyless)".into(),
-        },
-        // Needs a key and has a default for the name of the variable.
-        ("coralbricks", _) => cfg
-            .codex_wire_entry(kind.as_str())
-            .and_then(|(_, e)| e.api_key_env)
-            .map_or_else(|| "no config".into(), |env| env_status(kind.as_str(), &env)),
-        ("ollama", Some(_)) | ("llama.cpp", Some(_)) => "local server".into(),
-        // A key selects the cloud. `opencode-go` is always there and
-        // has a default for the name of the variable.
-        ("opencode", Some(_)) | ("opencode-go", Some(_)) => {
-            let mut cfg = cfg.clone();
-            cfg.provider.kind = kind.to_string();
-            cfg.apply_opencode_go_defaults();
-            match cfg.provider.opencode.and_then(|e| e.api_key_env) {
-                Some(env) => env_status(kind.as_str(), &env),
-                None => "local server".into(),
+    let key_status = if config::builtin_defaults(kind.as_str()).is_some() {
+        // A kind the table serves: the section the file carries, with the
+        // table laid over it, is what the row asks — the provider
+        // `resolve_kind` builds of the two. Where the section is refused, it
+        // names the other wire than the kind's (the build is where the
+        // refusal is told), and the fall-back asks the table the same
+        // question of the entry, the way coralbricks' row has always read its
+        // table for the variable.
+        let provider = match cfg.resolve_kind(kind.as_str()) {
+            Some(config::ResolvedKind::Configured(provider)) => Some(provider),
+            _ => None,
+        };
+        let variable = match provider.as_ref() {
+            Some(provider) => provider.api_key_env.clone(),
+            None => cfg
+                .codex_wire_entry(kind.as_str())
+                .and_then(|(_, e)| e.api_key_env),
+        };
+        built_in_key_status(kind.as_str(), variable.as_deref(), entry.is_some())
+    } else {
+        match (kind.as_str(), entry) {
+            ("claude" | "codex", Some(e)) => match &e.api_key_env {
+                Some(env) => env_status(kind.as_str(), env),
+                None => "no api_key_env configured (keyless)".into(),
+            },
+            // A local server, which is asked for no key. llama.cpp is asked
+            // above, of the section the table lays over what the file carries.
+            ("ollama", Some(_)) => "local server".into(),
+            // A key selects the cloud. `opencode-go` is always there and
+            // has a default for the name of the variable.
+            ("opencode", Some(_)) | ("opencode-go", Some(_)) => {
+                let mut cfg = cfg.clone();
+                cfg.provider.kind = kind.to_string();
+                cfg.apply_opencode_go_defaults();
+                match cfg.provider.opencode.and_then(|e| e.api_key_env) {
+                    Some(env) => env_status(kind.as_str(), &env),
+                    None => "local server".into(),
+                }
             }
-        }
-        // No API key of its own: it runs the Claude Code CLI, which brings
-        // its own authentication. What matters is whether the binary exists.
-        ("claude-cli", entry) => {
-            let raw = entry
-                .and_then(|e| e.bin.clone())
-                .unwrap_or_else(|| "claude".into());
-            match ai::claude_code::resolve_bin(&raw) {
-                Ok(path) => format!("bin {}", path.display()),
-                Err(_) => format!("bin {raw}: NOT found"),
+            // No API key of its own: it runs the Claude Code CLI, which brings
+            // its own authentication. What matters is whether the binary exists.
+            ("claude-cli", entry) => {
+                let raw = entry
+                    .and_then(|e| e.bin.clone())
+                    .unwrap_or_else(|| "claude".into());
+                match ai::claude_code::resolve_bin(&raw) {
+                    Ok(path) => format!("bin {}", path.display()),
+                    Err(_) => format!("bin {raw}: NOT found"),
+                }
             }
-        }
-        // Same shape as claude-cli: no api_key_env — the provider runs
-        // the codex CLI, which carries its own authentication. What
-        // matters is whether the binary exists.
-        ("codex-cli", entry) => {
-            let raw = entry
-                .and_then(|e| e.bin.clone())
-                .unwrap_or_else(|| "codex".into());
-            match ai::codex_code::resolve_bin(&raw) {
-                Ok(path) => format!("bin {}", path.display()),
-                Err(_) => format!("bin {raw}: NOT found"),
+            // Same shape as claude-cli: no api_key_env — the provider runs
+            // the codex CLI, which carries its own authentication. What
+            // matters is whether the binary exists.
+            ("codex-cli", entry) => {
+                let raw = entry
+                    .and_then(|e| e.bin.clone())
+                    .unwrap_or_else(|| "codex".into());
+                match ai::codex_code::resolve_bin(&raw) {
+                    Ok(path) => format!("bin {}", path.display()),
+                    Err(_) => format!("bin {raw}: NOT found"),
+                }
             }
+            (_, _) => "no config".into(),
         }
-        (_, _) => "no config".into(),
     };
     format!("  - {kind:<12} model={model:<20} {key_status}")
+}
+
+/// The key status of a kind on the table of built-in defaults, asked of the
+/// provider its section resolves to.
+///
+/// A variable the section names — or the table's own, where the section names
+/// none, as coralbricks' has — is asked the way any configured provider's is:
+/// through [`env_status`], which asks [`config::api_key_from_env`] under the
+/// name of the section, so a blank value counts as not set for each of the
+/// four, llama.cpp now among them. Without a variable the word is the one for
+/// the connection the section describes — llama.cpp's server is named as the
+/// server it is, whose key is no part of the connection until its section
+/// writes a variable — and where the file carries no section at all, the word
+/// the kind alone has always had: the table alone names none.
+fn built_in_key_status(kind: &str, variable: Option<&str>, with_section: bool) -> String {
+    match variable {
+        Some(env) => env_status(kind, env),
+        None if with_section && kind == "llama.cpp" => "local server".into(),
+        None if with_section => "no api_key_env configured (keyless)".into(),
+        None => "no config".into(),
+    }
 }
 
 fn env_status(kind: &str, env: &str) -> String {

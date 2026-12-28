@@ -80,10 +80,11 @@ pub fn expand_path(p: &str) -> Result<PathBuf> {
 
 /// The API key of the backend `kind` in the variable `env`; `None` if it is not
 /// set. The kinds whose requests go through the codex wire count a blank value
-/// as not set: a named variable without a key must not become a request
-/// without one. The other known kinds take the value as it is, `llama.cpp`
-/// among them — the variable it names belongs to a build with authentication
-/// turned on, and a value in it is the key whatever it holds.
+/// as not set, llama.cpp among them: a named variable without a key must not
+/// become a request without one, and where the variable is named it is the
+/// authentication the request carries — on that wire as on the anthropic one,
+/// a start that reads a blank in it fails naming the variable, as it does for
+/// `strata`.
 ///
 /// A provider configured in a section of the user's own counts a blank value as
 /// not set too, whichever of the two wires it speaks: its key is the
@@ -97,10 +98,10 @@ pub fn api_key_from_env(kind: &str, env: &str) -> Option<String> {
     // a provider configured in a section of the user's own: its name is no
     // kind of the program's, and its key is the authentication it sends, so a
     // variable the section names has to hold one. Every other kind takes the
-    // value as it is, as it always has — `llama.cpp` included, whose provider
+    // value as it is, as it always has — `claude` among them, whose provider
     // reads the variable it names verbatim.
     let blank_counts_as_unset = match kind {
-        "codex" | "strata" | "maya" | "coralbricks" => true,
+        "codex" | "strata" | "maya" | "coralbricks" | "llama.cpp" => true,
         other => !KNOWN_KINDS.contains(&other),
     };
     (!blank_counts_as_unset || !key.trim().is_empty()).then_some(key)
