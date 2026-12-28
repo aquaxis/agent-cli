@@ -1999,6 +1999,93 @@ async fn sampling_keys_of_the_section_are_sent_where_the_wire_takes_them() {
     std::env::remove_var(KEY);
 }
 
+// ── The kind `codex` keeps its v0.80.0 body ───────────────────────────────
+
+/// `kind = "codex"` is not one of the four kinds the table serves: it stays on
+/// the construction it has always had, and its body is the v0.80.0 one —
+/// `model`, `stream`, `messages`, `tools` and the `temperature` when written.
+/// None of the seven sampling keys is sent by it, `max_tokens` included:
+/// nothing on this wire reads `[provider.codex] max_tokens`.
+#[tokio::test]
+async fn codex_with_sampling_keys_sends_the_body_it_always_sent() {
+    let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+    let body = format!(
+        "[provider]\nkind = \"codex\"\n[provider.codex]\nbase_url = \"{}\"\n\
+         max_tokens = 1024\ntemperature = 0.2\ntop_k = 80\ntop_p = 0.95\n\
+         min_p = 0.05\nrepeat_penalty = 1.05\nrepeat_last_n = 64\nseed = 7\n",
+        stub.url
+    );
+    let mut cfg: Config = toml::from_str(&body).unwrap();
+    let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+        .unwrap_or_else(|e| panic!("codex: {e}"));
+    assert_eq!(p.name(), "codex");
+    ask(&*p, &[user("go")]).await;
+    // The keys v0.80.0 sent, and no other: the key set of the body is told by
+    // name in full, so a key the change would add has the assertion fail on it.
+    let sent = stub.body(0);
+    let object = sent.as_object().unwrap();
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["messages", "model", "stream", "temperature", "tools"],
+        "codex keeps the v0.80.0 body: {sent}"
+    );
+    assert_eq!(sent["model"], json!("gpt-4.1"));
+    assert_eq!(sent["stream"], json!(true));
+    assert_eq!(sent["messages"], json!([{"role": "user", "content": "go"}]));
+    assert_eq!(sent["tools"][0]["function"]["name"], json!("bash"));
+    assert_eq!(sent["temperature"], json!(0.2_f32));
+}
+
+/// A written sampling key reaches the request only by the construction that
+/// sends them. A provider of the user's own and each of the four kinds arrive
+/// at their body through it — `llama.cpp` under its name is the one the
+/// documents' table tells the keys of — and `codex`, built by `from_config`,
+/// by the one of the wire as it was.
+#[tokio::test]
+async fn sampling_keys_reach_the_bodies_of_the_four_and_of_a_configured_one() {
+    for (kind, section, api, model) in [
+        // The kind whose section the documents tell the keys in.
+        ("llama.cpp", "[provider.\"llama.cpp\"]\n", "", "default"),
+        // A provider of the user's own on the same wire.
+        (
+            "acme-openai",
+            "[provider.acme-openai]\n",
+            "api = \"openai\"\n",
+            "m",
+        ),
+    ] {
+        let stub = Stub::new(vec![sse(&[says("hi"), json!(DONE)])]);
+        let body = format!(
+            "[provider]\nkind = \"{kind}\"\n{section}base_url = \"{}\"\napi_key_env = \
+             \"AGENT_CLI_WIRE_TEST_KEY\"\nmodel = \"{model}\"\n{api}\
+             max_tokens = 1024\ntemperature = 0.2\ntop_k = 80\ntop_p = 0.95\n\
+             min_p = 0.05\nrepeat_penalty = 1.05\nrepeat_last_n = 64\nseed = 7\n",
+            stub.url
+        );
+        let mut cfg: Config = toml::from_str(&body).unwrap();
+        std::env::set_var("AGENT_CLI_WIRE_TEST_KEY", "k");
+        let p = crate::ai::build(&mut cfg, &ConfigSource::default())
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        ask(&*p, &[user("go")]).await;
+        let sent = stub.body(0);
+        for (key, value) in [
+            ("max_tokens", json!(1024)),
+            ("temperature", json!(0.2_f32)),
+            ("top_k", json!(80)),
+            ("top_p", json!(0.95_f32)),
+            ("min_p", json!(0.05_f32)),
+            ("repeat_penalty", json!(1.05_f32)),
+            ("repeat_last_n", json!(64)),
+            ("seed", json!(7)),
+        ] {
+            assert_eq!(sent[key], value, "{kind}");
+        }
+    }
+    std::env::remove_var("AGENT_CLI_WIRE_TEST_KEY");
+}
+
 /// The keys a section does not name are not sent: each one left out alone from
 /// `[provider."llama.cpp"]`, the wire it shares with the four, stays out of the
 /// body.

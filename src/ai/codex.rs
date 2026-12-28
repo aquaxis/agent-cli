@@ -44,10 +44,44 @@ pub struct CodexProvider {
     /// the defaults of the table — with its name, which is known to this
     /// process only as a name, hence the `String`.
     kind_label: String,
+    /// Whether the sampling keys of the section ride the body. The configured
+    /// construction sets it for a section of the user's own and for each of
+    /// the four kinds; the kind `codex`, the last one `from_config` serves on
+    /// this wire, does not forward them and keeps the body it has always
+    /// sent (`max_tokens` of `[provider.codex]` is read by nothing at all).
+    sampling_keys: bool,
 }
 
 impl CodexProvider {
     pub fn from_config(cfg: &Config, source: &ConfigSource) -> Result<Self> {
+        Self::from_codex_config(cfg, source)
+    }
+
+    /// Build the provider from a whole section under a name. This is the one
+    /// constructor with the rule of the wire; `from_config` only decides which
+    /// section and which name the selected kind answers for. A configured
+    /// provider of the user's own arrives here with its section and the name it
+    /// goes by, and the configuration file named in the diagnostics.
+    ///
+    /// The sampling keys of the section ride along: the configured
+    /// construction is the only caller that serves kinds or sections the
+    /// llama.cpp keys are told of. `from_config`, left with `codex` alone,
+    /// builds through [`Self::from_codex_config`], which turns them off.
+    pub(crate) fn from_parts_with_source(
+        label: String,
+        entry: ProviderEntry,
+        source: &ConfigSource,
+    ) -> Result<Self> {
+        Self::from_parts_sending_sampling_keys(label, entry, source, true)
+    }
+
+    /// [`Self::from_parts_with_source`] with the sampling keys turned off.
+    /// The kind `codex`, the one `from_config` is left to serve, asks here: its
+    /// body keeps the shape v0.80.0 sent — `model`, `stream`, `messages`,
+    /// `tools` and the `temperature` when written — so the seven sampling keys
+    /// of its section stay out of it, `max_tokens` included (nothing on this
+    /// wire reads `[provider.codex] max_tokens`).
+    fn from_codex_config(cfg: &Config, source: &ConfigSource) -> Result<Self> {
         // The only kind this constructor is left to serve: its section, under
         // its own name. The four kinds whose defaults live in the table of
         // built-in defaults are built by the configured construction (see
@@ -62,18 +96,16 @@ impl CodexProvider {
                     .ok_or_else(|| AppError::provider("codex", "[provider.codex] missing"))?,
             ),
         };
-        Self::from_parts_with_source(kind_label, entry, source)
+        Self::from_parts_sending_sampling_keys(kind_label, entry, source, false)
     }
 
-    /// Build the provider from a whole section under a name. This is the one
-    /// constructor with the rule of the wire; `from_config` only decides which
-    /// section and which name the selected kind answers for. A configured
-    /// provider of the user's own arrives here with its section and the name it
-    /// goes by, and the configuration file named in the diagnostics.
-    pub(crate) fn from_parts_with_source(
+    /// The one constructor that fills the fields, with the sampling keys of
+    /// the section told to ride the body or not.
+    fn from_parts_sending_sampling_keys(
         label: String,
         entry: ProviderEntry,
         source: &ConfigSource,
+        sampling_keys: bool,
     ) -> Result<Self> {
         // Keyless when there is NO `api_key_env`, neither written nor a default
         // of the kind: no header is sent. A configured variable that is unset
@@ -113,13 +145,17 @@ impl CodexProvider {
             client,
             context,
             kind_label: label,
+            sampling_keys,
         })
     }
 
     /// The body of the request, from the history and the tools: each sampling
     /// key is written only when it is set — an absent key is omitted, so the
     /// server applies its own default — while the keys the wire is named for
-    /// (`model`, `stream`, `messages`, `tools`) are always there.
+    /// (`model`, `stream`, `messages`, `tools`) are always there. Which keys
+    /// come into the question at all says `sampling_keys`: the kind `codex`
+    /// sends the temperature alone (see `from_codex_config`), a section the
+    /// configured construction carries sends the ones it wrote.
     fn build_body(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let mut body = json!({
             "model": self.model,
@@ -132,26 +168,28 @@ impl CodexProvider {
         if let Some(t) = self.temperature {
             body["temperature"] = json!(t);
         }
-        if let Some(v) = self.max_tokens {
-            body["max_tokens"] = json!(v);
-        }
-        if let Some(v) = self.top_k {
-            body["top_k"] = json!(v);
-        }
-        if let Some(v) = self.top_p {
-            body["top_p"] = json!(v);
-        }
-        if let Some(v) = self.min_p {
-            body["min_p"] = json!(v);
-        }
-        if let Some(v) = self.repeat_penalty {
-            body["repeat_penalty"] = json!(v);
-        }
-        if let Some(v) = self.repeat_last_n {
-            body["repeat_last_n"] = json!(v);
-        }
-        if let Some(v) = self.seed {
-            body["seed"] = json!(v);
+        if self.sampling_keys {
+            if let Some(v) = self.max_tokens {
+                body["max_tokens"] = json!(v);
+            }
+            if let Some(v) = self.top_k {
+                body["top_k"] = json!(v);
+            }
+            if let Some(v) = self.top_p {
+                body["top_p"] = json!(v);
+            }
+            if let Some(v) = self.min_p {
+                body["min_p"] = json!(v);
+            }
+            if let Some(v) = self.repeat_penalty {
+                body["repeat_penalty"] = json!(v);
+            }
+            if let Some(v) = self.repeat_last_n {
+                body["repeat_last_n"] = json!(v);
+            }
+            if let Some(v) = self.seed {
+                body["seed"] = json!(v);
+            }
         }
         body
     }
@@ -486,12 +524,22 @@ mod tests {
     // ── The sampling keys of the wire, from the section ──────────────────────
     // (`src/ai/llamacpp.rs` carried them before the provider was folded into
     // this one; the bodies these tests ask for are the same on the wire, so
-    // they live here now, asked through `build_body`.)
+    // they live here now, asked through `build_body`. Who sends them is the
+    // matter of the flag: `from_config` serves the kind `codex` alone, which
+    // keeps the body it has always sent, so the tests build through
+    // `from_parts_with_source`, the constructor of the wire a configured
+    // provider and each of the four kinds arrive at.)
 
     /// A bare provider with no sampling key set, then `tweak` sets the ones a
     /// body test needs.
     fn bare_provider(tweak: impl FnOnce(&mut CodexProvider)) -> CodexProvider {
-        let mut p = provider_from("[provider]\nkind = \"codex\"\n\n[provider.codex]\n");
+        let entry = ProviderEntry::default();
+        let mut p = CodexProvider::from_parts_with_source(
+            "codex".to_string(),
+            entry,
+            &ConfigSource::default(),
+        )
+        .unwrap();
         p.max_tokens = None;
         p.top_k = None;
         p.top_p = None;
@@ -562,5 +610,55 @@ mod tests {
         assert_eq!(body["top_p"], json!(0.95_f32));
         assert_eq!(body["min_p"], json!(0.05_f32));
         assert_eq!(body["repeat_penalty"], json!(1.05_f32));
+    }
+
+    /// The flag the two constructors differ in: `codex`, through `from_config`,
+    /// sends none of the seven even where its section writes them all; a
+    /// provider built by the configured construction sends the ones its
+    /// section wrote.
+    #[test]
+    fn from_config_sends_no_sampling_key_and_the_configured_construction_does() {
+        let written = "max_tokens = 1024\ntemperature = 0.2\ntop_k = 80\ntop_p = 0.95\n\
+                       min_p = 0.05\nrepeat_penalty = 1.05\nrepeat_last_n = 64\nseed = 7\n";
+        let codex: Config = toml::from_str(&format!(
+            "[provider]\nkind = \"codex\"\n\n[provider.codex]\n{written}"
+        ))
+        .unwrap();
+        let body = CodexProvider::from_config(&codex, &ConfigSource::default())
+            .unwrap()
+            .build_body(&one_user(), &[]);
+        for k in [
+            "max_tokens",
+            "top_k",
+            "top_p",
+            "min_p",
+            "repeat_penalty",
+            "repeat_last_n",
+            "seed",
+        ] {
+            assert!(body.get(k).is_none(), "`codex` sends no sampling key: {k}");
+        }
+        // The other wire of the kind's section: the four kinds and a section
+        // of the user's own build with the keys riding along.
+        let entry = ProviderEntry {
+            temperature: Some(0.2),
+            max_tokens: Some(1024),
+            top_k: Some(80),
+            top_p: Some(0.95),
+            min_p: Some(0.05),
+            repeat_penalty: Some(1.05),
+            repeat_last_n: Some(64),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let body = CodexProvider::from_parts_with_source(
+            "llama.cpp".to_string(),
+            entry,
+            &ConfigSource::default(),
+        )
+        .unwrap()
+        .build_body(&one_user(), &[]);
+        assert_eq!(body["max_tokens"], json!(1024));
+        assert_eq!(body["seed"], json!(7));
     }
 }
