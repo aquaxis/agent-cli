@@ -3,6 +3,61 @@
 
 use super::*;
 
+/// The one screen's write order: a frame of the logo's animation, a prompt
+/// repaint and a printed line never interleave, so a frame is never cut by a
+/// repaint and a repaint never lands inside a frame. Re-entrant within a
+/// thread (the outermost take owns the mutex and keeps it until it drops), so a
+/// writer that calls another writer keeps the order.
+pub(super) struct ScreenGuard {
+    /// The nesting depth this guard was taken at (1 is the outermost).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) depth: usize,
+}
+
+impl ScreenGuard {
+    /// Whether this guard was taken inside another take on the same thread.
+    #[cfg(test)]
+    pub(super) fn depth_is_nested(&self) -> bool {
+        self.depth > 1
+    }
+}
+
+static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    /// The mutex guard the outermost `lock_screen` took on this thread, and the
+    /// nesting depth above it.
+    static SCREEN_HELD: std::cell::RefCell<(usize, Option<std::sync::MutexGuard<'static, ()>>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+/// Take the screen for the rest of this scope: one whole frame, one printed
+/// line, one repaint. Nested takes in the same thread do not block.
+pub(super) fn lock_screen() -> ScreenGuard {
+    let depth = SCREEN_HELD.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.0 == 0 {
+            state.1 = Some(SCREEN.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        state.0 += 1;
+        state.0
+    });
+    ScreenGuard { depth }
+}
+
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        SCREEN_HELD.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.0 -= 1;
+            if state.0 == 0 {
+                // The outermost guard: hand the screen back.
+                state.1 = None;
+            }
+        });
+    }
+}
+
 /// In raw mode, the terminal does not convert LF to CR+LF. These helpers ensure
 /// line endings include CR so the cursor returns to column 0 after each newline.
 ///
@@ -30,6 +85,7 @@ pub(super) fn stream_println(raw: bool, msg: &str) {
 
 /// The screen half of the two above.
 fn put_out_line(raw: bool, msg: &str) {
+    let _screen = lock_screen();
     if zone_armed() {
         // The armed zone owns the screen: the record is the sole truth and
         // the beat will surface this line with its next repaint.
@@ -50,6 +106,7 @@ fn put_out_line(raw: bool, msg: &str) {
 /// Print a string to stdout, replacing LF with CR+LF (no trailing newline added).
 pub(super) fn raw_print_str(raw: bool, msg: &str) {
     crate::scroll::record(msg);
+    let _screen = lock_screen();
     if zone_armed() {
         return;
     }
@@ -78,6 +135,7 @@ pub(super) fn stream_eprintln(raw: bool, msg: &str) {
 
 /// The screen half of the two above.
 fn put_err_line(raw: bool, msg: &str) {
+    let _screen = lock_screen();
     if zone_armed() {
         return;
     }
@@ -96,6 +154,7 @@ fn put_err_line(raw: bool, msg: &str) {
 /// Print a string to stderr, replacing LF with CR+LF (no trailing newline added).
 pub(super) fn raw_eprint(raw: bool, msg: &str) {
     crate::scroll::record(msg);
+    let _screen = lock_screen();
     if zone_armed() {
         return;
     }

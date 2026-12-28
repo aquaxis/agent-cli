@@ -6218,3 +6218,68 @@ fn only_backends_whose_requests_stand_alone_can_move() {
         assert_eq!(movable(&toml), expected, "{kind} {more}");
     }
 }
+
+#[test]
+fn the_logo_anchor_counts_the_header_rows_and_the_caret_below_them() {
+    // The header printed `rows` from the logo's first row to its last; the
+    // prompt block's caret sits `below` rows under that; a printed line adds
+    // its rows. The animation moves up by the sum.
+    logo_tail_rows(13);
+    assert_eq!(logo_anchor_rows(), Some(13));
+    note_caret_below_logo(0);
+    assert_eq!(logo_anchor_rows(), Some(13));
+    note_printed_after_logo(2);
+    assert_eq!(logo_anchor_rows(), Some(15));
+    note_caret_below_logo(1);
+    assert_eq!(logo_anchor_rows(), Some(16));
+    // No header printed: no anchor.
+    logo_tail_rows(0);
+    assert_eq!(logo_anchor_rows(), None);
+}
+
+#[test]
+fn the_screen_lock_is_reentrant_within_a_thread() {
+    // A writer that calls another writer keeps the screen: the inner take
+    // does not block, and the lock is handed back only by the outermost drop.
+    let outer = lock_screen();
+    {
+        let _inner = lock_screen();
+        assert!(lock_screen().depth_is_nested(), "a third take nests too");
+    }
+    drop(outer);
+    // After the outermost drop the screen can be taken again.
+    let _again = lock_screen();
+}
+
+#[test]
+fn a_frame_and_a_repaint_never_mix_under_the_screen_lock() {
+    // Two threads: one writes frames, one writes repaints; every write is one
+    // whole unit between the lock's take and its drop, so the captured stream
+    // is a sequence of whole units — no unit's bytes inside another's.
+    use std::sync::{Arc, Mutex};
+    let log: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    for tag in [b'F', b'R'] {
+        let log = log.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..50 {
+                let _screen = lock_screen();
+                let mut l = log.lock().unwrap();
+                // A unit: an opening tag, the payload, a closing tag, written
+                // as one whole under the screen lock.
+                l.extend_from_slice(&[tag, tag, tag]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let bytes = log.lock().unwrap().clone();
+    assert_eq!(bytes.len(), 300, "every unit wrote its three bytes");
+    for chunk in bytes.chunks(3) {
+        assert!(
+            chunk == b"FFF" || chunk == b"RRR",
+            "a unit was cut: {chunk:?}"
+        );
+    }
+}

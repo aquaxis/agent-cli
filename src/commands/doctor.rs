@@ -17,6 +17,9 @@ pub async fn doctor(cfg: &mut Config, source: &ConfigSource) -> Result<()> {
     for line in logo_theme_report(&cfg.ui.logo_theme) {
         println!("{line}");
     }
+    for line in logo_animation_report(&cfg.ui.logo_animation) {
+        println!("{line}");
+    }
     let mut all_ok = check_mcp_servers(cfg).await;
     // Before normalization so opencode-go appears as-is.
     all_ok &= check_provider_kind(cfg);
@@ -328,6 +331,21 @@ pub(super) fn logo_theme_report(logo_theme: &str) -> Vec<String> {
         vec![format!(
             "[doctor] logo theme       : ocean ([ui] logo_theme \"{logo_theme}\" is not one of {}, {} or {}; the default is shown)",
             known[0], known[1], known[2]
+        )]
+    }
+}
+
+/// The line `doctor` prints on `[ui] logo_animation`: the style in use, or
+/// the default with the reason when the written name is not one of the six.
+/// Pure, so it is a unit test.
+pub(super) fn logo_animation_report(logo_animation: &str) -> Vec<String> {
+    let known = crate::app::logo_animations();
+    if known.contains(&logo_animation) {
+        vec![format!("[doctor] logo animation   : {logo_animation}")]
+    } else {
+        vec![format!(
+            "[doctor] logo animation   : decode ([ui] logo_animation \"{logo_animation}\" is not one of {}; the default is shown)",
+            known.join(", ")
         )]
     }
 }

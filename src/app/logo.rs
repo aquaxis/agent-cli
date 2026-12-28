@@ -285,5 +285,277 @@ pub fn block(width: usize, utf8: bool, depth: Depth, theme: Theme) -> Vec<String
     lines
 }
 
+/// The four animation styles of the script, in the order it names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    Decode,
+    Sweep,
+    Glitch,
+    Flow,
+}
+
+/// The names of the four styles, in the order the script names them.
+pub const STYLE_NAMES: [&str; 4] = ["decode", "sweep", "glitch", "flow"];
+
+/// Every value `[ui] logo_animation` accepts: the four styles, `random` and
+/// `none`.
+pub const ANIMATION_SETTINGS: [&str; 6] = ["decode", "sweep", "glitch", "flow", "random", "none"];
+
+impl Style {
+    /// The style named `name`; `None` for any other word.
+    pub fn from_name(name: &str) -> Option<Style> {
+        match name {
+            "decode" => Some(Style::Decode),
+            "sweep" => Some(Style::Sweep),
+            "glitch" => Some(Style::Glitch),
+            "flow" => Some(Style::Flow),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Style::Decode => "decode",
+            Style::Sweep => "sweep",
+            Style::Glitch => "glitch",
+            Style::Flow => "flow",
+        }
+    }
+}
+
+/// The characters the script's noise is drawn from: the block shades need a
+/// UTF-8 terminal.
+pub const NOISE_UTF8: &str = "01<>/\\|#$%&*+=?░▒▓▚▞";
+pub const NOISE_ASCII: &str = "01<>/\\|#$%&*+=?";
+
+/// A tiny deterministic generator for the frames' noise: the same seed gives
+/// the same frames, so a test can pin them and the animation of a start differs
+/// from one run to the next. Xorshift64*.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        // Zero is the one fixed point of the generator.
+        Rng(seed | 1)
+    }
+
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A number in `0..bound`.
+    pub fn below(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next() % bound as u64) as usize
+    }
+}
+
+/// The step of every frame of `style` for a logo whose gradient is `span` long,
+/// exactly the loop bounds of the script.
+pub fn steps(style: Style, span: usize) -> Vec<usize> {
+    match style {
+        Style::Sweep => (0..span + 7).step_by(5).collect(),
+        Style::Decode => (2..span + 24).step_by(4).collect(),
+        Style::Glitch => vec![12, 12, 11, 10, 9, 8, 7, 0, 0, 0, 9, 6, 0, 0, 4, 2],
+        Style::Flow => (0..span * 2).step_by(5).collect(),
+    }
+}
+
+/// How long a frame of `style` is held, in milliseconds: the script's own
+/// pauses.
+pub fn frame_delay_ms(style: Style) -> u64 {
+    match style {
+        Style::Glitch => 40,
+        _ => 20,
+    }
+}
+
+/// One frame of `style` at step `n`: the rows as the script's `draw` composes
+/// them, each row erased to its end and indented by the pad the mode gives it,
+/// each glyph in its colour with the colour written only when it changes, the
+/// row ended by a reset. `rows` are the unindented rows of the layout, `widest`
+/// the widest of them.
+#[allow(clippy::too_many_arguments)]
+pub fn frame(
+    style: Style,
+    n: usize,
+    rows: &[String],
+    widest: usize,
+    depth: Depth,
+    theme: Theme,
+    utf8: bool,
+    rng: &mut Rng,
+) -> Vec<String> {
+    let count = rows.len();
+    let span = span(widest, count);
+    let noise = if utf8 { NOISE_UTF8 } else { NOISE_ASCII };
+    let noise_chars: Vec<char> = noise.chars().collect();
+    rows.iter()
+        .enumerate()
+        .map(|(y, line)| {
+            let mut out = String::from("\x1b[K");
+            let mut pad = INDENT.to_string();
+            if style == Style::Glitch && rng.below(12) < n {
+                pad = " ".repeat(rng.below(5));
+            }
+            out.push_str(&pad);
+            let mut last: Option<String> = None;
+            for (x, glyph) in line.chars().enumerate() {
+                if glyph == ' ' {
+                    out.push(' ');
+                    continue;
+                }
+                let p = x + y * 2;
+                let q = if style == Style::Flow {
+                    let q = (p + n) % (span * 2).max(1);
+                    if q > span {
+                        span * 2 - q
+                    } else {
+                        q
+                    }
+                } else {
+                    p
+                };
+                let (mut r, mut g, mut b) = gradient(q, span, theme.stops);
+                if FRAME.contains(glyph) {
+                    let (r2, g2, b2) = darken((r, g, b));
+                    r = r2;
+                    g = g2;
+                    b = b2;
+                }
+                let mut glyph = glyph;
+                match style {
+                    Style::Sweep => {
+                        let d = n.abs_diff(p);
+                        if d < 7 {
+                            let w = (7 - d) * 12;
+                            let lift = |c: u8| -> u8 {
+                                (i32::from(c) + (255 - i32::from(c)) * w as i32 / 100) as u8
+                            };
+                            r = lift(r);
+                            g = lift(g);
+                            b = lift(b);
+                        }
+                    }
+                    Style::Decode => {
+                        if n < p {
+                            out.push(' ');
+                            continue;
+                        }
+                        let d = n - p;
+                        if d < 18 {
+                            glyph = noise_chars[rng.below(noise_chars.len())];
+                            let (r2, g2, b2) = gradient(p, span, theme.stops);
+                            r = r2;
+                            g = g2;
+                            b = b2;
+                            if d < 4 {
+                                let light = |c: u8| ((i32::from(c) + 510) / 3) as u8;
+                                r = light(r);
+                                g = light(g);
+                                b = light(b);
+                            }
+                        } else if d < 24 {
+                            let half = |c: u8| ((i32::from(c) + 255) / 2) as u8;
+                            r = half(r);
+                            g = half(g);
+                            b = half(b);
+                        }
+                    }
+                    Style::Glitch => {
+                        if rng.below(40) < n {
+                            glyph = noise_chars[rng.below(noise_chars.len())];
+                            r = 255;
+                            g = 255;
+                            b = 255;
+                        } else if pad.chars().count() < 2 {
+                            r = 255;
+                            g = 60;
+                            b = 110;
+                        } else if pad.chars().count() > 2 {
+                            r = 60;
+                            g = 240;
+                            b = 255;
+                        }
+                    }
+                    Style::Flow => {}
+                }
+                let esc = escape((r, g, b), depth);
+                if last.as_deref() != Some(&esc) {
+                    out.push_str(&esc);
+                    last = Some(esc);
+                }
+                out.push(glyph);
+            }
+            out.push_str("\x1b[0m");
+            out
+        })
+        .collect()
+}
+
+/// The frames of an animation of `style`: every step of the script's schedule
+/// as a frame, and the last frame the logo itself, as the script's `final`
+/// draw gives it.
+pub fn animation(
+    style: Style,
+    rows: &[String],
+    widest: usize,
+    depth: Depth,
+    theme: Theme,
+    utf8: bool,
+    seed: u64,
+) -> Vec<(Vec<String>, u64)> {
+    let mut rng = Rng::new(seed);
+    let span = span(widest, rows.len());
+    let mut frames: Vec<(Vec<String>, u64)> = steps(style, span)
+        .into_iter()
+        .map(|n| {
+            (
+                frame(style, n, rows, widest, depth, theme, utf8, &mut rng),
+                frame_delay_ms(style),
+            )
+        })
+        .collect();
+    frames.push((colored_rows(rows, depth, theme), 0));
+    frames
+}
+
+/// Which style an animation setting asks for: `None` for `none`, a random one
+/// of the four for `random`, the named one otherwise; an unknown word is the
+/// default `decode`.
+pub fn style_of(setting: &str, seed: u64) -> Option<Style> {
+    match setting {
+        "none" => None,
+        "random" => {
+            let names = STYLE_NAMES;
+            Some(
+                Style::from_name(names[Rng::new(seed).below(names.len())]).unwrap_or(Style::Decode),
+            )
+        }
+        other => Some(Style::from_name(other).unwrap_or(Style::Decode)),
+    }
+}
+
+/// Whether the animation plays, by the script's rule for its own frames: a
+/// terminal with colour and a screen wide and tall enough for the layout
+/// (`rows + 4` lines, `width + 4` columns). Pure, so the condition is a unit
+/// test; the caller reads the terminal and the depth.
+pub fn animation_fits(
+    width: usize,
+    height: usize,
+    widest: usize,
+    rows: usize,
+    depth: Depth,
+) -> bool {
+    depth != Depth::None && height > rows + 3 && width >= widest + 4
+}
+
 #[cfg(test)]
 mod tests;

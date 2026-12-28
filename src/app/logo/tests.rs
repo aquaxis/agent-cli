@@ -324,3 +324,173 @@ fn the_color_is_written_only_when_it_changes() {
         "fewer sequences than glyphs: {seqs} < {glyphs}"
     );
 }
+
+fn side_rows() -> (Vec<String>, usize) {
+    let rows = Layout::SideBySide.rows();
+    let widest = rows
+        .iter()
+        .map(|r| crate::editor::str_display_width(r))
+        .max()
+        .unwrap_or(0);
+    (rows, widest)
+}
+
+#[test]
+fn the_animation_styles_are_the_four_of_the_script_and_the_setting_values() {
+    assert_eq!(STYLE_NAMES, ["decode", "sweep", "glitch", "flow"]);
+    assert_eq!(
+        ANIMATION_SETTINGS,
+        ["decode", "sweep", "glitch", "flow", "random", "none"]
+    );
+    for name in STYLE_NAMES {
+        assert_eq!(Style::from_name(name).unwrap().name(), name);
+    }
+    assert!(Style::from_name("sparkle").is_none());
+}
+
+#[test]
+fn the_frame_schedule_is_that_of_the_script() {
+    // The script's loop bounds: sweep h = 0..span+7 step 5, decode 2..span+24
+    // step 4, flow 0..span*2 step 5, glitch its fixed list.
+    let span = 66 + 12; // the side-by-side face at 120 columns: 66 wide, 6 rows
+    assert_eq!(
+        steps(Style::Sweep, span),
+        (0..span + 7).step_by(5).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        steps(Style::Decode, span),
+        (2..span + 24).step_by(4).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        steps(Style::Flow, span),
+        (0..span * 2).step_by(5).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        steps(Style::Glitch, span),
+        [12, 12, 11, 10, 9, 8, 7, 0, 0, 0, 9, 6, 0, 0, 4, 2]
+    );
+    assert_eq!(frame_delay_ms(Style::Glitch), 40);
+    for style in [Style::Decode, Style::Sweep, Style::Flow] {
+        assert_eq!(frame_delay_ms(style), 20);
+    }
+}
+
+#[test]
+fn the_last_frame_of_every_animation_is_the_logo_itself() {
+    let (rows, widest) = side_rows();
+    for style in [Style::Decode, Style::Sweep, Style::Glitch, Style::Flow] {
+        let frames = animation(
+            style,
+            &rows,
+            widest,
+            Depth::TrueColor,
+            theme("ocean"),
+            true,
+            7,
+        );
+        let (last, delay) = frames.last().unwrap();
+        assert_eq!(*delay, 0, "{style:?}: the last frame is held");
+        assert_eq!(
+            last,
+            &colored_rows(&rows, Depth::TrueColor, theme("ocean")),
+            "{style:?}: the last frame is the coloured logo"
+        );
+        assert!(
+            frames.len() > 1,
+            "{style:?}: the animation has frames before the logo"
+        );
+    }
+}
+
+#[test]
+fn the_first_frame_of_decode_and_glitch_differs_from_the_logo() {
+    let (rows, widest) = side_rows();
+    let logo = colored_rows(&rows, Depth::TrueColor, theme("ocean"));
+    for style in [Style::Decode, Style::Glitch] {
+        let frames = animation(
+            style,
+            &rows,
+            widest,
+            Depth::TrueColor,
+            theme("ocean"),
+            true,
+            11,
+        );
+        assert_ne!(
+            &frames[0].0, &logo,
+            "{style:?}: the first frame shows noise, not the logo"
+        );
+    }
+}
+
+#[test]
+fn the_sweep_and_flow_frames_are_those_of_the_script() {
+    // Captured from the script on a true-colour terminal of 120 columns; the
+    // concatenated frames (each row ended by CR+LF) equal the script's bytes
+    // for the two styles whose frames carry no random noise.
+    let (rows, widest) = side_rows();
+    for (style, name) in [
+        (Style::Sweep, "anim_sweep_120"),
+        (Style::Flow, "anim_flow_120"),
+    ] {
+        let frames = animation(
+            style,
+            &rows,
+            widest,
+            Depth::TrueColor,
+            theme("ocean"),
+            true,
+            1,
+        );
+        let mut out = Vec::new();
+        for (frame_rows, _) in &frames {
+            for r in frame_rows {
+                out.extend_from_slice(r.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        let stored: &[u8] = match name {
+            "anim_sweep_120" => include_bytes!("../../../tests/logo/fixtures/anim_sweep_120.bin"),
+            _ => include_bytes!("../../../tests/logo/fixtures/anim_flow_120.bin"),
+        };
+        assert_eq!(
+            out.as_slice(),
+            stored,
+            "{name}: the frames differ from the script's"
+        );
+    }
+}
+
+#[test]
+fn the_style_setting_picks_a_style_and_none_gives_no_animation() {
+    assert_eq!(style_of("decode", 1), Some(Style::Decode));
+    assert_eq!(style_of("sweep", 1), Some(Style::Sweep));
+    assert_eq!(style_of("glitch", 1), Some(Style::Glitch));
+    assert_eq!(style_of("flow", 1), Some(Style::Flow));
+    assert_eq!(style_of("none", 1), None);
+    // random is one of the four, the same for the same seed.
+    let a = style_of("random", 42).unwrap();
+    assert!(STYLE_NAMES.contains(&a.name()));
+    assert_eq!(style_of("random", 42), Some(a));
+    // An unknown word falls back to the default, decode.
+    assert_eq!(style_of("sparkle", 1), Some(Style::Decode));
+}
+
+#[test]
+fn the_animation_plays_only_where_the_script_plays_it() {
+    let (_, widest) = side_rows();
+    // The script's rule: lines > rows + 3, columns >= width + 4, colour on.
+    assert!(animation_fits(120, 40, widest, 6, Depth::TrueColor));
+    assert!(!animation_fits(120, 40, widest, 6, Depth::None));
+    assert!(!animation_fits(widest + 3, 40, widest, 6, Depth::TrueColor));
+    assert!(animation_fits(widest + 4, 40, widest, 6, Depth::TrueColor));
+    assert!(!animation_fits(120, 9, widest, 6, Depth::TrueColor));
+    assert!(animation_fits(120, 10, widest, 6, Depth::TrueColor));
+}
+
+#[test]
+fn the_noise_is_the_scripts_alphabet_with_the_block_shades_only_in_utf8() {
+    assert!(NOISE_UTF8.starts_with(NOISE_ASCII));
+    assert_eq!(NOISE_ASCII, "01<>/\\|#$%&*+=?");
+    assert!(NOISE_UTF8.chars().count() > NOISE_ASCII.chars().count());
+}

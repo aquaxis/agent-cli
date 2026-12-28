@@ -46,6 +46,26 @@ fn the_logo_theme_defaults_to_ocean_and_parses_every_theme() {
 }
 
 #[test]
+fn the_logo_animation_defaults_to_decode_and_parses_every_style() {
+    let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+    assert_eq!(cfg.ui.logo_animation, "decode", "the default style");
+    let bare: Config = toml::from_str("[provider]\nkind = \"claude\"\n").unwrap();
+    assert_eq!(
+        bare.ui.logo_animation, "decode",
+        "absent from an older file"
+    );
+    let sweep: Config =
+        toml::from_str("[provider]\nkind = \"claude\"\n\n[ui]\nlogo_animation = \"sweep\"\n")
+            .unwrap();
+    assert_eq!(sweep.ui.logo_animation, "sweep");
+    // An unknown name is not refused by the parser; the logo shows the default.
+    let odd: Config =
+        toml::from_str("[provider]\nkind = \"claude\"\n\n[ui]\nlogo_animation = \"sparkle\"\n")
+            .unwrap();
+    assert_eq!(odd.ui.logo_animation, "sparkle");
+}
+
+#[test]
 fn local_path_in_found_only_when_file_exists() {
     let dir = tempfile::tempdir().unwrap();
     // No `.agent-cli/config.toml` yet.

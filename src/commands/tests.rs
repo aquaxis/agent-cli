@@ -1,5 +1,5 @@
 use super::doctor::{api_key_verdict, provider_kind_verdict, Verdict};
-use super::doctor::{clipboard_report, logo_theme_report};
+use super::doctor::{clipboard_report, logo_animation_report, logo_theme_report};
 use super::launch::{start_sub_agent_with, startable};
 use super::peers::{aggregate_groups, ask_and_receive};
 use super::*;
@@ -137,6 +137,28 @@ fn the_logo_theme_report_names_the_theme_or_the_default_with_the_reason() {
         lines[0]
     );
     assert!(lines[0].contains("[ui] logo_theme \"gold\" is not one of ocean, ember or matrix"));
+}
+
+#[test]
+fn the_logo_animation_report_names_the_style_or_the_default_with_the_reason() {
+    assert_eq!(
+        logo_animation_report("sweep"),
+        ["[doctor] logo animation   : sweep"]
+    );
+    assert_eq!(
+        logo_animation_report("none"),
+        ["[doctor] logo animation   : none"]
+    );
+    let lines = logo_animation_report("sparkle");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("[doctor] logo animation   : decode ("),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains(
+        "[ui] logo_animation \"sparkle\" is not one of decode, sweep, glitch, flow, random, none"
+    ));
 }
 
 #[test]

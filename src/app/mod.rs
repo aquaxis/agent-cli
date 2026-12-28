@@ -36,7 +36,13 @@ mod input_loop;
 mod keys;
 mod line_loop;
 mod logo;
+mod logo_anim;
+use self::logo_anim::*;
 pub use logo::theme_names as logo_themes;
+/// The values `[ui] logo_animation` accepts, for `doctor`.
+pub fn logo_animations() -> [&'static str; 6] {
+    logo::ANIMATION_SETTINGS
+}
 mod output;
 mod overlay;
 mod paint;
@@ -445,7 +451,7 @@ impl Session {
             (None, None)
         };
 
-        print_header(
+        let logo_animation = print_header(
             &self.who.id,
             self.who.name.as_deref(),
             &self.config.provider.kind,
@@ -455,8 +461,13 @@ impl Session {
             HeaderColours {
                 theme: &state.theme,
                 logo_theme: &self.config.ui.logo_theme,
+                logo_animation: &self.config.ui.logo_animation,
             },
         );
+        // The logo's animation runs on a task of its own, beside the input
+        // loop: the prompt is drawn and the keys are read while the logo
+        // animates, and nothing after the logo waits for it.
+        let logo_task = logo_animation.map(|plan| tokio::spawn(run_logo_animation(plan)));
 
         // Agent task, or the Team in its place
         let (agent_handle, approval_tx) =
@@ -529,6 +540,7 @@ impl Session {
             ipc_task: self.ipc_task,
             stdin_task,
             display_task,
+            logo_task,
         }
     }
 
@@ -681,6 +693,7 @@ struct Running {
     ipc_task: tokio::task::JoinHandle<()>,
     stdin_task: tokio::task::JoinHandle<()>,
     display_task: tokio::task::JoinHandle<()>,
+    logo_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Running {
@@ -732,6 +745,12 @@ impl Running {
         crate::shell::commands_ended().await;
         // event_tx is dropped when the agent closure ends, causing display_task to exit
         let _ = self.display_task.await;
+        // The logo's animation is bounded by its own frames; the session ending
+        // does not wait for it.
+        if let Some(task) = self.logo_task {
+            task.abort();
+            let _ = task.await;
+        }
 
         // IPC server and registry handle are auto-cleaned on Drop, but explicit cleanup
         // is harmless and ensures thoroughness.

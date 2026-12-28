@@ -621,6 +621,11 @@ pub struct UiConfig {
     /// `"matrix"`. An unknown name is the first, `"ocean"`.
     #[serde(default = "default_logo_theme")]
     pub logo_theme: String,
+    /// The animation of the startup logo: `"decode"`, `"sweep"`, `"glitch"`,
+    /// `"flow"`, `"random"` or `"none"`. An unknown name is the default,
+    /// `"decode"`.
+    #[serde(default = "default_logo_animation")]
+    pub logo_animation: String,
 }
 
 impl Default for UiConfig {
@@ -635,12 +640,17 @@ impl Default for UiConfig {
             mouse_select: default_mouse_select(),
             copy_command: String::new(),
             logo_theme: default_logo_theme(),
+            logo_animation: default_logo_animation(),
         }
     }
 }
 
 fn default_logo_theme() -> String {
     "ocean".to_string()
+}
+
+fn default_logo_animation() -> String {
+    "decode".to_string()
 }
 
 fn default_show_thinking() -> String {

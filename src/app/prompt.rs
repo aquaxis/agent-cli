@@ -306,6 +306,7 @@ impl PromptRenderer {
         self.spare_rows = 0;
         self.peer_face.clear();
         self.painted = None;
+        note_caret_below_logo(0);
     }
 
     /// [`Self::refold`] at the terminal's present size, asked for only when
@@ -415,6 +416,7 @@ impl PromptRenderer {
     /// shutdown — absorb them, so the next print lands directly below the log.
     pub(super) fn clear_block(&mut self, stdout: &mut impl Write, keep_spare: bool) {
         use crossterm::cursor::MoveUp;
+        let _screen = lock_screen();
         // The armed zone: the beat owns the rows above the span and the
         // shared cursor is parked on the pinned prompt's caret — the
         // relative repair (MoveUp + clear downward) would cut into the wrong
@@ -448,6 +450,7 @@ impl PromptRenderer {
         self.spare_rows = spare_after_clear(keep_spare, self.spare_rows);
         self.peer_face.clear();
         let _ = stdout.flush();
+        note_caret_below_logo(0);
     }
 
     /// Finalize a submitted line: clear the in-progress (cursor-positioned)
@@ -467,6 +470,7 @@ impl PromptRenderer {
         line: &str,
     ) -> Hold {
         use crossterm::style::Print;
+        let _screen = lock_screen();
         // The armed zone: the echo belongs to the record and the beat
         // surfaces it — writing here would cut into or scroll the standing
         // shape the zone owns.
@@ -494,7 +498,11 @@ impl PromptRenderer {
         // The echo bypasses the seam, so its rows come off the hold here; an
         // echo whose rows cannot be measured (a control character) holds
         // nothing.
-        hold.freed = match printed_rows(&format!("{prompt}{line}"), Self::terminal_width()) {
+        let echoed = printed_rows(&format!("{prompt}{line}"), Self::terminal_width());
+        if let Some(rows) = echoed {
+            note_printed_after_logo(usize::from(rows));
+        }
+        hold.freed = match echoed {
             Some(rows) => anchor_hold(hold.freed, u64::from(rows)),
             None => 0,
         };
@@ -637,6 +645,10 @@ impl PromptRenderer {
             blank,
             narrowed,
         });
+        // The caret sits `cursor_row` rows below the block's top row, and the
+        // block's top sits `spare_rows` below the row the header left the
+        // cursor on (the owned blank rows above the block).
+        note_caret_below_logo(usize::from(self.cursor_row) + usize::from(self.spare_rows));
     }
 
     /// Lay the spare rows out for a later change of the width; `joined` is the
@@ -809,6 +821,7 @@ impl PromptRenderer {
 /// and the rest apart, so its descriptor is written to directly.
 pub(super) fn put_frame(stdout: &mut std::io::Stdout, frame: &[u8]) {
     use std::os::fd::AsFd;
+    let _screen = lock_screen();
     let unit = synchronized(frame);
     let mut out = stdout.lock();
     let _ = out.flush();
@@ -975,12 +988,59 @@ pub(super) fn seam_note_line(msg: &str) {
         .map(u64::from)
         .unwrap_or(SEAM_POISON);
     SEAM_ROWS.fetch_add(add, Ordering::SeqCst);
+    if add < SEAM_POISON {
+        note_printed_after_logo(add as usize);
+    }
 }
 
 /// Mark the count unknown: a partial line moved the cursor by an amount the
 /// seam does not track.
 pub(super) fn seam_poison() {
     SEAM_ROWS.fetch_add(SEAM_POISON, Ordering::SeqCst);
+}
+
+/// Where the startup logo's first row stands relative to the cursor, for the
+/// animation that redraws the logo in place above the prompt.
+///
+/// `LOGO_TAIL_ROWS` is the number of rows the header printed from the logo's
+/// first row to its last one: the face's rows, the blank line, the version and
+/// the session data. `CARET_BELOW_LOGO` is how many rows the prompt block has
+/// painted between that last header row and the caret. `PRINTED_AFTER_LOGO`
+/// counts the rows printed since the header (an echo, a notice, a streamed
+/// line). The sum is the rows from the cursor up to the logo's first row, so
+/// the animation can move there and back without knowing the screen's height.
+static LOGO_TAIL_ROWS: AtomicUsize = AtomicUsize::new(0);
+static CARET_BELOW_LOGO: AtomicUsize = AtomicUsize::new(0);
+static PRINTED_AFTER_LOGO: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the rows the header printed from the logo's first row to its last
+/// one, and start the count of rows printed after it from zero.
+pub(super) fn logo_tail_rows(rows: usize) {
+    LOGO_TAIL_ROWS.store(rows, Ordering::SeqCst);
+    PRINTED_AFTER_LOGO.store(0, Ordering::SeqCst);
+    CARET_BELOW_LOGO.store(0, Ordering::SeqCst);
+}
+
+/// Count a row the prompt block has painted below the header's last row.
+pub(super) fn note_caret_below_logo(rows: usize) {
+    CARET_BELOW_LOGO.store(rows, Ordering::SeqCst);
+}
+
+/// Count rows printed after the header (a line the seam put on the screen, an
+/// echo, a streamed line).
+pub(super) fn note_printed_after_logo(rows: usize) {
+    PRINTED_AFTER_LOGO.fetch_add(rows, Ordering::SeqCst);
+}
+
+/// The rows from the cursor up to the startup logo's first row, or `None` when
+/// no header was printed (`[ui] logo_animation = "none"`, or a start without
+/// the logo).
+pub(super) fn logo_anchor_rows() -> Option<usize> {
+    let tail = LOGO_TAIL_ROWS.load(Ordering::SeqCst);
+    if tail == 0 {
+        return None;
+    }
+    Some(tail + CARET_BELOW_LOGO.load(Ordering::SeqCst) + PRINTED_AFTER_LOGO.load(Ordering::SeqCst))
 }
 
 #[cfg(test)]

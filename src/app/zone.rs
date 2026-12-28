@@ -234,6 +234,7 @@ pub(super) fn zone_disarm() {
         return;
     };
     let seq = zone_disarm_frame(z.width.max(1) as usize, z.height, z.painted_top);
+    let _screen = lock_screen();
     let out = std::io::stdout();
     let mut out = out.lock();
     let _ = out.write_all(seq.as_bytes());
@@ -283,6 +284,7 @@ pub(super) fn zone_disarm_frame(width: usize, height: u16, painted_top: u16) -> 
 /// Park the caret where the renderer last placed it. Every zone write ends
 /// here, so the caret never wanders while the turn runs.
 pub(super) fn zone_park() {
+    let _screen = lock_screen();
     let (col, row) = {
         let guard = lock_zone();
         match guard.as_ref() {
@@ -395,6 +397,7 @@ pub(super) fn zone_beat(block_rows: &[String]) {
     // binds the same arithmetic the beat paints).
     let plan = zone_beat_plan(span_top, block_n, peers_n);
     let (block_home, peers_top, sweep_to) = (plan.block_home, plan.peers_top, plan.sweep_to);
+    let _screen = lock_screen();
     let out = std::io::stdout();
     let mut out = out.lock();
     // Everything above the span belongs to the beat: erase the whole region
@@ -599,6 +602,7 @@ pub(super) fn zone_paint_span(
     // last row is the screen's bottom row and the wrapped content fills the
     // span downward from its top.
     let base = (height - span_n as u16) as usize;
+    let _screen = lock_screen();
     let out = std::io::stdout();
     let mut out = out.lock();
     let mut seq = String::new();

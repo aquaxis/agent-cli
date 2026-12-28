@@ -182,6 +182,7 @@ impl ScrollOverlay {
         // armed turn zone stops writing (its bookkeeping keeps running) so a
         // turn's in-flight writes cannot land on the overlay's screen.
         zone_hide();
+        set_overlay_active(true);
         self.active = true;
     }
 
@@ -195,6 +196,7 @@ impl ScrollOverlay {
         }
         let _ = stdout.execute(terminal::LeaveAlternateScreen);
         self.active = false;
+        set_overlay_active(false);
         // Back on the live screen: re-issue the armed turn zone's own margin
         // (the alternate screen the overlay just left consumed it), replay the
         // transcript tail into the region, and recompose the band + the park.
