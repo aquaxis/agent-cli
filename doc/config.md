@@ -159,11 +159,12 @@ run without a question. The sections of the other backends are filled in, except
 
 #### `llama.cpp` sampling keys
 
-These are accepted on any `[provider.*]` table and sent by the
-`llama.cpp` backend, and — on the same wire and by the same provider — by any
+These keys are read from any `[provider.*]` table, but they are sent only by
+`llama.cpp` and — on the same wire and by the same provider — by a
 [provider of your own](#a-provider-of-your-own-configured-providers) with
-`api = "openai"`. `max_tokens` is the exception (see above): `claude` and
-`opencode` on the `anthropic` wire use it too. The keys mirror the `llama-cli`
+`api = "openai"`. Written in the section of another built-in kind, as
+`[provider.codex]`, they have no effect. `max_tokens` is the exception (see
+above): `claude` and `opencode` on the `anthropic` wire use it too. The keys mirror the `llama-cli`
 flags of the same name.
 All are optional — omit a key and the server's own default applies.
 
