@@ -584,4 +584,5 @@ impl Provider for CodexCodeProvider {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/ai/codex_code.rs"]
 mod tests;

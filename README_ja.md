@@ -31,7 +31,7 @@
 - スクリプトから利用可能 — `agent-cli run` に質問をパイプで流し込む、あるいは稼働中のエージェントに `agent-cli ask <peer> <text>` で問い合わせて応答だけを標準出力で受け取れます。`agent-cli one-shot "<prompt>"` は 1 つのプロンプトに答えて終了します（REPL なし、他のエージェントからは利用不可）。スクリプトは 1 回の起動で必ず 1 つの回答を得られます（`--quiet` で回答本文のみを出力。エラーは標準エラー出力）。
 - 回答と通知はプロンプトの上に表示され、プロンプトは入力中の内容とともに再描画されます。
 - 確実なシャットダウン — `/quit`、`/exit`、`Ctrl+D`、`Ctrl+C`、`SIGTERM`、`SIGHUP`（端末を閉じたとき）のいずれでも終了し、IPC ソケットとレジストリのメタデータを自動的に後始末します。実行中の作業がなければ約 1 秒以内です。作業中のサブエージェントには停止のために 1 秒の猶予があり、その後は強制的に終了されます。
-- `agent-cli doctor` による自己診断と、`agent-cli selftest` による 5 段階のスモークテスト（Provider OK / bash ツール / IPC / 子プロセス登録 / 子プロセスの AI 応答）。
+- `agent-cli doctor` による自己診断と、ソースツリーの `cargo test --test selftest` による 5 段階のスモークテスト（Provider OK / bash ツール / IPC / 子プロセス登録 / 子プロセスの AI 応答）。
 - `agent-cli update` による自己アップデート — インストール先へソースからビルドし直します。既定は `main`、`--ref` で任意のタグ/ブランチを指定できます。`--check` は変更を加えずに最新リリースとの比較だけを報告します。
 - `agent-cli --setup-aiprj[=DIR]` による [aiprj](https://github.com/aquaxis/aiprj) のセットアップ — aiprj のインストーラーを実行します。既存の設定ファイルを置き換える前には確認します。[aiprj のセットアップ](#aiprj-のセットアップ) を参照してください。
 - MCP クライアント — 外部の Model Context Protocol サーバーを `[[mcp.servers]]` に宣言すると、起動時（対話式の起動では各サブエージェントの起動時）に **stdio**（サブプロセス）または **http**（URL への Streamable HTTP）でツールが検出され、`mcp__<server>__<tool>` としてエージェントに提供されます。`agent-cli mcp list` で確認できます。
@@ -85,7 +85,7 @@
 (`http://127.0.0.1:8080/v1`) と `model`(`strata`)は自動設定され、**API キーは
 設定されません**: ループバックのエンドポイントはキーを要求しないため、
 **`Authorization` ヘッダーは一切送信されません**。プロバイダの表示は常に
-**`strata`** です — 起動バナー、`agent-cli providers`、`selftest`、プロバイダ
+**`strata`** です — 起動バナー、`agent-cli providers`、プロバイダ
 エラーのいずれでも、載っている codex ワイヤではなく `strata` と表示されます。
 非ループバックホストにキー付きで公開した Strata には、自分の `api_key_env`
 を渡します。`[provider.strata]` で各フィールドを上書きすることもできます。
@@ -447,7 +447,6 @@ keep_recent_turns  = 6
 | `agent-cli providers` | バックエンドの状態を表示 |
 | `agent-cli doctor` | 設定 / API キー / 接続性 / レジストリ / `bash` を健全性チェック |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | `main`（または `--ref`）から再ビルドして置き換え（`cargo` でソースビルド） |
-| `agent-cli selftest [--provider <kind>]` | 5 段階のスモークテスト |
 | `agent-cli setup` | `~/.config/agent-cli/config.toml` がなければ、デフォルト値で作成 |
 | `agent-cli config show` | 現在の設定を表示 |
 | `agent-cli config edit` | `$EDITOR` で設定を開く |
@@ -745,14 +744,14 @@ cargo clippy --all-targets -- -D warnings
 agent-cli doctor
 
 # スモークテスト（5 段階: provider OK / bash / IPC / 子プロセス / 子プロセスの AI 応答）
-agent-cli selftest --provider claude
-agent-cli selftest --provider ollama
+cargo test --test selftest -- --provider claude
+cargo test --test selftest -- --provider ollama
 
 # 半自動の受け入れシナリオ（環境変数の有無で PASS / SKIP / FAIL を集計）
 scripts/manual_acceptance.sh
 ```
 
-`selftest` のステージ 1 は稼働中のバックエンドが必要です。ステージ 2–4（bash ツール、IPC 往復、子プロセス IPC）は外部依存なしで実行されます。ステージ 5 は動作するプロバイダーに加えて子プロセスの起動が必要です。
+スモークテストは `agent-cli` のコマンドではなく、ソースツリーのプログラムです。チェックアウトが必要で、`cargo test` だけでは起動しません。インストール済みの `agent-cli` しかない場合は `agent-cli doctor` を使ってください。ステージ 1 は稼働中のバックエンドが必要で、料金が発生することがあります。動作するプロバイダーに加えて子プロセスの起動が必要なステージ 5 も同様です。ステージ 2–4（bash ツール、IPC 往復、子プロセス IPC）は外部依存なしで実行されます。`--bin <path>` を付けると、ビルドしたばかりのプログラムの代わりにインストール済みのものを検証します。`--config <path>` はその設定ファイルを指定します。
 
 ## ペルソナ
 

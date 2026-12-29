@@ -60,9 +60,9 @@ If the server reports an error after the answer has begun, the prompt fails with
 
 ```bash
 ollama serve &
-# doctor and selftest check the config's provider.kind, or the one of --provider
+# both check the config's provider.kind, or the one of --provider
 agent-cli doctor --provider ollama
-agent-cli selftest --provider ollama
+cargo test --test selftest -- --provider ollama   # smoke test, in a checkout of the source
 ```
 
 If `doctor`'s `provider conn` step shows `OK (stream initiated)`, connectivity is healthy. Cloud-routed models (`*:cloud` tags) may have cold-start delays; the connectivity timeout is set to 60 seconds.

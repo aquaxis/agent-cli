@@ -5,6 +5,24 @@ use super::load::{create_new, write_default_by, DEFAULT_CONFIG};
 use super::*;
 use crate::theme::ColorMode;
 
+pub(crate) fn tests_default_config() -> &'static str {
+    DEFAULT_CONFIG
+}
+
+/// The section of `kind` in example/config.example.toml with the settings of
+/// `changes` laid over it, and `changes` alone. Where the example writes defaults
+/// only, a backend has to treat both alike.
+pub(crate) fn tests_example_entry(kind: &str, changes: &str) -> (ProviderEntry, ProviderEntry) {
+    let example: toml::Value =
+        toml::from_str(include_str!("../../example/config.example.toml")).unwrap();
+    let changes: toml::Value = toml::from_str(changes).unwrap();
+    let section = example["provider"][kind].clone();
+    (
+        merge(section, changes.clone()).try_into().unwrap(),
+        changes.try_into().unwrap(),
+    )
+}
+
 #[test]
 fn ui_selection_keys_default_to_on_and_the_terminals_own_clipboard() {
     let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
@@ -1271,9 +1289,9 @@ fn apply_strata_defaults_minimal_config() {
 kind = "strata"
 "#;
     let mut cfg: Config = toml::from_str(toml_src).unwrap();
-    cfg.apply_strata_defaults();
+    cfg.apply_codex_wire_defaults();
     // The kind stays "strata": the alias keeps its own name everywhere
-    // the provider is displayed (banner, registry, selftest, errors).
+    // the provider is displayed (banner, registry, errors).
     assert_eq!(cfg.provider.kind, "strata");
     let entry = cfg.provider.strata.as_ref().unwrap();
     assert_eq!(entry.base_url.as_deref(), Some("http://127.0.0.1:8080/v1"));
@@ -1293,7 +1311,7 @@ fn a_model_override_reaches_the_strata_entry() {
         let mut cfg: Config =
             toml::from_str(&format!("[provider]\nkind = \"codex\"\n{table}")).unwrap();
         cfg.apply_overrides(Some("strata"), Some("from-flag"));
-        cfg.apply_strata_defaults();
+        cfg.apply_codex_wire_defaults();
         let provider = crate::ai::build(&mut cfg, &ConfigSource::default()).unwrap();
         assert_eq!(provider.model(), "from-flag");
         assert_eq!(
@@ -1322,7 +1340,7 @@ api_key_env = "OPENAI_API_KEY"
 base_url    = "https://api.openai.com/v1"
 "#;
     let mut cfg: Config = toml::from_str(toml_src).unwrap();
-    cfg.apply_strata_defaults();
+    cfg.apply_codex_wire_defaults();
     // The kind stays "strata" (the alias must display as strata) and the
     // keyless defaults land in the strata slot, never in the codex table.
     assert_eq!(cfg.provider.kind, "strata");
@@ -1351,7 +1369,7 @@ api_key_env = "OPENAI_API_KEY"
 api_key_env = "STRATA_API_KEY"
 "#;
     let mut cfg2: Config = toml::from_str(toml_keyed).unwrap();
-    cfg2.apply_strata_defaults();
+    cfg2.apply_codex_wire_defaults();
     let entry2 = cfg2.provider.strata.as_ref().unwrap();
     assert_eq!(entry2.api_key_env.as_deref(), Some("STRATA_API_KEY"));
 }
@@ -1885,7 +1903,7 @@ fn http_backend(kind: &str, entry: ProviderEntry) -> String {
     *cfg.provider_entry_mut(kind).unwrap() = entry;
     // As `ai::build` does.
     cfg.apply_opencode_go_defaults();
-    cfg.apply_strata_defaults();
+    cfg.apply_codex_wire_defaults();
     let source = ConfigSource::default();
     match kind {
         "strata" => {

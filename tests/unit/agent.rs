@@ -418,7 +418,7 @@ fn build_test_agent_with_cancel(
     scripts: Vec<Vec<ProviderEvent>>,
     history: Vec<Message>,
 ) -> (Agent, Arc<CancelToken>) {
-    let cfg: Config = toml::from_str(crate::config::tests_default_config()).unwrap();
+    let cfg: Config = toml::from_str(crate::config::tests::tests_default_config()).unwrap();
     let tools = ToolRegistry::build(&cfg, None, None);
     let cancel = Arc::new(CancelToken::default());
     let agent = Agent {

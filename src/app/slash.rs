@@ -965,4 +965,5 @@ pub(super) fn peer_summary(arg: &str, registry_dir: &Path, raw_mode: bool) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/app/slash.rs"]
 mod tests;

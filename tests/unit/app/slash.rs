@@ -309,7 +309,7 @@ fn the_report_and_ask_arms_send_with_the_owners_id() {
     // The report and the ask go out with `own_id` too: a revert to
     // `p.id` (the resolved target) would send the report or the ask as
     // if the peer had addressed itself. Bound on the shipped source.
-    let src = include_str!("../slash.rs");
+    let src = include_str!("../../../src/app/slash.rs");
     let send = src
         .find("pub(super) async fn send_to_peer")
         .expect("send_to_peer");

@@ -196,10 +196,11 @@ agent-cli holds, so nothing is lost with the old one. Ignored in cloud mode. See
 # Local: start the server first
 opencode serve &
 agent-cli --config ./opencode.toml doctor
-agent-cli selftest --provider opencode
+# In a checkout of the source:
+cargo test --test selftest -- --config ./opencode.toml --provider opencode
 ```
 
-`doctor` gives a pass/fail summary; `selftest` runs 5 stages. Exit code 0
+`doctor` gives a pass/fail summary; the [smoke test](../usage.md#smoke-test) runs 5 stages. Exit code 0
 means the backend is healthy.
 
 ## Known Limitations

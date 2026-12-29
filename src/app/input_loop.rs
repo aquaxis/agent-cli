@@ -43,6 +43,15 @@ impl PromptState {
         matches!(self, PromptState::Shell)
     }
 
+    /// Answer an open approval with "no" as the loop ends, so that the agent's
+    /// `oneshot::Receiver` is not left dangling.
+    pub(super) fn deny_open_approval(&mut self) {
+        if let PromptState::AwaitingApproval(resp_tx) = std::mem::replace(self, PromptState::Ready)
+        {
+            let _ = resp_tx.send(Verdict::No);
+        }
+    }
+
     /// The prompt that belongs to the state, and its colour.
     pub(super) fn prompt(&self) -> (Role, &'static str) {
         if self.is_awaiting_approval() {
@@ -50,6 +59,16 @@ impl PromptState {
         } else {
             (Role::PromptSymbol, PROMPT)
         }
+    }
+}
+
+/// The next approval request; never, once the channel has been given up.
+pub(super) async fn next_approval_request(
+    approval_rx: &mut Option<mpsc::Receiver<ApprovalRequest>>,
+) -> Option<ApprovalRequest> {
+    match approval_rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 

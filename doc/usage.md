@@ -29,7 +29,6 @@ agent-cli [--config <path>] <subcommand>
 | `agent-cli providers` | Show available backend status. The eleven built-in kinds first, then each `[provider.<name>]` section of your configuration with its model and key status ([`doc/config.md`](config.md#a-provider-of-your-own-configured-providers)) |
 | `agent-cli doctor` | Sanity-check config, permissions, clipboard route, MCP servers, API key or CLI binary, registry and log directories, `bash`, and the connection to the provider, which it tries with a short request. The name of a configured provider counts as known there, and a broken one is reported with its error |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild agent-cli from `main` (or `--ref`) via `cargo`. See [Updating](#updating) |
-| `agent-cli selftest [--provider <name>]` | Run smoke test; `--provider` may name a configured provider of your own as well |
 | `agent-cli setup` | Create `~/.config/agent-cli/config.toml` with the defaults if it does not exist. See [Creating the configuration](#creating-the-configuration) |
 | `agent-cli config show` | Print current configuration |
 | `agent-cli config edit` | Open config in `$EDITOR` |
@@ -242,6 +241,37 @@ agent-cli update --force          # skip the prompt and reinstall unconditionall
 - The install is delegated to `cargo install`, which builds to a temporary
   location and moves the binary into place; success is reported only after the
   new binary answers `--version`.
+
+## Smoke test
+
+The smoke test is not a command of `agent-cli` but a program of its source tree, so it
+needs a checkout and `cargo`; if you have the installed program only, use
+`agent-cli doctor`. `cargo test` alone does not start it, because stages 1 and 5 ask the
+configured provider, which may cost money.
+
+```bash
+cargo test --test selftest -- [--provider <name>] [--config <path>]... [--bin <path>]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--provider <name>` | Backend to test instead of `provider.kind`; the name of a configured provider of your own works as well |
+| `--config <path>` | Configuration to use instead of the default files; repeatable, as for `agent-cli` |
+| `--bin <path>` | Program to test, for example an installed one, instead of the one cargo has just built |
+
+| Stage | What has to work |
+|-------|------------------|
+| 1 | The provider answers a short prompt. The answer has 60 seconds from its first character on; until then the limits of the configuration apply |
+| 2 | The `bash` tool runs when the model asks for it. The model is a stand-in on 127.0.0.1 |
+| 3 | A child agent, whose provider cannot be reached, answers over its socket |
+| 4 | It is registered, accepts a prompt, ends with its input, and leaves neither socket nor registry entry |
+| 5 | A child agent with the provider answers a prompt within 90 seconds. Skipped if stage 1 failed |
+
+Each stage reports with `[selftest]` lines. The exit code is 0 if no stage failed, 1 if one
+did, and 2 for a wrong option. The configuration is the one `agent-cli config show` prints
+in the root of the checkout, so a `./.agent-cli/config.toml` there counts, and relative
+paths start from there. The agents of the test keep registry, sockets and logs in a
+temporary directory.
 
 ## Creating the configuration
 

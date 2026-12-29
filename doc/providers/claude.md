@@ -118,12 +118,12 @@ Check the Anthropic console for currently available models.
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
-# doctor and selftest check the config's provider.kind, or the one of --provider
+# both check the config's provider.kind, or the one of --provider
 agent-cli doctor --provider claude
-agent-cli selftest --provider claude
+cargo test --test selftest -- --provider claude   # smoke test, in a checkout of the source
 ```
 
-`doctor` provides a pass/fail summary; `selftest` runs 5 stages (Provider / bash tool / IPC / subprocess startup / subprocess AI response). Both exit code 0 means the backend is healthy.
+`doctor` provides a pass/fail summary; the [smoke test](../usage.md#smoke-test) runs 5 stages (Provider / bash tool / IPC / subprocess startup / subprocess AI response). Both exit code 0 means the backend is healthy.
 
 ## Proxy / Compatible Server
 

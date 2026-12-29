@@ -18,7 +18,8 @@
 # Only the section of the selected kind is used ("opencode-go": that of opencode);
 # the others have no effect. `--provider KIND` selects another one for one start.
 # The backends reached over HTTP also take request_timeout_secs and temperature
-# (opencode in local mode: no temperature).
+# (opencode in local mode: no temperature; nor is it sent to Claude 4.7 and later, or
+# to an earlier Claude model while it thinks).
 [provider]
 kind = "claude-cli"                        # as `agent-cli setup` writes it
 
@@ -211,8 +212,8 @@ mouse_scroll      = true                   # false leaves the mouse to the termi
 scrollback_lines  = 2000                   # 0 also ends scrolling with the wheel
 mouse_select      = true                   # drag to copy; needs mouse_scroll
 copy_command      = ""                     # empty: OSC 52; else e.g. "wl-copy"
-logo_theme        = "ocean"                 # or "ember", "matrix": the startup logo's colours
-logo_animation    = "decode"                # decode (decode then sweep) or none: the startup logo's animation
+logo_theme        = "ocean"                # or "ember", "matrix"; colours of the startup logo
+logo_animation    = "decode"               # or "none"; startup logo: decode, then sweep
 
 # ---- Sub-agents and the `spawn` tool ----------------------------------------
 # max_children is also the number of prompts the interactive start works on at

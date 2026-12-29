@@ -61,7 +61,7 @@ fn the_example_section_acts_like_an_empty_one() {
         "tools = []",
         "extra_args = [\"--debug\"]",
     ] {
-        let (example, plain) = crate::config::tests_example_entry("claude-cli", changes);
+        let (example, plain) = crate::config::tests::tests_example_entry("claude-cli", changes);
         for at_prompt in [true, false] {
             let (example, plain) = (resolved(&example, at_prompt), resolved(&plain, at_prompt));
             assert_eq!(format!("{example:?}"), format!("{plain:?}"), "{changes}");
@@ -69,10 +69,10 @@ fn the_example_section_acts_like_an_empty_one() {
         }
     }
     // Why the example leaves this default switched off.
-    let (example, _) = crate::config::tests_example_entry("claude-cli", "");
+    let (example, _) = crate::config::tests::tests_example_entry("claude-cli", "");
     assert!(!resolved(&example, false).may_offer());
     let written = "agent_tools = [\"send_to\", \"list_agents\", \"stop_agent\"]";
-    let (example, _) = crate::config::tests_example_entry("claude-cli", written);
+    let (example, _) = crate::config::tests::tests_example_entry("claude-cli", written);
     assert!(resolved(&example, false).may_offer());
 }
 

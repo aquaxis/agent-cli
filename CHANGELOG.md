@@ -2,6 +2,18 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **The source is reorganised without changing behaviour: test code is separated from the program.** The unit tests and their helpers moved out of `src/` into `tests/unit/`, a tree that mirrors `src/`; a source file keeps only the line that names its test module. Long functions are divided into named steps. Apart from the entry below, commands, configuration keys, defaults and output stay the same. In `example/config.example.toml` the comments of `[ui] logo_theme` and `logo_animation` have the form of the others, and the note on `temperature` says for which Claude models it is not sent. The usage text of `scripts/manual_acceptance.sh` names the option the script accepts, `--work-dir`.
+
+### Removed
+
+- **`agent-cli selftest` is no longer a command of the program.** The five-stage smoke test is now a program of the source tree, which is not installed: `cargo test --test selftest -- [--provider <name>] [--config <path>]... [--bin <path>]` in a checkout. The stages, the `[selftest]` lines and the exit codes 0 and 1 stay; it tests the built program from outside, and with `--bin` an installed one. `cargo test` alone does not start it, because it asks the configured provider. With an installed agent-cli only, use `agent-cli doctor`. `scripts/manual_acceptance.sh` starts the new program.
+
+Docs updated: README.md, README_ja.md, doc/usage.md, doc/architecture.md, doc/troubleshooting.md, doc/providers/, CONTRIBUTING.md, example/config.example.toml.
+
 ## [0.83.0]
 
 ### Changed

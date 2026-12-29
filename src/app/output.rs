@@ -10,16 +10,10 @@ use super::*;
 /// writer that calls another writer keeps the order.
 pub(super) struct ScreenGuard {
     /// The nesting depth this guard was taken at (1 is the outermost).
+    /// Only a test reads it, and only here is it known: so it stays, and the
+    /// production build is told that nobody reads it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) depth: usize,
-}
-
-impl ScreenGuard {
-    /// Whether this guard was taken inside another take on the same thread.
-    #[cfg(test)]
-    pub(super) fn depth_is_nested(&self) -> bool {
-        self.depth > 1
-    }
 }
 
 static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());

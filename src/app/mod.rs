@@ -255,13 +255,16 @@ impl Session {
         // From here on there is something to clean up, and connecting the MCP
         // servers below can take long: signals and other agents' requests to
         // stop are heard from the start.
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let signal_task = shut_down_on_signal(shutdown_tx.clone());
-        let mut ipc_server = IpcServer::bind(who.socket.clone()).await?;
-        let ipc_rx = ipc_server
-            .take_rx()
-            .expect("IpcServer rx should be available immediately after bind");
-        let registry_handle = Arc::new(who.register(&config, &model, &persona).await?);
+        let Reachable {
+            shutdown_tx,
+            shutdown_rx,
+            signal_task,
+            ipc_server,
+            ipc_rx,
+            registry_handle,
+        } = who
+            .become_reachable(&config, &model, &persona, None)
+            .await?;
 
         // Forward IPC messages to AgentInput (with shutdown monitoring)
         let (input_tx, input_rx) = mpsc::channel::<AgentInput>(32);
@@ -291,18 +294,12 @@ impl Session {
         // Cancellation plumbing: the token stops the agent, the counter in the
         // state tells the display task how many cancelled turns are still draining.
         let cancel = Arc::new(CancelToken::default());
-        let progress_enabled = {
-            use std::io::IsTerminal;
-            stdin_is_tty() && std::io::stderr().is_terminal() && config.ui.show_progress
-        };
-        // Colour scheme. Resolved once, separately per stream, so a redirected
-        // answer stays plain even while the status display keeps its colour.
-        let theme = Theme::from_env(config.ui.color_mode());
-        let scroll_enabled = scroll_wanted(&config);
-        if scroll_enabled {
-            crate::scroll::install(config.ui.scrollback_lines);
-        }
-        let indicator = progress_indicator(&config, progress_enabled, scroll_enabled, theme);
+        let ScreenSetup {
+            progress_enabled,
+            theme,
+            scroll,
+            indicator,
+        } = ScreenSetup::new(&config);
 
         let (approval_tx, approval_rx) = mpsc::channel::<ApprovalRequest>(8);
 
@@ -372,7 +369,7 @@ impl Session {
             group: who.group.clone(),
             theme,
             shell: config.shell.clone(),
-            scroll: scroll_enabled,
+            scroll,
             mouse_select: config.ui.mouse_select,
             copy_command: config.ui.copy_command.clone(),
             team,
@@ -407,8 +404,7 @@ impl Session {
     /// only tells the senders of prompts that came meanwhile.
     async fn give_up(self) {
         self.ipc_server.stopping().store(true, Ordering::SeqCst);
-        self.ipc_task.abort();
-        let _ = self.ipc_task.await;
+        abort_and_wait(self.ipc_task).await;
         self.signal_task.abort();
         drop(self.input_tx);
         if let Some(agent) = self.agent {
@@ -444,26 +440,9 @@ impl Session {
         // prompt. Only the raw loop drains it, so the line-oriented path keeps
         // printing in the display task.
         let has_tty = stdin_is_tty();
-        let (notice_tx, notice_rx) = if has_tty {
-            let (notice_tx, notice_rx) = mpsc::unbounded_channel::<Notice>();
-            (Some(notice_tx), Some(notice_rx))
-        } else {
-            (None, None)
-        };
+        let (notice_tx, notice_rx) = has_tty.then(mpsc::unbounded_channel::<Notice>).unzip();
 
-        let logo_animation = print_header(
-            &self.who.id,
-            self.who.name.as_deref(),
-            &self.config.provider.kind,
-            &self.model,
-            &self.persona,
-            self.caps,
-            HeaderColours {
-                theme: &state.theme,
-                logo_theme: &self.config.ui.logo_theme,
-                logo_animation: &self.config.ui.logo_animation,
-            },
-        );
+        let logo_animation = self.print_header();
         // The logo's animation runs on a task of its own, beside the input
         // loop: the prompt is drawn and the keys are read while the logo
         // animates, and nothing after the logo waits for it.
@@ -544,6 +523,22 @@ impl Session {
         }
     }
 
+    fn print_header(&self) -> Option<LogoAnimation> {
+        print_header(
+            &self.who.id,
+            self.who.name.as_deref(),
+            &self.config.provider.kind,
+            &self.model,
+            &self.persona,
+            self.caps,
+            HeaderColours {
+                theme: &self.state.theme,
+                logo_theme: &self.config.ui.logo_theme,
+                logo_animation: &self.config.ui.logo_animation,
+            },
+        )
+    }
+
     fn team_setup(
         &self,
         view: Arc<TeamView>,
@@ -589,21 +584,8 @@ fn persona_at_start(
         project_persona_path,
     )?;
 
-    if resolution.builtin_used {
-        tracing::info!("using builtin default persona");
-    }
-    if resolution.project_used {
-        if let Some(p) = &resolution.persona.source_path {
-            tracing::info!("using project persona {}", p.display());
-        }
-    }
-
-    config.start = config::Start::new(stdin_is_tty(), &resolution.persona);
-    // Reflect persona-derived model / temperature into Provider settings
-    config.apply_persona_overrides(
-        resolution.persona.frontmatter.model.as_deref(),
-        resolution.persona.frontmatter.temperature,
-    );
+    log_persona_source(&resolution);
+    configure_start(config, stdin_is_tty(), &resolution.persona);
     Ok(resolution.persona)
 }
 
@@ -614,22 +596,53 @@ async fn connect_tools(
     two_level: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> (ToolRegistry, Vec<String>) {
-    let allowed = persona.frontmatter.allowed_tools.as_deref();
-    let denied = persona.frontmatter.denied_tools.as_deref();
-    let mut tools = ToolRegistry::build(config, allowed, denied);
-    // Connect declared MCP servers and register their tools (fail-soft: a bad
-    // server is logged and skipped, never aborting startup).
-    // With sub-agents each connects its own, and nobody would use these.
     if !two_level {
-        let mcp_tools = connect_mcp(config, shutdown_rx).await;
-        tools.attach(mcp_tools, allowed, denied);
+        let tools = tools_with_mcp(config, persona, shutdown_rx).await;
+        let tool_names = tools.names();
+        return (tools, tool_names);
     }
+    // Each sub-agent connects the MCP servers itself, and nobody would use
+    // these here.
+    let tools = ToolRegistry::build(
+        config,
+        persona.frontmatter.allowed_tools.as_deref(),
+        persona.frontmatter.denied_tools.as_deref(),
+    );
     let mut tool_names = tools.names();
-    if two_level {
-        // Sub-agents do not get it.
-        tool_names.retain(|name| name != "spawn");
-    }
+    // Sub-agents do not get it.
+    tool_names.retain(|name| name != "spawn");
     (tools, tool_names)
+}
+
+/// How an interactive start uses the screen, decided once.
+struct ScreenSetup {
+    progress_enabled: bool,
+    /// Colour scheme. Resolved separately per stream, so a redirected
+    /// answer stays plain even while the status display keeps its colour.
+    theme: Theme,
+    scroll: bool,
+    indicator: Arc<std::sync::Mutex<StatusIndicator>>,
+}
+
+impl ScreenSetup {
+    /// It also starts the recording of the transcript, if there is to be one.
+    fn new(config: &Config) -> Self {
+        use std::io::IsTerminal;
+        let progress_enabled =
+            stdin_is_tty() && std::io::stderr().is_terminal() && config.ui.show_progress;
+        let theme = Theme::from_env(config.ui.color_mode());
+        let scroll = scroll_wanted(config);
+        if scroll {
+            crate::scroll::install(config.ui.scrollback_lines);
+        }
+        let indicator = progress_indicator(config, progress_enabled, scroll, theme);
+        Self {
+            progress_enabled,
+            theme,
+            scroll,
+            indicator,
+        }
+    }
 }
 
 /// Mouse-wheel scrollback. The transcript is recorded only for the
@@ -713,13 +726,10 @@ impl Running {
             let _ = tokio::time::timeout(LOOP_END_LIMIT, &mut self.stdin_task).await;
         }
         if !self.stdin_task.is_finished() {
-            self.stdin_task.abort();
-            let _ = self.stdin_task.await;
+            abort_and_wait(self.stdin_task).await;
         }
-        self.ipc_task.abort();
-        let _ = self.ipc_task.await;
-        self.signal_task.abort();
-        let _ = self.signal_task.await;
+        abort_and_wait(self.ipc_task).await;
+        abort_and_wait(self.signal_task).await;
 
         // Release remaining input senders -> input_rx returns None, agent loop exits
         drop(self.input_tx);
@@ -738,8 +748,7 @@ impl Running {
             agent_abort.abort();
         });
         let _ = self.agent_handle.await;
-        abort_timer.abort();
-        let _ = abort_timer.await;
+        abort_and_wait(abort_timer).await;
         // Whoever asked this process to stop takes the end of its registry entry
         // for the end of everything.
         crate::shell::commands_ended().await;
@@ -748,8 +757,7 @@ impl Running {
         // The logo's animation is bounded by its own frames; the session ending
         // does not wait for it.
         if let Some(task) = self.logo_task {
-            task.abort();
-            let _ = task.await;
+            abort_and_wait(task).await;
         }
 
         // IPC server and registry handle are auto-cleaned on Drop, but explicit cleanup
@@ -768,4 +776,5 @@ const AGENT_END_LIMIT: Duration = Duration::from_millis(500);
 const LOOP_END_LIMIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
+#[path = "../../tests/unit/app.rs"]
 mod tests;

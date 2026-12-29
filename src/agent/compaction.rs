@@ -30,58 +30,12 @@ impl Agent {
             _ => return,
         };
 
-        // Clone the old span out so the provider call does not borrow history.
+        // Rendered to a text of its own so the provider call does not borrow the history.
         let transcript = crate::history::render_transcript(&self.history[span.clone()]);
         let n_old = span.len();
-        let summ_msgs = vec![
-            Message::System {
-                content: "You are a summarizer. Condense the conversation excerpt into a \
-                          compact summary that preserves facts, decisions, file paths, \
-                          identifiers, and open tasks. Output only the summary."
-                    .to_string(),
-            },
-            Message::User {
-                content: format!("Summarize this earlier conversation excerpt:\n\n{transcript}"),
-            },
-        ];
-
-        let summarize = async {
-            let mut summary = String::new();
-            let mut failure = None;
-            let mut complete = false;
-            if let Ok(mut stream) = self.provider.complete_stream(&summ_msgs, &[]).await {
-                while let Some(ev) = stream.next().await {
-                    match ev {
-                        ProviderEvent::Text { delta } => summary.push_str(&delta),
-                        ProviderEvent::CutOff { message } => failure = Some(message),
-                        ProviderEvent::Error { message } => {
-                            failure = Some(message);
-                            break;
-                        }
-                        ProviderEvent::Done => {
-                            complete = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if !complete {
-                    failure.get_or_insert("the stream ended early".to_string());
-                }
-            }
-            if let Some(why) = failure {
-                tracing::warn!("the summary of the history is not used: {why}");
-                summary.clear();
-            }
-            summary
+        let Some(summary) = self.summarize(&transcript).await else {
+            return;
         };
-        let interruptible = self.provider.turn_can_move();
-        let summary = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled(), if interruptible => return,
-            summary = summarize => summary,
-        };
-        let summary = summary.trim().to_string();
 
         if !summary.is_empty() {
             let replacement = Message::System {
@@ -99,7 +53,69 @@ impl Agent {
                 .await;
         }
 
-        // Still over budget → drop oldest eligible messages one at a time.
+        self.drop_oldest(max, keep, event_tx).await;
+        self.truncate_kept_tail(max, keep, event_tx).await;
+    }
+
+    /// The summary of `transcript`, empty when there is none to use; `None`
+    /// when the turn was cancelled meanwhile.
+    async fn summarize(&self, transcript: &str) -> Option<String> {
+        let summ_msgs = vec![
+            Message::System {
+                content: "You are a summarizer. Condense the conversation excerpt into a \
+                          compact summary that preserves facts, decisions, file paths, \
+                          identifiers, and open tasks. Output only the summary."
+                    .to_string(),
+            },
+            Message::User {
+                content: format!("Summarize this earlier conversation excerpt:\n\n{transcript}"),
+            },
+        ];
+        let interruptible = self.provider.turn_can_move();
+        let summary = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled(), if interruptible => return None,
+            summary = self.request_summary(&summ_msgs) => summary,
+        };
+        Some(summary.trim().to_string())
+    }
+
+    /// Send the request for the summary and collect its text. An answer that
+    /// failed or was cut off gives an empty text.
+    async fn request_summary(&self, summ_msgs: &[Message]) -> String {
+        let mut summary = String::new();
+        let mut failure = None;
+        let mut complete = false;
+        if let Ok(mut stream) = self.provider.complete_stream(summ_msgs, &[]).await {
+            while let Some(ev) = stream.next().await {
+                match ev {
+                    ProviderEvent::Text { delta } => summary.push_str(&delta),
+                    ProviderEvent::CutOff { message } => failure = Some(message),
+                    ProviderEvent::Error { message } => {
+                        failure = Some(message);
+                        break;
+                    }
+                    ProviderEvent::Done => {
+                        complete = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !complete {
+                failure.get_or_insert("the stream ended early".to_string());
+            }
+        }
+        if let Some(why) = failure {
+            tracing::warn!("the summary of the history is not used: {why}");
+            summary.clear();
+        }
+        summary
+    }
+
+    /// While the history is over `max`, drop the oldest eligible messages one
+    /// at a time.
+    async fn drop_oldest(&mut self, max: usize, keep: usize, event_tx: &mpsc::Sender<AgentEvent>) {
         let mut dropped = 0usize;
         while crate::history::estimate_tokens(&self.history) > max {
             match crate::history::old_span(&self.history, keep) {
@@ -117,15 +133,22 @@ impl Agent {
                 })
                 .await;
         }
+    }
 
-        // Last resort: the kept tail itself over the budget — a single huge
-        // ToolResult (a full debug log one tool call returned) can exceed the
-        // provider's whole context window on its own, and neither the
-        // summarize nor the drop above may touch the tail (the
-        // keep_recent_turns contract). Truncate that one message's content to
-        // fit the remainder of the budget: the turn then fits, the tool result
-        // is still present (its head), and nothing else moves. Applies only
-        // when `[history] enabled` — this whole pass is opt-in.
+    /// Last resort: the kept tail itself over the budget — a single huge
+    /// ToolResult (a full debug log one tool call returned) can exceed the
+    /// provider's whole context window on its own, and neither the
+    /// summarize nor the drop may touch the tail (the
+    /// keep_recent_turns contract). Truncate that one message's content to
+    /// fit the remainder of the budget: the turn then fits, the tool result
+    /// is still present (its head), and nothing else moves. Applies only
+    /// when `[history] enabled` — this whole pass is opt-in.
+    async fn truncate_kept_tail(
+        &mut self,
+        max: usize,
+        keep: usize,
+        event_tx: &mpsc::Sender<AgentEvent>,
+    ) {
         if crate::history::estimate_tokens(&self.history) > max {
             // A single result may consume at most half of the configured
             // token budget: half of the tokens, in weighted characters

@@ -26,7 +26,7 @@ That is the whole configuration. `kind = "strata"` is served the way a provider 
 | `model` | `strata` | The engine serves **any model name** — the id is name-agnostic; the quant/family (`--model iq2_xs`, `--family coder`) is chosen at engine launch, not per request |
 | `api_key_env` | *(none)* | **No `Authorization` header is sent at all.** Strata's loopback endpoint accepts any key, so none is configured |
 
-The kind keeps the codex wire and diagnostics, and **agent-cli keeps calling the kind `strata` everywhere it is displayed** — the startup banner's `provider` row, the registry and `/list`, selftest and the `providers` listing, and the `provider error (strata)` prefixes. The kind is built as a configured provider from its own `[provider.strata]` section (defaults and overrides as above), and a `[provider.codex]` table in the file is never consulted.
+The kind keeps the codex wire and diagnostics, and **agent-cli keeps calling the kind `strata` everywhere it is displayed** — the startup banner's `provider` row, the registry and `/list`, the `providers` listing, and the `provider error (strata)` prefixes. The kind is built as a configured provider from its own `[provider.strata]` section (defaults and overrides as above), and a `[provider.codex]` table in the file is never consulted.
 
 ## Explicit table / overrides
 
@@ -75,10 +75,11 @@ The keyless form is a property of the codex wire now, not of this kind: `[provid
 
 ```bash
 agent-cli doctor                      # provider kind / server reachability
-agent-cli selftest --provider strata  # 5-stage smoke test against the engine
+# 5-stage smoke test against the engine, in a checkout of the source:
+cargo test --test selftest -- --provider strata
 ```
 
-`selftest` stage 1 exercises the provider round-trip. Stages 1 and 5 need the engine; stages 2–4 do not.
+Stage 1 of the [smoke test](../usage.md#smoke-test) exercises the provider round-trip. Stages 1 and 5 need the engine; stages 2–4 do not.
 
 ## Known Limitations
 

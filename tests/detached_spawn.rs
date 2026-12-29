@@ -4,7 +4,7 @@
 //! launching process, and that `agent-cli stop` terminates it and cleans up its
 //! registry entry. Uses an unreachable ollama base_url so no network call is
 //! made — the agent only registers and idles until stopped (the same approach
-//! as the `selftest` subprocess stages).
+//! as the child agent of stages 3 and 4 in `tests/selftest`).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

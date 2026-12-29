@@ -87,8 +87,7 @@ src/
 ├── commands/
 │   ├── launch.rs           ... starting other processes: spawn_detached / start_sub_agent
 │   ├── peers.rs            ... list / groups / send / ask / stop
-│   ├── doctor.rs           ... `doctor` and its checks
-│   └── selftest.rs         ... `selftest` and its five stages
+│   └── doctor.rs           ... `doctor` and its checks
 ├── update.rs               ... `update` self-update (GitHub lookup + cargo install)
 ├── aiprj.rs                ... `--setup-aiprj`: question / download and run of the aiprj installer / notice
 ├── config.rs               ... Config / what the start adds to it: overrides, the table of the kinds a section serves, paths
@@ -158,11 +157,48 @@ src/
     └── proto.rs            ... pure JSON-RPC + tools/list & tools/call & SSE/header shaping (unit-tested)
 tests/
 ├── detached_spawn.rs       ... integration: detached agents, from `spawn` to their end
-└── sub_agent.rs            ... integration: a process in sub-agent mode over a real socket pair
+├── setup.rs                ... integration: `agent-cli setup`, each test with a home directory of its own
+├── setup_aiprj.rs          ... integration: `--setup-aiprj` up to the download
+├── sub_agent.rs            ... integration: a process in sub-agent mode over a real socket pair
+├── selftest/               ... the smoke test, a program of its own: `cargo test --test selftest`
+│   ├── main.rs             ... options / the five stages / verdict and exit code
+│   ├── program.rs          ... the program under test: effective configuration, temporary directory, `one-shot`
+│   ├── peer.rs             ... a child agent: registry entry, messages over its socket, its log
+│   └── model.rs            ... the stand-in for the model in stage 2
+├── logo/
+│   └── fixtures/           ... reference output of the startup logo: plain rows, colours, frames
+└── unit/                   ... the unit tests, in a tree that mirrors `src/`
 ```
 
-Unit tests stand at the end of the file they test; the long ones are in a `tests.rs` of
-their own: in `agent/`, `ai/claude_code/`, `ai/codex_code/`, `app/`, `app/slash/`, `app/team/`, `commands/`, `config/`. `ai/wire_tests.rs` tests the HTTP backends against a stub server.
+Unit tests stand in `tests/unit/`, apart from the program: the tests of `src/<path>.rs` in
+`tests/unit/<path>.rs`, those of `src/<dir>/mod.rs` in `tests/unit/<dir>.rs`. The file under
+test ends with the line that names them, here `src/app/logo.rs`:
+
+```rust
+#[cfg(test)]
+#[path = "../../tests/unit/app/logo.rs"]
+mod tests;
+```
+
+The path is relative to the directory of the file that holds the line. The tests are
+modules of the program all the same, so they reach its private items; cargo builds no
+target of its own from `tests/unit/`. A few modules have names of their own:
+`ai/wire_tests.rs` tests the HTTP backends against a stub server, `ai/diagnostics_tests.rs`
+and `config/tests_configured.rs` hold further tests, and `ai/testing.rs`,
+`ipc/registry/testing.rs` and `tools/list_agents/tests_support.rs` hold helpers.
+
+`tests/selftest/` is the smoke test. It uses the program from outside only: its commands,
+its registry, the JSON lines of its socket and its log. Two of its stages ask the
+configured provider, so its target in `Cargo.toml` has `test = false` and `cargo test`
+starts it only by name; `cargo clippy --all-targets` leaves it out for the same reason. It
+is not installed with agent-cli. See [`doc/usage.md`](usage.md#smoke-test).
+
+`src/` itself contains no test code, with one exception: the recording guard in
+`src/scroll.rs` (`OWNER`, `may_record`) is compiled differently under test, where only the
+thread that installed the transcript may write to it. Tests run in parallel and share that
+one transcript, and only the functions that install and record can hold the guard. Three items
+are part of the program although only tests read them, and say why at their place:
+`Provider::name`, `Provider::client_debug` and `ScreenGuard::depth`.
 
 Key types:
 
@@ -420,7 +456,7 @@ enum ProviderEvent {
 
 Each backend normalizes its internal representation into the same `ProviderEvent` sequence before passing it upstream.
 
-**A configured provider** — a `[provider.<name>]` section of the user's own, or one of the four kinds on the table of built-in defaults (`strata`, `maya`, `coralbricks`, `llama.cpp`) — is built by `ai::build`, which asks `Config::resolve_kind` for the selected name. The name resolves to `ai/configured.rs`, which hands the section's keys — `model`, `base_url`, `api_key_env`, `temperature` and, on the Chat Completions wire, the sampling keys (`max_tokens`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`, `seed`) — to `CodexProvider::from_parts_with_source` (`api = "openai"`, the Chat Completions wire) or `ClaudeProvider::from_parts_with_source` (`api = "anthropic"`, the Messages wire) under the name of the section, so the two existing wires serve it and no third wire exists. `config::ConfiguredProvider::from_section` holds the rules of the section (`model` and `base_url` required for one of the user's own, `api` one of the two words); the four kinds' defaults — wire, model, address, key variable, and llama.cpp's rule for the address — are laid over what its section leaves unset from the one table `BUILT_IN_DEFAULTS` in `src/config.rs`, which `apply_codex_wire_defaults` / `codex_wire_entry` also serve to `commands.rs` (the `providers` listing) and `commands/doctor.rs`. `src/ai/llamacpp.rs` is gone: `LlamaCppProvider` was folded into the wire, whose requests for `llama.cpp` are the v0.80.0 ones except that a `base_url` ending in `/v1` now ends at `/chat/completions` rather than being doubled.
+**A configured provider** — a `[provider.<name>]` section of the user's own, or one of the four kinds on the table of built-in defaults (`strata`, `maya`, `coralbricks`, `llama.cpp`) — is built by `ai::build`, which asks `Config::resolve_kind` for the selected name. The name resolves to `ai/configured.rs`, which hands the section's keys — `model`, `base_url`, `api_key_env`, `temperature` and, on the Chat Completions wire, the sampling keys (`max_tokens`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `repeat_last_n`, `seed`) — to `CodexProvider::from_parts_with_source` (`api = "openai"`, the Chat Completions wire) or `ClaudeProvider::from_parts_with_source` (`api = "anthropic"`, the Messages wire) under the name of the section, so the two existing wires serve it and no third wire exists. `config::ConfiguredProvider::from_section` holds the rules of the section (`model` and `base_url` required for one of the user's own, `api` one of the two words); the four kinds' defaults — wire, model, address, key variable, and llama.cpp's rule for the address — are laid over what its section leaves unset from the one table `BUILT_IN_DEFAULTS` in `src/config.rs`, which `apply_codex_wire_defaults` / `codex_wire_entry` also serve to `commands.rs` (the `providers` listing) and `commands/doctor.rs`. For `llama.cpp` a `base_url` without a path is given `/v1`, and one with a path is kept as it is, so an address ending in `/v1` is not doubled; requests go to `/chat/completions` below it.
 
 ## 6. Persona Mechanism
 

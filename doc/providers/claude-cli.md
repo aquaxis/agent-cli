@@ -206,12 +206,13 @@ The child is killed when `agent-cli` exits or a turn times out. Only when
 ```bash
 agent-cli providers          # shows the resolved claude binary
 agent-cli doctor             # with kind = "claude-cli": checks binary + --version
-agent-cli selftest --provider claude-cli   # a real round trip
+# a real round trip, in a checkout of the source:
+cargo test --test selftest -- --provider claude-cli
 ```
 
 `doctor` also starts `claude` the way a turn does, but does not wait for a
-reply, so its `OK` says nothing about authentication or the model. `selftest`
-waits for a real reply, which counts as usage.
+reply, so its `OK` says nothing about authentication or the model. The
+[smoke test](../usage.md#smoke-test) waits for a real reply, which counts as usage.
 
 ## Known Limitations
 

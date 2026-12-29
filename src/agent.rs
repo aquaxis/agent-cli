@@ -503,4 +503,5 @@ impl Agent {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/agent.rs"]
 mod tests;

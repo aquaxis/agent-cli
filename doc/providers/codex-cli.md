@@ -277,12 +277,13 @@ first prompt of a conversation, and a changed persona starts a new one.
 ```bash
 agent-cli providers          # shows the resolved codex binary
 agent-cli doctor             # with kind = "codex-cli": checks binary + --version
-agent-cli selftest --provider codex-cli   # a real round trip
+# a real round trip, in a checkout of the source:
+cargo test --test selftest -- --provider codex-cli
 ```
 
 `doctor` also starts `codex` the way a turn does — over the app-server up to the
 answer to `initialize` — but does not wait for a reply, so its `OK` says nothing
-about authentication or the model. `selftest` waits for a real reply, which
+about authentication or the model. The [smoke test](../usage.md#smoke-test) waits for a real reply, which
 counts as usage.
 
 ## Known Limitations

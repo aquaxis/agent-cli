@@ -91,6 +91,24 @@ fn init_tracing(quiet: bool) {
         .init();
 }
 
+fn config_command(action: ConfigAction, source: &config::ConfigSource) -> Result<()> {
+    match action {
+        ConfigAction::Show => {
+            let cfg = config::load(source)?;
+            commands::config_show(&cfg)
+        }
+        ConfigAction::Edit => commands::config_edit(source),
+        ConfigAction::Path => {
+            // Every layer, lowest priority first — printing only the top
+            // one would hide the file most keys actually come from.
+            for path in &source.layers {
+                println!("{}", path.display());
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // Ahead of everything that can fail or start a process: the reason has to
     // reach the main agent, and stdin must not reach a child.
@@ -179,25 +197,7 @@ async fn run(cli: Cli) -> Result<()> {
             })
             .await
         }
-        Command::Selftest { provider } => {
-            let cfg = config::load(&source)?;
-            commands::selftest(&cfg, &source, provider.as_deref()).await
-        }
-        Command::Config { action } => match action {
-            ConfigAction::Show => {
-                let cfg = config::load(&source)?;
-                commands::config_show(&cfg)
-            }
-            ConfigAction::Edit => commands::config_edit(&source),
-            ConfigAction::Path => {
-                // Every layer, lowest priority first — printing only the top
-                // one would hide the file most keys actually come from.
-                for path in &source.layers {
-                    println!("{}", path.display());
-                }
-                Ok(())
-            }
-        },
+        Command::Config { action } => config_command(action, &source),
         Command::Mcp { action } => match action {
             McpAction::List => {
                 let cfg = config::load(&source)?;

@@ -4,8 +4,8 @@
 # T-601-A / T-601-B 必須受け入れシナリオの実行補助スクリプト。
 # CI で実行できない API キー／Ollama サーバー依存の検証を、ローカル環境で半自動実行する。
 #
-# 使い方:
-#   ./scripts/manual_acceptance.sh [--bin <path>] [--config-dir <path>]
+# 使い方（ソースツリーのルートで実行する。selftest は `cargo test --test selftest` で起動するため）:
+#   ./scripts/manual_acceptance.sh [--bin <path>] [--work-dir <path>]
 #
 # 環境変数:
 #   ANTHROPIC_API_KEY  ... Stage A（claude）を実行する場合に必須
@@ -116,32 +116,38 @@ enabled = ["shell", "fs_read", "fs_write", "send_to"]
 EOF
 }
 
+# テストアプリの selftest（tests/selftest）で、検証対象の $bin を 5 段階で確認する。
+run_selftest() {
+    # $1 = config path  $2 = provider kind
+    cargo test --quiet --test selftest -- --bin "$bin" --config "$1" --provider "$2"
+}
+
 scenario_claude() {
     local cfg="$work_dir/claude.toml"
     write_config "$cfg" "claude"
     "$bin" --config "$cfg" doctor || return 1
-    "$bin" --config "$cfg" selftest --provider claude || return 1
+    run_selftest "$cfg" claude || return 1
 }
 
 scenario_ollama() {
     local cfg="$work_dir/ollama.toml"
     write_config "$cfg" "ollama" "${OLLAMA_URL:-http://127.0.0.1:11434}"
     "$bin" --config "$cfg" doctor || return 1
-    "$bin" --config "$cfg" selftest --provider ollama || return 1
+    run_selftest "$cfg" ollama || return 1
 }
 
 scenario_codex() {
     local cfg="$work_dir/codex.toml"
     write_config "$cfg" "codex"
     "$bin" --config "$cfg" doctor || return 1
-    "$bin" --config "$cfg" selftest --provider codex || return 1
+    run_selftest "$cfg" codex || return 1
 }
 
 scenario_llamacpp() {
     local cfg="$work_dir/llamacpp.toml"
     write_config "$cfg" "llama.cpp"
     "$bin" --config "$cfg" doctor || return 1
-    "$bin" --config "$cfg" selftest --provider "llama.cpp" || return 1
+    run_selftest "$cfg" "llama.cpp" || return 1
 }
 
 scenario_shared() {

@@ -2,10 +2,17 @@
 //! plus unit tests for InputState history navigation.
 use super::*;
 use crate::persona::Persona;
-use crate::theme::{has_sgr, strip_sgr};
+use crate::theme::{strip_sgr, tests::has_sgr};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
+
+impl ScreenGuard {
+    /// Whether this guard was taken inside another take on the same thread.
+    fn depth_is_nested(&self) -> bool {
+        self.depth > 1
+    }
+}
 
 /// The source of a method, from its signature (`name` begins it) to its end.
 fn method<'a>(src: &'a str, name: &str) -> &'a str {
@@ -18,7 +25,7 @@ fn method<'a>(src: &'a str, name: &str) -> &'a str {
 
 /// The arms of the raw input loop's `select!`, in order.
 fn raw_loop_arms() -> &'static str {
-    let src = include_str!("raw_loop.rs");
+    let src = include_str!("../../src/app/raw_loop.rs");
     let start = src.find("tokio::select! {").expect("the loop's select");
     let end = src[start..].find("\n    }\n").expect("the end of `run`");
     &src[start..start + end]
@@ -34,7 +41,7 @@ fn arm_method(arm: &str, call: &str, name: &str) -> &'static str {
     let body = arms[at + arm.len()..].trim_start();
     assert!(body.starts_with(call), "{arm}: calls {call}");
     assert!(body[call.len()..].trim_start().starts_with('}'), "{arm}");
-    method(include_str!("raw_loop.rs"), name)
+    method(include_str!("../../src/app/raw_loop.rs"), name)
 }
 
 /// The parked-pipeline pin: turn terminals that end while nobody is
@@ -1214,12 +1221,15 @@ fn tab_repaints_the_question_it_was_pressed_at() {
         (Role::Confirm, APPROVAL_PROMPT)
     );
     let tab = method(
-        include_str!("raw_loop/events.rs"),
+        include_str!("../../src/app/raw_loop/events.rs"),
         "async fn complete_command(",
     );
     assert!(tab.contains("self.render_prompt().await;"), "{tab}");
     assert!(!tab.contains("paint()"), "{tab}");
-    let draw = method(include_str!("raw_loop.rs"), "async fn render_prompt(");
+    let draw = method(
+        include_str!("../../src/app/raw_loop.rs"),
+        "async fn render_prompt(",
+    );
     assert!(draw.contains("= self.prompt_state.prompt();"), "{draw}");
 }
 
@@ -1534,7 +1544,7 @@ fn prompt_block_rows_counts_the_rows_the_prompt_occupies() {
 
 #[test]
 fn the_wheel_takes_the_view_off_the_bottom_and_back_to_it() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..50 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -1554,12 +1564,12 @@ fn the_wheel_takes_the_view_off_the_bottom_and_back_to_it() {
         !overlay.wheel(false, 80, 10),
         "already at the bottom: nothing to redraw"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
 fn the_body_slice_puts_screen_row_and_slice_index_on_the_same_number() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     crate::scroll::record_line("first");
     crate::scroll::record_line("second");
@@ -1582,12 +1592,12 @@ fn the_body_slice_puts_screen_row_and_slice_index_on_the_same_number() {
     assert_eq!(crate::select::selected_text(&rows, &sel), "");
     sel.extend(crate::select::Point::new(9, 6));
     assert_eq!(crate::select::selected_text(&rows, &sel), "first\nsecond");
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
 fn drag_release_resolves_at_the_release_time_offset() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..10 {
         crate::scroll::record_line(&format!("row zero {i}"));
@@ -1612,7 +1622,7 @@ fn drag_release_resolves_at_the_release_time_offset() {
         text, "row zero 7\nrow zero 8",
         "the release-time slice is the copy: {text:?}"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -2148,7 +2158,10 @@ fn the_idle_band_beat_never_fires_outside_the_at_rest_state() {
         raw_loop_arms().contains("_ = self.zone_timer.tick() => self.on_tick(undisturbed).await,"),
         "the reconcile tick arm is where the rest beat rides"
     );
-    let src = method(include_str!("raw_loop.rs"), "async fn on_tick(");
+    let src = method(
+        include_str!("../../src/app/raw_loop.rs"),
+        "async fn on_tick(",
+    );
     let overlay_arm = src
         .find("if self.overlay.is_active() {")
         .expect("the overlay's refresh comes first");
@@ -2184,14 +2197,20 @@ fn the_idle_band_beat_never_fires_outside_the_at_rest_state() {
 fn the_idle_band_beat_waits_for_the_window_to_settle() {
     // Longer than tmux holds a size back.
     assert!(RESIZE_SETTLES > Duration::from_millis(250));
-    let tick = method(include_str!("raw_loop.rs"), "async fn on_tick(");
+    let tick = method(
+        include_str!("../../src/app/raw_loop.rs"),
+        "async fn on_tick(",
+    );
     let rest = tick
         .find("} else if self.prompt_state.is_ready() || !undisturbed {")
         .unwrap();
     let guard = "} else if self.resized.is_some_and(|at| at.elapsed() < RESIZE_SETTLES) {";
     assert!(tick[..rest].contains(guard));
     // A new size is noted, by the arm that is asked before the tick's.
-    let events = method(include_str!("raw_loop/events.rs"), "async fn on_events(");
+    let events = method(
+        include_str!("../../src/app/raw_loop/events.rs"),
+        "async fn on_events(",
+    );
     assert!(
         events.contains("CtEvent::Resize(..) => self.resized = Some(std::time::Instant::now()),")
     );
@@ -2213,7 +2232,10 @@ fn the_idle_band_beat_repaints_the_band_in_place() {
     // `hint_anchor`/`spare_after_anchor` pins'; a live `render` sequence
     // is not asserted here because the zone flag `clear_block` reads is
     // process-global and parallel tests arm it.)
-    let tick_arm = method(include_str!("raw_loop.rs"), "async fn on_tick(");
+    let tick_arm = method(
+        include_str!("../../src/app/raw_loop.rs"),
+        "async fn on_tick(",
+    );
     let rest = tick_arm
         .find("} else if self.prompt_state.is_ready() || !undisturbed {")
         .expect("the at-rest branch");
@@ -2239,7 +2261,7 @@ fn a_slash_command_that_starts_no_turn_repaints_the_prompt_and_band_at_once() {
     // `SpawnedAsk` stored the runner and painted nothing. Bound on the
     // shipped source (a live render sequence is not asserted: the zone
     // flag is process-global and parallel tests arm it).
-    let submit = include_str!("submit.rs");
+    let submit = include_str!("../../src/app/submit.rs");
     let dispatch = submit
         .find("match run_repl_command(rest, work.agent_tx, state, true, record).await {")
         .expect("the raw loop's slash dispatch");
@@ -2502,15 +2524,15 @@ fn a_redraw_moves_the_scrolled_spinners_one_frame_when_due() {
     }
     // The loop's inputs count the rows without moving the clock, and the
     // drawing itself moves none either.
-    let events = include_str!("raw_loop/events.rs");
-    let paint = include_str!("paint.rs");
+    let events = include_str!("../../src/app/raw_loop/events.rs");
+    let paint = include_str!("../../src/app/paint.rs");
     let inputs = events.find("for ct_event in batch.into_iter() {").unwrap();
     let draw = paint.find("async fn draw_scrolled(").unwrap();
     for part in [&events[inputs..], &paint[draw..]] {
         assert!(!part.contains("_advance"), "an input moves the clock");
     }
     // Under a turn the zone's beat leaves the hidden spinner alone.
-    let display = include_str!("display.rs");
+    let display = include_str!("../../src/app/display.rs");
     let beat = display.find("let shown = zone_on_screen();").unwrap();
     assert!(display[beat..beat + 300]
         .contains("if shown {\n                    ind.zone_advance_frame();"));
@@ -2630,7 +2652,7 @@ fn the_disarm_leaves_the_bottom_row_fresh_and_the_record_ends_above_it() {
     // is at most the budget, and — with the transcript shorter than the
     // budget — returns exactly what is there, which is what leaves the
     // bottom row free for the shipped prompt.
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..5 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -2645,7 +2667,7 @@ fn the_disarm_leaves_the_bottom_row_fresh_and_the_record_ends_above_it() {
         Some("log line 4".to_string()),
         "the record's tail is what the replay paints last: {rows:?}"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -3148,7 +3170,7 @@ impl Screen {
 #[test]
 fn no_edit_of_the_line_touches_the_log_or_leaves_a_row_behind() {
     // The one test that arms the zone holds this lock.
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     let peer = [
         "peer alpha · 1.0s".to_string(),
         "peer beta · 2.0s".to_string(),
@@ -3262,7 +3284,7 @@ fn repaint(screen: &mut Screen, renderer: &mut PromptRenderer, peers: &[String],
 
 #[test]
 fn a_block_on_the_first_row_never_grows_the_scrollback() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     let peers = ["peer alpha".to_string(), "peer beta".to_string()];
     // The block fills the screen exactly, or stands at the top of it.
     for rows in [4, 9] {
@@ -3297,7 +3319,7 @@ fn a_block_on_the_first_row_never_grows_the_scrollback() {
 
 #[test]
 fn a_window_that_changes_between_two_widths_leaves_the_prompt_in_its_place() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     type Starts = fn(&str, usize) -> Vec<usize>;
     let tmux: (Reflow, Starts) = (Reflow::FoldTmux36, fold_starts_tmux_3_6);
     let plain: (Reflow, Starts) = (Reflow::Fold, fold_starts);
@@ -3340,7 +3362,7 @@ fn a_window_that_changes_between_two_widths_leaves_the_prompt_in_its_place() {
 
 #[test]
 fn a_frame_overtaken_by_a_resize_is_composed_again() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     let peers = ["peer alpha".to_string(), "peer beta".to_string()];
     let line = "漢字".repeat(30);
     let mut input = InputState::new();
@@ -3419,7 +3441,7 @@ fn a_block_taller_than_the_screen_owns_only_what_is_on_it() {
 
 #[test]
 fn every_erase_counts_the_rows_at_the_present_width() {
-    let src = include_str!("prompt.rs");
+    let src = include_str!("../../src/app/prompt.rs");
     for (start, call, erase) in [
         ("fn surrender(", "self.refold_now();", "surrender_freed("),
         ("fn clear_block(", "self.refold_now();", "clear_climb("),
@@ -3674,7 +3696,10 @@ fn every_surrendering_print_at_rest_holds_the_prompt_row() {
             "notice.print(true);",
         ),
         (
-            method(include_str!("raw_loop/events.rs"), "async fn after_burst("),
+            method(
+                include_str!("../../src/app/raw_loop/events.rs"),
+                "async fn after_burst(",
+            ),
             "if let Some(outcome) = copied {",
             "raw_eprintln(true, &self.state.theme.err(role, &msg));",
         ),
@@ -3707,7 +3732,7 @@ fn every_surrendering_print_at_rest_holds_the_prompt_row() {
     // The submit echo: its hold reaches every repaint that starts no turn
     // (a slash command's `Continue` and `SpawnedAsk`, a blank line, the
     // `!` usage line), and not the paths whose turn arms the zone.
-    let submit = include_str!("submit.rs");
+    let submit = include_str!("../../src/app/submit.rs");
     let at = submit
         .find("let echo_hold = view.renderer.finish_line(")
         .expect("the submit echo keeps its hold");
@@ -3746,14 +3771,14 @@ fn every_surrendering_print_at_rest_holds_the_prompt_row() {
     );
     // The renderer half: the armed zone holds nothing, and the seam
     // counts what the raw print helpers put on the live screen.
-    let prompt = include_str!("prompt.rs");
+    let prompt = include_str!("../../src/app/prompt.rs");
     let surrender = &prompt[prompt.find("pub(super) fn surrender(").unwrap()..];
     assert!(surrender[..400].contains("let freed = if zone_armed() {\n            0"));
     let holding = &prompt[prompt.find("pub(super) fn reset_holding(").unwrap()..];
     assert!(
         holding[..300].contains("if !zone_armed() {\n            self.hint_rows = anchor_hold(")
     );
-    let output = include_str!("output.rs");
+    let output = include_str!("../../src/app/output.rs");
     for helper in ["fn put_out_line(", "fn put_err_line("] {
         let at = output.find(helper).unwrap();
         let body = &output[at..at + output[at..].find("\n}\n").unwrap()];
@@ -3812,7 +3837,7 @@ fn clear_block_and_render_route_the_spare_through_the_pure_helpers() {
     // climbs and updates the spare through the helpers (no blanket
     // zeroing past the zone's early return), and `render`'s anchor reads
     // the spare its keep-spare erase left in place.
-    let src = include_str!("prompt.rs");
+    let src = include_str!("../../src/app/prompt.rs");
     let start = src.find("pub(super) fn clear_block(").expect("clear_block");
     let end = start
         + src[start..]
@@ -3917,10 +3942,10 @@ fn a_repaint_is_one_frame_from_the_erase_to_the_caret() {
     let frame = String::from_utf8(frame).unwrap();
     assert!(frame.contains(&format!("peer alpha · 1.0s\r\n{PROMPT}")));
     // Both screens send what they composed in one piece, and nothing else.
-    let prompt = include_str!("prompt.rs");
+    let prompt = include_str!("../../src/app/prompt.rs");
     let render = &prompt[prompt.find("pub(super) fn render(").unwrap()..];
     let render = &render[..render.find("\n    }").unwrap()];
-    let overlay = include_str!("overlay.rs");
+    let overlay = include_str!("../../src/app/overlay.rs");
     let draw = &overlay[overlay.find("pub(super) fn draw_scroll_overlay(").unwrap()..];
     let draw = &draw[..draw.find("\n}").unwrap()];
     for body in [render, draw] {
@@ -4110,7 +4135,7 @@ fn a_failed_copy_write_still_reports_and_an_empty_gesture_stays_silent() {
 
 #[test]
 fn a_selection_copies_the_line_the_terminal_wrapped_as_one_line() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     crate::scroll::record_line("abcdefghij");
 
@@ -4131,7 +4156,7 @@ fn a_selection_copies_the_line_the_terminal_wrapped_as_one_line() {
         "abcdefghij",
         "the wrap is undone"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -4151,20 +4176,20 @@ fn the_overlay_owns_the_screen_while_a_drag_is_live_even_at_the_bottom() {
 
 #[test]
 fn the_wheel_does_nothing_when_the_log_fits_on_the_screen() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     crate::scroll::record_line("one line only");
     let mut overlay = ScrollOverlay::new();
     assert!(!overlay.wheel(true, 80, 24));
     assert!(!overlay.view_active());
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 /// A turn tracked on the indicator, for the scroll-pin tests below: the
 /// same shape the display task produces on `TurnStart`.
 #[test]
 fn elapsed_clock_survives_scrolling_during_a_running_turn() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..30 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -4199,12 +4224,12 @@ fn elapsed_clock_survives_scrolling_during_a_running_turn() {
     );
     // The turn's output the log does keep, still in place.
     assert_eq!(texts[9], "log line 29", "the log's own lines are intact");
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
 fn wheel_range_ends_above_the_clock_row() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..30 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -4226,7 +4251,7 @@ fn wheel_range_ends_above_the_clock_row() {
                 .saturating_sub(body),
         "the wheel cannot push content under the pinned clock"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 /// The screen row `text` is drawn on in `rows`, the slice's index.
@@ -4238,7 +4263,7 @@ fn screen_row_of(rows: &[crate::scroll::Row], text: &str) -> usize {
 
 #[test]
 fn the_first_notch_moves_the_log_by_one_step_like_every_other_notch() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(500);
     for i in 0..100 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -4266,12 +4291,12 @@ fn the_first_notch_moves_the_log_by_one_step_like_every_other_notch() {
         screen_row_of(&first, "log line 70") + crate::scroll::STEP,
         "and the second by one step more"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
 fn the_furthest_notch_shows_the_first_line_above_the_marker() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(500);
     for i in 0..50 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -4290,7 +4315,7 @@ fn the_furthest_notch_shows_the_first_line_above_the_marker() {
         rows.iter().all(|r| !r.text.is_empty()),
         "no padding at the top"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -4302,7 +4327,7 @@ fn the_slice_offset_adds_only_the_marker_rows() {
 
 #[test]
 fn finishing_a_turn_while_scrolled_leaves_the_outcome_line() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     crate::scroll::record_line("log line one");
     let sink = CaptureSink::default();
@@ -4331,12 +4356,12 @@ fn finishing_a_turn_while_scrolled_leaves_the_outcome_line() {
         !sink.taken().contains("\u{2714}"),
         "a suspended block writes nothing to the terminal"
     );
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
 fn the_writers_record_what_stays_on_screen_and_not_what_is_erased() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
 
     // Whole-line messages, and streamed text arriving in fragments.
@@ -4372,7 +4397,7 @@ fn the_writers_record_what_stays_on_screen_and_not_what_is_erased() {
             .collect::<Vec<_>>()
     })
     .unwrap();
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 
     assert_eq!(
         lines[..4],
@@ -4428,8 +4453,8 @@ fn the_zone_disarm_plan_never_replays_below_the_painted_top() {
 
 #[test]
 fn a_turn_that_ends_before_a_beat_still_shows_what_it_printed() {
-    let _guard = crate::scroll::test_lock();
-    crate::scroll::uninstall();
+    let _guard = crate::scroll::tests::test_lock();
+    crate::scroll::tests::uninstall();
     // Without a record only the zone's own rows are cleared.
     assert!(!zone_disarm_frame(80, 24, 23).contains(&zone_csi_clear_row(0)));
 
@@ -4451,7 +4476,7 @@ fn a_turn_that_ends_before_a_beat_still_shows_what_it_printed() {
         assert!(frame.contains(&row(22, "ok 0.0s")), "{frame:?}");
         assert!(!frame.contains(&zone_csi_clear_row(23)));
     }
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -4464,7 +4489,7 @@ fn a_bare_click_costs_the_screen_nothing() {
     // selection contributes no clipboard write. The gate the release arm
     // reads is the overlay's own view state, so the pin walks the same
     // arithmetic the arm does.
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..30 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -4504,7 +4529,7 @@ fn a_bare_click_costs_the_screen_nothing() {
     assert!(!overlay.is_active());
     assert!(!overlay.view_active());
     assert!(!overlay.has_selection());
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -4514,7 +4539,7 @@ fn a_drag_keeps_its_screen_and_a_release_outside_leaves_no_debt() {
     // redraw runs, and the `[clip]` report lands after the screen is
     // restored. The gate opens only for a gesture that actually moved the
     // view or painted highlights.
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     for i in 0..30 {
         crate::scroll::record_line(&format!("log line {i}"));
@@ -4542,7 +4567,7 @@ fn a_drag_keeps_its_screen_and_a_release_outside_leaves_no_debt() {
     );
     let _ = copied_view; // the view did not move during this drag
     assert!(!overlay.has_selection(), "the release leaves no debt");
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
 }
 
 #[test]
@@ -4998,7 +5023,7 @@ fn the_indicator_never_paints_over_the_live_prompt_block() {
     // The closing row is still the transcript's — the outcome is not lost,
     // it is only not written onto the prompt (the turn-end disarm replays
     // it).
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     crate::scroll::install(200);
     ind.finish(Mark::Ok);
     let texts: Vec<String> = crate::scroll::with(|t| {
@@ -5007,7 +5032,7 @@ fn the_indicator_never_paints_over_the_live_prompt_block() {
             .collect()
     })
     .unwrap();
-    crate::scroll::uninstall();
+    crate::scroll::tests::uninstall();
     assert!(
         texts.iter().any(|t| t.contains('\u{2714}')),
         "the outcome row is recorded even while the prompt owns the rows: {texts:?}"
@@ -5031,7 +5056,7 @@ fn the_indicator_never_paints_over_the_live_prompt_block() {
 /// believes it owns the rows.
 #[test]
 fn arming_the_zone_takes_the_rows_from_the_prompt_block() {
-    let _guard = crate::scroll::test_lock();
+    let _guard = crate::scroll::tests::test_lock();
     let sink = CaptureSink::default();
     let ind = Arc::new(std::sync::Mutex::new(test_indicator(&sink)));
     let state = test_state_with_indicator(ind.clone());

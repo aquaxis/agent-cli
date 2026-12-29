@@ -242,25 +242,40 @@ pub fn colored_rows(rows: &[String], depth: Depth, theme: Theme) -> Vec<String> 
     rows.iter()
         .enumerate()
         .map(|(y, row)| {
-            let mut out = String::from("\x1b[K");
-            out.push_str(INDENT);
-            let mut last: Option<String> = None;
-            for (x, glyph) in row.chars().enumerate() {
-                if glyph == ' ' {
-                    out.push(' ');
-                    continue;
-                }
-                let esc = escape(cell_color(glyph, y, x, widest, count, theme), depth);
-                if last.as_deref() != Some(&esc) {
-                    out.push_str(&esc);
-                    last = Some(esc);
-                }
-                out.push(glyph);
-            }
-            out.push_str("\x1b[0m");
-            out
+            colored_row(INDENT, row, depth, |x, glyph| {
+                Some((glyph, cell_color(glyph, y, x, widest, count, theme)))
+            })
         })
         .collect()
+}
+
+/// One coloured row: erased to its end, indented by `pad`, ended by a reset.
+/// `cell` gives the glyph and the colour that stand for the glyph at a column,
+/// or `None` for a blank; it is not asked about a space.
+fn colored_row(
+    pad: &str,
+    line: &str,
+    depth: Depth,
+    mut cell: impl FnMut(usize, char) -> Option<(char, (u8, u8, u8))>,
+) -> String {
+    let mut out = String::from("\x1b[K");
+    out.push_str(pad);
+    let mut last: Option<String> = None;
+    for (x, glyph) in line.chars().enumerate() {
+        let drawn = if glyph == ' ' { None } else { cell(x, glyph) };
+        let Some((glyph, color)) = drawn else {
+            out.push(' ');
+            continue;
+        };
+        let esc = escape(color, depth);
+        if last.as_deref() != Some(&esc) {
+            out.push_str(&esc);
+            last = Some(esc);
+        }
+        out.push(glyph);
+    }
+    out.push_str("\x1b[0m");
+    out
 }
 
 /// The whole logo, line by line, as the script prints it: a blank line, the
@@ -354,127 +369,135 @@ pub fn frame_delay_ms(style: Style) -> u64 {
     }
 }
 
-/// One frame of `style` at step `n`: the rows as the script's `draw` composes
-/// them, each row erased to its end and indented by the pad the mode gives it,
-/// each glyph in its colour with the colour written only when it changes, the
-/// row ended by a reset. `rows` are the unindented rows of the layout, `widest`
-/// the widest of them.
-#[allow(clippy::too_many_arguments)]
-pub fn frame(
+/// What the frames of one animation have in common.
+struct Frames<'a> {
     style: Style,
-    n: usize,
-    rows: &[String],
-    widest: usize,
+    /// The unindented rows of the layout.
+    rows: &'a [String],
+    /// The length of the gradient over them.
+    span: usize,
     depth: Depth,
     theme: Theme,
-    utf8: bool,
-    rng: &mut Rng,
-) -> Vec<String> {
-    let count = rows.len();
-    let span = span(widest, count);
-    let noise = if utf8 { NOISE_UTF8 } else { NOISE_ASCII };
-    let noise_chars: Vec<char> = noise.chars().collect();
-    rows.iter()
-        .enumerate()
-        .map(|(y, line)| {
-            let mut out = String::from("\x1b[K");
-            let mut pad = INDENT.to_string();
-            if style == Style::Glitch && rng.below(12) < n {
-                pad = " ".repeat(rng.below(5));
+    /// The characters of the noise.
+    noise: Vec<char>,
+}
+
+impl Frames<'_> {
+    /// The frame at step `n`: the rows as the script's `draw` composes them,
+    /// each row erased to its end and indented by the pad the mode gives it,
+    /// each glyph in its colour with the colour written only when it changes,
+    /// the row ended by a reset.
+    fn frame(&self, n: usize, rng: &mut Rng) -> Vec<String> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(y, line)| {
+                let mut pad = INDENT.to_string();
+                if self.style == Style::Glitch && rng.below(12) < n {
+                    pad = " ".repeat(rng.below(5));
+                }
+                let pad_width = pad.chars().count();
+                colored_row(&pad, line, self.depth, |x, glyph| {
+                    let p = x + y * 2;
+                    let mut color =
+                        gradient(self.gradient_position(p, n), self.span, self.theme.stops);
+                    if FRAME.contains(glyph) {
+                        color = darken(color);
+                    }
+                    match self.style {
+                        Style::Sweep => Some((glyph, sweep_color(color, n.abs_diff(p)))),
+                        Style::Decode => self.decode_cell(glyph, color, p, n, rng),
+                        Style::Glitch => Some(self.glitch_cell(glyph, color, n, pad_width, rng)),
+                        Style::Flow => Some((glyph, color)),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Where in the gradient the diagonal position `p` takes its colour from: the
+    /// colours of `Flow` move there and back.
+    fn gradient_position(&self, p: usize, n: usize) -> usize {
+        if self.style != Style::Flow {
+            return p;
+        }
+        let q = (p + n) % (self.span * 2).max(1);
+        if q > self.span {
+            self.span * 2 - q
+        } else {
+            q
+        }
+    }
+
+    fn noise_glyph(&self, rng: &mut Rng) -> char {
+        self.noise[rng.below(self.noise.len())]
+    }
+
+    /// Blank before the front at `n` has reached the glyph, then noise, first
+    /// lighter, then the glyph, at first lighter as well.
+    fn decode_cell(
+        &self,
+        glyph: char,
+        color: (u8, u8, u8),
+        p: usize,
+        n: usize,
+        rng: &mut Rng,
+    ) -> Option<(char, (u8, u8, u8))> {
+        if n < p {
+            return None;
+        }
+        let d = n - p;
+        if d < 18 {
+            let noise = self.noise_glyph(rng);
+            // Noise is never darkened, whatever glyph it stands for.
+            let mut color = gradient(p, self.span, self.theme.stops);
+            if d < 4 {
+                color = each_channel(color, |c| ((i32::from(c) + 510) / 3) as u8);
             }
-            out.push_str(&pad);
-            let mut last: Option<String> = None;
-            for (x, glyph) in line.chars().enumerate() {
-                if glyph == ' ' {
-                    out.push(' ');
-                    continue;
-                }
-                let p = x + y * 2;
-                let q = if style == Style::Flow {
-                    let q = (p + n) % (span * 2).max(1);
-                    if q > span {
-                        span * 2 - q
-                    } else {
-                        q
-                    }
-                } else {
-                    p
-                };
-                let (mut r, mut g, mut b) = gradient(q, span, theme.stops);
-                if FRAME.contains(glyph) {
-                    let (r2, g2, b2) = darken((r, g, b));
-                    r = r2;
-                    g = g2;
-                    b = b2;
-                }
-                let mut glyph = glyph;
-                match style {
-                    Style::Sweep => {
-                        let d = n.abs_diff(p);
-                        if d < 7 {
-                            let w = (7 - d) * 12;
-                            let lift = |c: u8| -> u8 {
-                                (i32::from(c) + (255 - i32::from(c)) * w as i32 / 100) as u8
-                            };
-                            r = lift(r);
-                            g = lift(g);
-                            b = lift(b);
-                        }
-                    }
-                    Style::Decode => {
-                        if n < p {
-                            out.push(' ');
-                            continue;
-                        }
-                        let d = n - p;
-                        if d < 18 {
-                            glyph = noise_chars[rng.below(noise_chars.len())];
-                            let (r2, g2, b2) = gradient(p, span, theme.stops);
-                            r = r2;
-                            g = g2;
-                            b = b2;
-                            if d < 4 {
-                                let light = |c: u8| ((i32::from(c) + 510) / 3) as u8;
-                                r = light(r);
-                                g = light(g);
-                                b = light(b);
-                            }
-                        } else if d < 24 {
-                            let half = |c: u8| ((i32::from(c) + 255) / 2) as u8;
-                            r = half(r);
-                            g = half(g);
-                            b = half(b);
-                        }
-                    }
-                    Style::Glitch => {
-                        if rng.below(40) < n {
-                            glyph = noise_chars[rng.below(noise_chars.len())];
-                            r = 255;
-                            g = 255;
-                            b = 255;
-                        } else if pad.chars().count() < 2 {
-                            r = 255;
-                            g = 60;
-                            b = 110;
-                        } else if pad.chars().count() > 2 {
-                            r = 60;
-                            g = 240;
-                            b = 255;
-                        }
-                    }
-                    Style::Flow => {}
-                }
-                let esc = escape((r, g, b), depth);
-                if last.as_deref() != Some(&esc) {
-                    out.push_str(&esc);
-                    last = Some(esc);
-                }
-                out.push(glyph);
-            }
-            out.push_str("\x1b[0m");
-            out
-        })
-        .collect()
+            return Some((noise, color));
+        }
+        if d < 24 {
+            let lighter = each_channel(color, |c| ((i32::from(c) + 255) / 2) as u8);
+            return Some((glyph, lighter));
+        }
+        Some((glyph, color))
+    }
+
+    /// White noise here and there; a row that is moved to the left is red, one
+    /// moved to the right cyan.
+    fn glitch_cell(
+        &self,
+        glyph: char,
+        color: (u8, u8, u8),
+        n: usize,
+        pad_width: usize,
+        rng: &mut Rng,
+    ) -> (char, (u8, u8, u8)) {
+        if rng.below(40) < n {
+            (self.noise_glyph(rng), (255, 255, 255))
+        } else if pad_width < 2 {
+            (glyph, (255, 60, 110))
+        } else if pad_width > 2 {
+            (glyph, (60, 240, 255))
+        } else {
+            (glyph, color)
+        }
+    }
+}
+
+/// The light of the sweep brightens a colour that is `d` positions away from it.
+fn sweep_color(color: (u8, u8, u8), d: usize) -> (u8, u8, u8) {
+    if d >= 7 {
+        return color;
+    }
+    let w = (7 - d) * 12;
+    each_channel(color, |c| {
+        (i32::from(c) + (255 - i32::from(c)) * w as i32 / 100) as u8
+    })
+}
+
+fn each_channel(color: (u8, u8, u8), change: impl Fn(u8) -> u8) -> (u8, u8, u8) {
+    (change(color.0), change(color.1), change(color.2))
 }
 
 /// The frames of an animation of `style`: every step of the script's schedule
@@ -490,15 +513,18 @@ pub fn animation(
     seed: u64,
 ) -> Vec<(Vec<String>, u64)> {
     let mut rng = Rng::new(seed);
-    let span = span(widest, rows.len());
-    let mut frames: Vec<(Vec<String>, u64)> = steps(style, span)
+    let noise = if utf8 { NOISE_UTF8 } else { NOISE_ASCII };
+    let look = Frames {
+        style,
+        rows,
+        span: span(widest, rows.len()),
+        depth,
+        theme,
+        noise: noise.chars().collect(),
+    };
+    let mut frames: Vec<(Vec<String>, u64)> = steps(style, look.span)
         .into_iter()
-        .map(|n| {
-            (
-                frame(style, n, rows, widest, depth, theme, utf8, &mut rng),
-                frame_delay_ms(style),
-            )
-        })
+        .map(|n| (look.frame(n, &mut rng), frame_delay_ms(style)))
         .collect();
     frames.push((colored_rows(rows, depth, theme), 0));
     frames
@@ -551,4 +577,5 @@ pub fn animation_fits(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/app/logo.rs"]
 mod tests;

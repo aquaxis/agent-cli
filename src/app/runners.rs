@@ -38,20 +38,22 @@ pub(super) async fn serve(
     let model = provider.model().to_string();
 
     let who = Identity::new(&config, &args)?;
-    // SIGINT / SIGTERM / SIGHUP handler. Before the socket: from there on there is
-    // something to clean up.
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let signal_task = shut_down_on_signal(shutdown_tx.clone());
-    let mut ipc_server = bind_headless(&who, is_sub_agent).await?;
-    let ipc_rx = ipc_server
-        .take_rx()
-        .expect("IpcServer rx should be available immediately after bind");
+    let refusal = is_sub_agent.then(|| sub_agent_refusal(&who));
+    let Reachable {
+        shutdown_tx,
+        shutdown_rx,
+        signal_task,
+        ipc_server,
+        ipc_rx,
+        registry_handle,
+    } = who
+        .become_reachable(&config, &model, &persona, refusal)
+        .await?;
     // Raised when the shutdown begins; the IPC server answers new prompts
     // itself instead of acking them into a queue that would be destroyed. Also
     // the Agent's skip condition for its queued prompts (only a genuinely
     // stopping session refuses its queue).
     let stopping = ipc_server.stopping();
-    let registry_handle = Arc::new(who.register(&config, &model, &persona).await?);
 
     let log = ConversationLog::open(&config.log_dir()?, &who.id).await?;
 
@@ -64,27 +66,22 @@ pub(super) async fn serve(
 
     // From here on the main agent is listened to, so its end is noticed even
     // while a slow MCP server is being connected.
-    let mut approval_tx = None;
-    let mut to_main = None;
-    let mut link_task = None;
-    if let Some(link) = main {
-        let _ = link.tx.send(ToMain::Hello {
-            protocol: crate::ipc::link::PROTOCOL,
-            id: who.id.clone(),
-            pid: std::process::id(),
-            model: model.clone(),
-        });
-        let (tx, approval_rx) = mpsc::channel::<ApprovalRequest>(8);
-        approval_tx = Some(tx);
-        to_main = Some(link.tx.clone());
-        link_task = Some(tokio::spawn(follow_main(
-            link,
-            input_tx.clone(),
-            approval_rx,
-            cancel.clone(),
-            shutdown_tx.clone(),
-        )));
-    }
+    let MainSide {
+        approval_tx,
+        to_main,
+        link_task,
+    } = match main {
+        Some(link) => {
+            let _ = link.tx.send(ToMain::Hello {
+                protocol: crate::ipc::link::PROTOCOL,
+                id: who.id.clone(),
+                pid: std::process::id(),
+                model: model.clone(),
+            });
+            MainSide::follow(link, &input_tx, &cancel, &shutdown_tx)
+        }
+        None => MainSide::default(),
+    };
 
     // The forwarder and a sub-agent's link task own the only senders: the input
     // channel closes when they end (aborted at teardown), which is what lets
@@ -98,7 +95,7 @@ pub(super) async fn serve(
         || {},
     ));
 
-    let tools = headless_tools(&config, &persona, shutdown_rx.clone()).await;
+    let tools = tools_with_mcp(&config, &persona, shutdown_rx.clone()).await;
     let stopped_early = *shutdown_rx.borrow();
     if stopped_early {
         // The agent gets to see the prompts that came meanwhile, only to refuse
@@ -147,7 +144,7 @@ pub(super) async fn serve(
     if !stopped_early {
         announce(&who, &config, &model);
     }
-    let mut agent_handle = tokio::spawn(agent.run(input_rx, event_tx));
+    let agent_handle = tokio::spawn(agent.run(input_rx, event_tx));
 
     let display_task = tokio::spawn(display_headless(
         event_rx,
@@ -155,45 +152,106 @@ pub(super) async fn serve(
         config.ui.show_tool_results,
     ));
 
-    let ends_with_agent = exit_when_idle || is_sub_agent;
+    let mut serving = Serving {
+        display_task,
+        agent_handle,
+        ipc_task,
+        link_task,
+        cancel,
+        registry_handle,
+        stopping,
+        ipc_server,
+        signal_task,
+        socket: who.socket,
+    };
     let agent_finished = wait_for_end(
         shutdown_rx,
         &shutdown_tx,
-        &mut agent_handle,
-        ends_with_agent,
+        &mut serving.agent_handle,
+        exit_when_idle || is_sub_agent,
     )
     .await;
-
-    // Shutdown begins: reject further prompts (the server answers them with
-    // the stopping error), finish the current turn cleanly, skip queued
-    // prompts with a truthful reply, and only then tear down.
-    stopping.store(true, Ordering::SeqCst);
-
-    ipc_task.abort();
-    let _ = ipc_task.await;
-    signal_task.abort();
-    let _ = signal_task.await;
-
-    // The aborted forwarder dropped the last sender. Cancel the current turn
-    // so it closes with `finish_cancelled` instead of being dropped
-    // mid-stream, and let the agent loop skip the remaining queue with
-    // truthful replies before ending on the closed channel.
-    cancel.cancel();
-    // A prompt a sub-agent was given but has not begun is covered only by this.
-    cancel.cancel_own(usize::MAX);
-    if let Some(task) = link_task {
-        task.abort();
-        let _ = task.await;
-    }
-    if !agent_finished {
-        drain_agent(agent_handle).await;
-    }
-    let _ = display_task.await;
-
-    drop(ipc_server);
-    registry_handle.cleanup();
-    IpcServer::cleanup(&who.socket);
+    serving.end(agent_finished).await;
     Ok(())
+}
+
+/// A sub-agent's side of the connection to its main agent; empty without one.
+#[derive(Default)]
+struct MainSide {
+    approval_tx: Option<mpsc::Sender<ApprovalRequest>>,
+    to_main: Option<mpsc::UnboundedSender<ToMain>>,
+    link_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MainSide {
+    /// Listen to the main agent from now on.
+    fn follow(
+        link: MainLink,
+        input_tx: &mpsc::Sender<AgentInput>,
+        cancel: &Arc<CancelToken>,
+        shutdown_tx: &watch::Sender<bool>,
+    ) -> Self {
+        let (approval_tx, approval_rx) = mpsc::channel::<ApprovalRequest>(8);
+        let to_main = link.tx.clone();
+        let link_task = tokio::spawn(follow_main(
+            link,
+            input_tx.clone(),
+            approval_rx,
+            cancel.clone(),
+            shutdown_tx.clone(),
+        ));
+        Self {
+            approval_tx: Some(approval_tx),
+            to_main: Some(to_main),
+            link_task: Some(link_task),
+        }
+    }
+}
+
+/// A headless agent at work: its tasks, and what has to outlive them. The fields
+/// are dropped from top to bottom, the registry entry before the socket.
+struct Serving {
+    display_task: tokio::task::JoinHandle<()>,
+    agent_handle: AgentTask,
+    ipc_task: tokio::task::JoinHandle<()>,
+    link_task: Option<tokio::task::JoinHandle<()>>,
+    cancel: Arc<CancelToken>,
+    registry_handle: Arc<RegistryHandle>,
+    stopping: Arc<AtomicBool>,
+    ipc_server: IpcServer,
+    signal_task: tokio::task::JoinHandle<()>,
+    socket: PathBuf,
+}
+
+impl Serving {
+    /// Shutdown begins: reject further prompts (the server answers them with
+    /// the stopping error), finish the current turn cleanly, skip queued
+    /// prompts with a truthful reply, and only then tear down.
+    async fn end(self, agent_finished: bool) {
+        self.stopping.store(true, Ordering::SeqCst);
+
+        abort_and_wait(self.ipc_task).await;
+        abort_and_wait(self.signal_task).await;
+
+        // The aborted forwarder dropped the last sender. Cancel the current turn
+        // so it closes with `finish_cancelled` instead of being dropped
+        // mid-stream, and let the agent loop skip the remaining queue with
+        // truthful replies before ending on the closed channel.
+        self.cancel.cancel();
+        // A prompt a sub-agent was given but has not begun is covered only by this.
+        self.cancel.cancel_own(usize::MAX);
+        if let Some(task) = self.link_task {
+            abort_and_wait(task).await;
+        }
+        if !agent_finished {
+            drain_agent(self.agent_handle).await;
+        }
+        let _ = self.display_task.await;
+
+        drop(self.ipc_server);
+        self.registry_handle.cleanup();
+        IpcServer::cleanup(&self.socket);
+    }
 }
 
 /// Resolve the persona and let it, and the way of starting, act on the settings.
@@ -212,49 +270,19 @@ fn headless_persona(config: &mut Config, args: &RunArgs, is_sub_agent: bool) -> 
         project_persona_path.as_deref(),
     )?;
 
-    if resolution.builtin_used {
-        tracing::info!("using builtin default persona");
-    }
-    if resolution.project_used {
-        if let Some(p) = &resolution.persona.source_path {
-            tracing::info!("using project persona {}", p.display());
-        }
-    }
-
-    config.start = config::Start::new(is_sub_agent, &resolution.persona);
-    config.apply_persona_overrides(
-        resolution.persona.frontmatter.model.as_deref(),
-        resolution.persona.frontmatter.temperature,
-    );
+    log_persona_source(&resolution);
+    configure_start(config, is_sub_agent, &resolution.persona);
     Ok(resolution.persona)
 }
 
-async fn bind_headless(who: &Identity, is_sub_agent: bool) -> Result<IpcServer> {
-    if !is_sub_agent {
-        return IpcServer::bind(who.socket.clone()).await;
-    }
-    // A prompt from elsewhere would keep it busy, and would enter its
-    // conversation, without the main agent knowing.
-    let refusal = match who.ancestors.last() {
+/// What a sub-agent answers to the prompts of others. A prompt from elsewhere
+/// would keep it busy, and would enter its conversation, without the main agent
+/// knowing.
+fn sub_agent_refusal(who: &Identity) -> String {
+    match who.ancestors.last() {
         Some(main) => format!("this agent works for {main}; send to that agent"),
         None => "this agent works for another one; send to that agent".to_string(),
-    };
-    IpcServer::bind_refusing(who.socket.clone(), refusal).await
-}
-
-/// The agent's tools, without those of the MCP servers if the shutdown comes
-/// before all of them are connected.
-async fn headless_tools(
-    config: &Config,
-    persona: &Persona,
-    shutdown_rx: watch::Receiver<bool>,
-) -> ToolRegistry {
-    let allowed = persona.frontmatter.allowed_tools.as_deref();
-    let denied = persona.frontmatter.denied_tools.as_deref();
-    let mut tools = ToolRegistry::build(config, allowed, denied);
-    let mcp_tools = connect_mcp(config, shutdown_rx).await;
-    tools.attach(mcp_tools, allowed, denied);
-    tools
+    }
 }
 
 fn headless_permissions(config: &Config) -> Arc<crate::permissions::Ruleset> {
@@ -339,8 +367,7 @@ async fn drain_agent(mut agent_handle: AgentTask) {
     let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut agent_handle).await;
     if drained.is_err() {
         // did not finish in time: abort the task and reap it
-        agent_handle.abort();
-        let _ = agent_handle.await;
+        abort_and_wait(agent_handle).await;
     }
 }
 
@@ -362,76 +389,41 @@ pub async fn run_oneshot(
 ) -> Result<()> {
     config.apply_overrides(args.provider.as_deref(), args.model.as_deref());
 
-    let id = AgentId::new();
-    let name = args.name.clone();
-    let agents_dir = config.agents_dir()?;
-    let project_persona_path = config::local_persona_candidate();
-    let resolution: PersonaResolution = persona::resolve(
-        args.persona.as_deref(),
-        &config.runtime.persona_file,
-        &agents_dir,
-        name.as_deref(),
-        project_persona_path.as_deref(),
-    )?;
-
-    config.start = config::Start::new(false, &resolution.persona);
-    config.apply_persona_overrides(
-        resolution.persona.frontmatter.model.as_deref(),
-        resolution.persona.frontmatter.temperature,
-    );
-
+    let persona = oneshot_persona(&mut config, &args)?;
     let provider = ai::build(&mut config, &source)?;
 
     // The one-shot is a session: it registers like any other identity until the
     // one turn is over, shares the same ancestors rules, and keeps the
     // conversation log (the one turn's record).
-    let registry_dir = config.registry_dir()?;
-    let entry = RegistryEntry {
-        id: id.clone(),
-        name: name.clone(),
-        group: config.resolve_group(args.group.as_deref()),
-        pid: std::process::id(),
-        started_at: Utc::now(),
-        provider: config.provider.kind.clone(),
-        model: provider.model().to_string(),
+    let who = Identity {
         // No socket is bound: nothing can prompt the process over IPC, and
         // whoever reads the registry does not list it.
         socket: PathBuf::new(),
-        persona: Some(resolution.persona.summary()),
-        ancestors: crate::ipc::registry::ancestors_from_env(),
-        turn: None,
+        ..Identity::new(&config, &args)?
     };
     let mut termination = Termination::listen();
-    let registry_handle = RegistryHandle::register(&registry_dir, &entry).await?;
+    let registry_handle = who.register(&config, provider.model(), &persona).await?;
 
-    let log = ConversationLog::open(&config.log_dir()?, &id).await?;
+    let log = ConversationLog::open(&config.log_dir()?, &who.id).await?;
 
-    let allowed = resolution.persona.frontmatter.allowed_tools.clone();
-    let denied = resolution.persona.frontmatter.denied_tools.clone();
-    let mut tools = ToolRegistry::build(&config, allowed.as_deref(), denied.as_deref());
-    let mcp_tools = tokio::select! {
-        biased;
-        signal = termination.received() => exit_on_signal(signal, &registry_handle),
-        tools = crate::mcp::connect_all(&config.mcp) => tools,
-    };
-    tools.attach(mcp_tools, allowed.as_deref(), denied.as_deref());
+    let tools = oneshot_tools(&config, &persona, &mut termination, &registry_handle).await;
 
-    let history = Agent::build_initial_history(&resolution.persona);
+    let history = Agent::build_initial_history(&persona);
     // No console answers an approval mid-shot: the headless rule applies.
     let auto_approve = Arc::new(AtomicBool::new(true));
     let permissions = headless_permissions(&config);
     let cancel = Arc::new(CancelToken::default());
 
     let agent = Agent {
-        id: id.clone(),
-        group: entry.group.clone(),
-        persona: resolution.persona,
+        id: who.id.clone(),
+        group: who.group.clone(),
+        persona,
         provider,
         tools,
         config: config.clone(),
         config_source: source.clone(),
-        registry_dir: registry_dir.clone(),
-        ancestors: entry.ancestors.clone(),
+        registry_dir: who.registry_dir.clone(),
+        ancestors: who.ancestors.clone(),
         log: Some(log),
         auto_approve,
         permissions,
@@ -460,59 +452,35 @@ pub async fn run_oneshot(
     }
     drop(input_tx);
 
-    let mut turn_text = String::new();
-    let mut turn_errored: Option<String> = None;
-    let mut limit_reached = false;
-    loop {
-        let ev = tokio::select! {
-            biased;
-            signal = termination.received() => {
-                end_turn(&registry_handle, &cancel, event_rx, agent_handle).await;
-                if !turn_text.is_empty() && !turn_text.ends_with('\n') {
-                    let _ = print_answer("\n");
-                }
-                exit_on_signal(signal, &registry_handle);
-            }
-            ev = event_rx.recv() => ev,
-        };
-        let Some(ev) = ev else { break };
-        match ev {
-            AgentEvent::Text { delta } => {
-                if let Err(e) = print_answer(&delta) {
-                    end_turn(&registry_handle, &cancel, event_rx, agent_handle).await;
-                    exit_unread(&e, &registry_handle);
-                }
-                turn_text.push_str(&delta);
-            }
-            AgentEvent::Error { message } => {
-                turn_errored = Some(message);
-            }
-            AgentEvent::CutOff { message } => print_notice(&format!("warning: {message}")),
-            AgentEvent::Info { message } if message == ITERATION_LIMIT_REACHED => {
-                limit_reached = true;
-            }
-            AgentEvent::Done => break,
-            _ => {}
+    let mut turn = OneshotTurn::default();
+    match turn.follow(&mut termination, &mut event_rx).await {
+        TurnEnd::Over => {}
+        TurnEnd::Stopped(signal) => {
+            end_turn(&registry_handle, &cancel, event_rx, agent_handle).await;
+            turn.close_line();
+            exit_on_signal(signal, &registry_handle);
+        }
+        TurnEnd::Unread(e) => {
+            end_turn(&registry_handle, &cancel, event_rx, agent_handle).await;
+            exit_unread(&e, &registry_handle);
         }
     }
     // Drain the agent task's own end.
-    let turn_errored = turn_errored.or(agent_failure(&mut agent_handle).await);
+    let failure = agent_failure(&mut agent_handle).await;
 
-    if let Some(message) = turn_errored {
-        if !turn_text.is_empty() && !turn_text.ends_with('\n') {
-            let _ = print_answer("\n");
-        }
+    if let Some(message) = turn.error.take().or(failure) {
+        turn.close_line();
         print_notice(&format!("error: {message}"));
         registry_handle.cleanup();
         crate::shell::exit(1);
     }
-    if !turn_text.ends_with('\n') {
+    if !turn.text.ends_with('\n') {
         if let Err(e) = print_answer("\n") {
             exit_unread(&e, &registry_handle);
         }
     }
     registry_handle.cleanup();
-    if limit_reached {
+    if turn.limit_reached {
         print_notice(&format!(
             "error: {ITERATION_LIMIT_REACHED}; the answer is incomplete \
              ([runtime] max_tool_iterations = {})",
@@ -521,6 +489,102 @@ pub async fn run_oneshot(
         crate::shell::exit(1);
     }
     Ok(())
+}
+
+/// Resolve the persona of a one-shot and let it act on the settings. Unlike the
+/// other starts it does not say which one it is.
+fn oneshot_persona(config: &mut Config, args: &RunArgs) -> Result<Persona> {
+    let agents_dir = config.agents_dir()?;
+    let project_persona_path = config::local_persona_candidate();
+    let resolution: PersonaResolution = persona::resolve(
+        args.persona.as_deref(),
+        &config.runtime.persona_file,
+        &agents_dir,
+        args.name.as_deref(),
+        project_persona_path.as_deref(),
+    )?;
+    configure_start(config, false, &resolution.persona);
+    Ok(resolution.persona)
+}
+
+/// The tools of a one-shot. A signal while the MCP servers are being connected
+/// ends the process here.
+async fn oneshot_tools(
+    config: &Config,
+    persona: &Persona,
+    termination: &mut Termination,
+    registry_handle: &RegistryHandle,
+) -> ToolRegistry {
+    let allowed = persona.frontmatter.allowed_tools.as_deref();
+    let denied = persona.frontmatter.denied_tools.as_deref();
+    let mut tools = ToolRegistry::build(config, allowed, denied);
+    let mcp_tools = tokio::select! {
+        biased;
+        signal = termination.received() => exit_on_signal(signal, registry_handle),
+        tools = crate::mcp::connect_all(&config.mcp) => tools,
+    };
+    tools.attach(mcp_tools, allowed, denied);
+    tools
+}
+
+/// What came of the one turn so far.
+#[derive(Default)]
+struct OneshotTurn {
+    /// The answer as it was printed.
+    text: String,
+    error: Option<String>,
+    limit_reached: bool,
+}
+
+/// Why nothing more of the turn is followed.
+enum TurnEnd {
+    Over,
+    Stopped(SignalKind),
+    /// The answer cannot be written.
+    Unread(std::io::Error),
+}
+
+impl OneshotTurn {
+    /// Print the answer as it comes. The caller keeps the receiver: the agent may
+    /// still have something to say when its turn is over.
+    async fn follow(
+        &mut self,
+        termination: &mut Termination,
+        event_rx: &mut mpsc::Receiver<AgentEvent>,
+    ) -> TurnEnd {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                signal = termination.received() => return TurnEnd::Stopped(signal),
+                ev = event_rx.recv() => ev,
+            };
+            let Some(ev) = ev else { return TurnEnd::Over };
+            match ev {
+                AgentEvent::Text { delta } => {
+                    if let Err(e) = print_answer(&delta) {
+                        return TurnEnd::Unread(e);
+                    }
+                    self.text.push_str(&delta);
+                }
+                AgentEvent::Error { message } => {
+                    self.error = Some(message);
+                }
+                AgentEvent::CutOff { message } => print_notice(&format!("warning: {message}")),
+                AgentEvent::Info { message } if message == ITERATION_LIMIT_REACHED => {
+                    self.limit_reached = true;
+                }
+                AgentEvent::Done => return TurnEnd::Over,
+                _ => {}
+            }
+        }
+    }
+
+    /// End the line of an answer that broke off, before a message follows.
+    fn close_line(&self) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            let _ = print_answer("\n");
+        }
+    }
 }
 
 /// Wait for the agent of a one-shot whose turn is over. Returns what went wrong
@@ -603,15 +667,5 @@ fn print_notice(text: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_agent_task_that_panics_is_a_failure() {
-        let mut panics: AgentTask = tokio::spawn(async { panic!("on purpose") });
-        let failure = agent_failure(&mut panics).await.unwrap();
-        assert!(failure.contains("panicked"), "{failure}");
-        let mut ends: AgentTask = tokio::spawn(async { Ok(()) });
-        assert_eq!(agent_failure(&mut ends).await, None);
-    }
-}
+#[path = "../../tests/unit/app/runners.rs"]
+mod tests;

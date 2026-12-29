@@ -178,16 +178,8 @@ impl RawLoop {
                 break;
             }
 
-            // Read current history for navigation (deduplicated for smooth up/down browsing)
-            let history_snapshot: Vec<String> = {
-                let h = self.state.history.read().await;
-                dedup_consecutive(&h)
-            };
-
-            // While a sub-agent's question is up nothing else is printed: a line in
-            // between would part it from the request it refers to.
-            let undisturbed =
-                !(self.state.team.is_some() && self.prompt_state.is_awaiting_approval());
+            let history_snapshot = self.history_snapshot().await;
+            let undisturbed = self.undisturbed();
             let question_may_open = question_may_open(
                 self.state.team.is_some(),
                 self.last_key.map(|at| at.elapsed()),
@@ -239,10 +231,7 @@ impl RawLoop {
                     if let Some(held) = self.held_question.take() {
                         return Some(held);
                     }
-                    match self.approval_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending::<Option<ApprovalRequest>>().await,
-                    }
+                    next_approval_request(&mut self.approval_rx).await
                 }, if !self.prompt_state.is_awaiting_approval() && self.approval_rx.is_some() && question_may_open => {
                     self.on_approval_request(req).await;
                 }
@@ -303,6 +292,18 @@ impl RawLoop {
                 }
             }
         }
+    }
+
+    /// The current history for navigation (deduplicated for smooth up/down browsing).
+    async fn history_snapshot(&self) -> Vec<String> {
+        let h = self.state.history.read().await;
+        dedup_consecutive(&h)
+    }
+
+    /// While a sub-agent's question is up nothing else is printed: a line in
+    /// between would part it from the request it refers to.
+    fn undisturbed(&self) -> bool {
+        !(self.state.team.is_some() && self.prompt_state.is_awaiting_approval())
     }
 
     /// The two halves of the loop's state as the submit steps take them, and
@@ -747,13 +748,7 @@ impl RawLoop {
     /// The end of the session as the loop sees it: what still runs is stopped,
     /// what still has to be said is printed, and the screen is put in order.
     async fn finish(&mut self) {
-        // When exiting AwaitingApproval via the shutdown route, send false (deny) to the
-        // agent's oneshot::Receiver to avoid leaving it dangling.
-        if let PromptState::AwaitingApproval(resp_tx) =
-            std::mem::replace(&mut self.prompt_state, PromptState::Ready)
-        {
-            let _ = resp_tx.send(Verdict::No);
-        }
+        self.prompt_state.deny_open_approval();
         // A `!` command still running when the REPL exits is stopped here rather
         // than orphaned: the runner kills the whole job, and we wait briefly for it
         // to confirm before the process goes away.

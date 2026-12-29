@@ -82,9 +82,9 @@ take, none of them reaches any other built-in kind.
 
 ```bash
 ./llama-server --port 8080 -m model.gguf &
-# doctor and selftest check the config's provider.kind, or the one of --provider
+# both check the config's provider.kind, or the one of --provider
 agent-cli doctor --provider llama.cpp
-agent-cli selftest --provider llama.cpp
+cargo test --test selftest -- --provider llama.cpp   # smoke test, in a checkout of the source
 ```
 
 ## Recommended Models

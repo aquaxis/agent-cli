@@ -48,7 +48,7 @@ base_url = "http://127.0.0.1:8080/v1"
 ```
 
 Only `[provider.maya]` is read, never `[provider.codex]` or `[provider.strata]`. The
-backend is shown as `maya` in the startup banner, `/list`, `providers`, `selftest` and in
+backend is shown as `maya` in the startup banner, `/list`, `providers` and in
 the errors that the server answers with. If the request gets no answer, for example
 because the connection is refused, the message is `http error: …` without the name.
 
@@ -101,11 +101,12 @@ The connection is plain HTTP, so the key and the prompts cross the network unenc
 ```bash
 curl -s http://127.0.0.1:8080/v1/models   # the model Maya has loaded
 agent-cli doctor                          # settings and connection
-agent-cli selftest --provider maya        # 5-stage smoke test
+# 5-stage smoke test, in a checkout of the source:
+cargo test --test selftest -- --provider maya
 ```
 
 `doctor` checks the `kind` of the configuration, or the one given with `--provider`.
-Stages 1 and 5 of `selftest` need the server; stages 2–4 do not.
+Stages 1 and 5 of the [smoke test](../usage.md#smoke-test) need the server; stages 2–4 do not.
 
 ## Known Limitations
 

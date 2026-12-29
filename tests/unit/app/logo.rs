@@ -21,12 +21,12 @@ fn plain_text(width: usize, utf8: bool) -> String {
 /// is in the repository it is run again and has to give the same bytes.
 fn fixture(name: &str) -> String {
     match name {
-        "plain_120" => include_str!("../../../tests/logo/fixtures/plain_120.txt"),
-        "plain_70" => include_str!("../../../tests/logo/fixtures/plain_70.txt"),
-        "plain_69" => include_str!("../../../tests/logo/fixtures/plain_69.txt"),
-        "plain_48" => include_str!("../../../tests/logo/fixtures/plain_48.txt"),
-        "plain_47" => include_str!("../../../tests/logo/fixtures/plain_47.txt"),
-        "plain_ascii" => include_str!("../../../tests/logo/fixtures/plain_ascii.txt"),
+        "plain_120" => include_str!("../../logo/fixtures/plain_120.txt"),
+        "plain_70" => include_str!("../../logo/fixtures/plain_70.txt"),
+        "plain_69" => include_str!("../../logo/fixtures/plain_69.txt"),
+        "plain_48" => include_str!("../../logo/fixtures/plain_48.txt"),
+        "plain_47" => include_str!("../../logo/fixtures/plain_47.txt"),
+        "plain_ascii" => include_str!("../../logo/fixtures/plain_ascii.txt"),
         _ => panic!("no fixture named {name}"),
     }
     .to_string()
@@ -189,9 +189,9 @@ fn the_locale_rule_is_that_of_the_script() {
 
 fn color_fixture(theme: &str) -> String {
     match theme {
-        "ocean" => include_str!("../../../tests/logo/fixtures/color_ocean_120.txt"),
-        "ember" => include_str!("../../../tests/logo/fixtures/color_ember_120.txt"),
-        "matrix" => include_str!("../../../tests/logo/fixtures/color_matrix_120.txt"),
+        "ocean" => include_str!("../../logo/fixtures/color_ocean_120.txt"),
+        "ember" => include_str!("../../logo/fixtures/color_ember_120.txt"),
+        "matrix" => include_str!("../../logo/fixtures/color_matrix_120.txt"),
         _ => panic!("no colour fixture for {theme}"),
     }
     .to_string()
@@ -477,8 +477,8 @@ fn the_sweep_and_flow_frames_are_those_of_the_script() {
             }
         }
         let stored: &[u8] = match name {
-            "anim_sweep_120" => include_bytes!("../../../tests/logo/fixtures/anim_sweep_120.bin"),
-            _ => include_bytes!("../../../tests/logo/fixtures/anim_flow_120.bin"),
+            "anim_sweep_120" => include_bytes!("../../logo/fixtures/anim_sweep_120.bin"),
+            _ => include_bytes!("../../logo/fixtures/anim_flow_120.bin"),
         };
         assert_eq!(
             out.as_slice(),

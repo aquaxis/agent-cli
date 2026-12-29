@@ -1,6 +1,6 @@
 //! Model Context Protocol (MCP) client. agent-cli connects to the servers
-//! declared in `[[mcp.servers]]` at startup (stdio transport), discovers their
-//! tools via `tools/list`, and registers each as an ordinary [`Tool`] under the
+//! declared in `[[mcp.servers]]` at startup (stdio or HTTP transport), discovers
+//! their tools via `tools/list`, and registers each as an ordinary [`Tool`] under the
 //! namespaced key `mcp__<server>__<tool>`. Invoking such a tool forwards to the
 //! server's `tools/call`. Per-server failures are logged and skipped so a bad
 //! server never breaks startup.

@@ -681,7 +681,7 @@ impl Config {
     /// When `provider.kind` is one of [`BUILT_IN_DEFAULTS`], fill what is unset
     /// in its section from the table. The kind stays as it is, so it keeps its
     /// own name everywhere it is displayed (the startup banner, the registry,
-    /// `/list`, selftest, provider errors). For any other kind — a configured
+    /// `/list`, provider errors). For any other kind — a configured
     /// provider among them, which holds no defaults of its own — this is a
     /// no-op.
     pub fn apply_codex_wire_defaults(&mut self) {
@@ -720,34 +720,11 @@ impl Config {
         }
         Some((defaults.kind.to_string(), entry))
     }
-
-    #[cfg(test)]
-    fn apply_strata_defaults(&mut self) {
-        self.apply_codex_wire_defaults();
-    }
 }
 
 #[cfg(test)]
-pub(crate) fn tests_default_config() -> &'static str {
-    load::DEFAULT_CONFIG
-}
-
-/// The section of `kind` in example/config.example.toml with the settings of
-/// `changes` laid over it, and `changes` alone. Where the example writes defaults
-/// only, a backend has to treat both alike.
+#[path = "../tests/unit/config.rs"]
+pub(crate) mod tests;
 #[cfg(test)]
-pub(crate) fn tests_example_entry(kind: &str, changes: &str) -> (ProviderEntry, ProviderEntry) {
-    let example: toml::Value =
-        toml::from_str(include_str!("../example/config.example.toml")).unwrap();
-    let changes: toml::Value = toml::from_str(changes).unwrap();
-    let section = example["provider"][kind].clone();
-    (
-        merge(section, changes.clone()).try_into().unwrap(),
-        changes.try_into().unwrap(),
-    )
-}
-
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
+#[path = "../tests/unit/config/tests_configured.rs"]
 mod tests_configured;

@@ -61,7 +61,7 @@ A key is always needed. If the variable is not set, or empty, the backend does n
 
 Only `[provider.coralbricks]` is read, never `[provider.codex]` or the section of another
 backend, so no key of another service is sent to CoralBricks. The backend is shown as
-`coralbricks` in the startup banner, `/list`, `providers`, `selftest` and in the errors
+`coralbricks` in the startup banner, `/list`, `providers` and in the errors
 that the service answers with. If the request gets no answer, for example because the
 connection is refused, the message is `http error: …` without the name.
 
@@ -96,7 +96,8 @@ often, choose a model without `-value`.
 
 ```bash
 agent-cli doctor                            # settings, key and connection
-agent-cli selftest --provider coralbricks   # 5-stage smoke test
+# 5-stage smoke test, in a checkout of the source:
+cargo test --test selftest -- --provider coralbricks
 ```
 
 `doctor` checks the `kind` of the configuration, or the one given with `--provider`.
@@ -104,9 +105,9 @@ Both send short requests to the service, which are billed. `agent-cli providers`
 whether the variable is set and sends nothing.
 
 `doctor` gives up if the response has not begun after 60 seconds. A `-value` model that
-waits for a slot can exceed that although the settings are right. Stage 1 of `selftest`
-waits for the response as long as `request_timeout_secs` allows; its limit of 60 seconds
-covers only the reading of the answer after that. Stage 5 waits 90 seconds for an answer.
+waits for a slot can exceed that although the settings are right. Stage 1 of the
+[smoke test](../usage.md#smoke-test) waits for the answer as long as `request_timeout_secs`
+allows; its limit of 60 seconds starts with the first character of the answer. Stage 5 waits 90 seconds for an answer.
 
 ## Known Limitations
 

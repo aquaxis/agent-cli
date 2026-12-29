@@ -86,7 +86,7 @@ fn the_example_section_acts_like_an_empty_one() {
         "extra_args = [\"-c\", \"approval_policy=on-request\"]",
         "agent_tools = [\"send_to\"]",
     ] {
-        let (example, plain) = crate::config::tests_example_entry("codex-cli", changes);
+        let (example, plain) = crate::config::tests::tests_example_entry("codex-cli", changes);
         for at_prompt in [true, false] {
             assert_eq!(
                 resolved(&example, at_prompt),
@@ -105,8 +105,8 @@ fn the_example_section_acts_like_an_empty_one() {
         ),
     ] {
         let written = format!("{default}\n{beside}");
-        let (_, written) = crate::config::tests_example_entry("codex-cli", &written);
-        let (_, absent) = crate::config::tests_example_entry("codex-cli", beside);
+        let (_, written) = crate::config::tests::tests_example_entry("codex-cli", &written);
+        let (_, absent) = crate::config::tests::tests_example_entry("codex-cli", beside);
         assert_ne!(resolved(&written, false), resolved(&absent, false));
     }
 }

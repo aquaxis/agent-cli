@@ -9,12 +9,10 @@ use crate::error::{AppError, Result};
 mod doctor;
 mod launch;
 mod peers;
-mod selftest;
 
 pub use doctor::doctor;
 pub use launch::{spawn, spawn_detached, start_sub_agent, SubAgent};
 pub use peers::{ask, groups, list, request_stop, send, stop, stop_peer, Stop};
-pub use selftest::selftest;
 
 pub async fn providers(cfg: &Config) -> Result<()> {
     println!("Active provider: {}", cfg.provider.kind);
@@ -286,4 +284,5 @@ pub fn config_edit(source: &ConfigSource) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/commands.rs"]
 mod tests;

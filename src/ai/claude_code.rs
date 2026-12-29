@@ -522,4 +522,5 @@ impl Provider for ClaudeCodeProvider {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/ai/claude_code.rs"]
 mod tests;

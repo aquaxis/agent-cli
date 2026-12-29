@@ -31,7 +31,7 @@
 - Scriptable — pipe a question straight into `agent-cli run`, or query a running agent with `agent-cli ask <peer> <text>` and get just the answer on stdout. `agent-cli one-shot "<prompt>"` answers one prompt and exits — no REPL, not reachable for other agents — so scripts get exactly one answer per invocation (`--quiet` prints only the answer text, and errors on stderr).
 - Answers and notices are printed above the prompt, which is redrawn with what you had typed.
 - Reliable shutdown — any of `/quit`, `/exit`, `Ctrl+D`, `Ctrl+C`, `SIGTERM`, or `SIGHUP` (a closed terminal) exits and cleans up the IPC socket and registry metadata automatically, within about a second when nothing runs. Working sub-agents get one second to stop and are then ended.
-- Self-diagnostics with `agent-cli doctor` and a 5-stage smoke test with `agent-cli selftest` (Provider OK / bash tool / IPC / subprocess registration / subprocess AI response).
+- Self-diagnostics with `agent-cli doctor` and a 5-stage smoke test in the source tree, `cargo test --test selftest` (Provider OK / bash tool / IPC / subprocess registration / subprocess AI response).
 - Self-update with `agent-cli update` — rebuilds from source into your install prefix, from `main` by default or from any tag/branch with `--ref`; `--check` reports the latest release without changing anything.
 - Set up [aiprj](https://github.com/aquaxis/aiprj) in a project with `agent-cli --setup-aiprj[=DIR]` — runs the installer of aiprj, and asks before settings of yours are replaced. See [Setting up aiprj](#setting-up-aiprj).
 - MCP client — declare external Model Context Protocol servers in `[[mcp.servers]]`; their tools are discovered at startup (by each sub-agent in the interactive start) over **stdio** (a subprocess) or **http** (Streamable HTTP to a URL) and offered to the agent as `mcp__<server>__<tool>`. Inspect them with `agent-cli mcp list`.
@@ -87,7 +87,7 @@ OpenAI-compatible server on your own PC. Set `kind = "strata"` only —
 auto-populated, and **no API key is configured**: the loopback endpoint needs
 no key, so **no `Authorization` header is sent at all**. The provider is
 **displayed as `strata` everywhere** — the startup banner, `agent-cli
-providers`, `selftest`, and provider errors — not as the `codex` wire it
+providers`, and provider errors — not as the `codex` wire it
 rides on. A Strata bound to a non-loopback host with a key passes its own
 `api_key_env`. You can still override any field in `[provider.strata]`. See
 [`doc/providers/strata.md`](doc/providers/strata.md).
@@ -447,7 +447,6 @@ See [`doc/config.md`](doc/config.md) for the full reference and [`doc/troublesho
 | `agent-cli providers` | Show backend status |
 | `agent-cli doctor` | Sanity-check config / API keys / connectivity / registry / `bash` |
 | `agent-cli update [--check] [--force] [--yes] [--ref <ref>]` | Rebuild and replace the binary from `main` (source build via `cargo`), or from `--ref` |
-| `agent-cli selftest [--provider <kind>]` | Smoke test in 5 stages |
 | `agent-cli setup` | Create `~/.config/agent-cli/config.toml` with the defaults if it does not exist |
 | `agent-cli config show` | Print current config |
 | `agent-cli config edit` | Open config in `$EDITOR` |
@@ -742,14 +741,14 @@ cargo clippy --all-targets -- -D warnings
 agent-cli doctor
 
 # Smoke test (5 stages: provider OK / bash / IPC / subprocess / subprocess AI response)
-agent-cli selftest --provider claude
-agent-cli selftest --provider ollama
+cargo test --test selftest -- --provider claude
+cargo test --test selftest -- --provider ollama
 
 # Semi-automated acceptance scenarios (PASS / SKIP / FAIL aggregated by env-var presence)
 scripts/manual_acceptance.sh
 ```
 
-Stage 1 of `selftest` requires a live backend. Stages 2–4 (bash tool, IPC roundtrip, subprocess IPC) run without external dependencies; Stage 5 needs a working provider plus child-process startup.
+The smoke test is a program of the source tree, not a command of `agent-cli`: it needs a checkout, and `cargo test` alone does not start it. With an installed `agent-cli` only, use `agent-cli doctor`. Stage 1 requires a live backend and may cost money, as does Stage 5, which needs a working provider plus child-process startup. Stages 2–4 (bash tool, IPC roundtrip, subprocess IPC) run without external dependencies. `--bin <path>` tests an installed program instead of the one just built, `--config <path>` names its configuration.
 
 ## Personas
 

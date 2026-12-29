@@ -1,6 +1,6 @@
 # Troubleshooting (`troubleshooting.md`)
 
-The first commands to try when something goes wrong are `agent-cli doctor` and `agent-cli selftest`.
+The first command to try when something goes wrong is `agent-cli doctor`. With a checkout of the source, `cargo test --test selftest` tests more: a real answer of the provider, the `bash` tool and a child agent (see [Smoke test](usage.md#smoke-test)).
 
 ## API Key Issues
 

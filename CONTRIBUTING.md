@@ -22,6 +22,7 @@ cargo test
 # 3. Lint and format
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
+cargo clippy --test selftest -- -D warnings
 
 # 4. Local verification
 cargo run --quiet -- providers
@@ -31,12 +32,12 @@ cargo run --quiet -- doctor
 Before creating a PR, ensure the following passes:
 
 - `cargo build` (zero warnings)
-- `cargo clippy --all-targets -- -D warnings`
+- `cargo clippy --all-targets -- -D warnings`, and `cargo clippy --test selftest -- -D warnings` for the smoke test, which `--all-targets` leaves out
 - `cargo test`
 - `cargo fmt --check`
 - `cargo doc --no-deps` (public APIs must have rustdoc comments)
 
-If you have a live environment (API keys or a local LLM server), also run `./scripts/manual_acceptance.sh`. It aggregates SKIP / PASS / FAIL and detects failures via exit code.
+If you have a live environment (API keys or a local LLM server), also run the smoke test, `cargo test --test selftest -- --provider <name>` (`-- --help` lists its options). It asks the provider twice, which may cost money, so `cargo test` alone does not start it. `./scripts/manual_acceptance.sh` runs it for several backends. The script aggregates SKIP / PASS / FAIL and detects failures via exit code.
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-... \
@@ -69,16 +70,28 @@ When a change alters behaviour that an existing document already describes, **re
 
 `/.aiprj/AI_PRJ_REQUIREMENTS.md` / `AI_PRJ_DESIGN.md` / `AI_PRJ_TASKS.md` are specification documents that drive AI-assisted development. If the implementation diverges from the spec, **update the spec first** or reconcile both within the same PR.
 
+## Where Tests Go
+
+Unit tests stand in `tests/unit/`, which mirrors `src/`; `src/` holds no test code. The tests of `src/<path>.rs` go to `tests/unit/<path>.rs` (those of `src/<dir>/mod.rs` to `tests/unit/<dir>.rs`), and the file under test ends with the line that names them, its path relative to the file's own directory:
+
+```rust
+#[cfg(test)]
+#[path = "../../tests/unit/tools/read.rs"]
+mod tests;
+```
+
+Tests that start the built program are integration tests and go directly to `tests/`. What needs a real provider belongs to the smoke test in `tests/selftest/`. See `doc/architecture.md` §2.
+
 ## Adding a New Backend
 
 1. Create `src/ai/<kind>.rs` and implement `trait Provider`
 2. Add a branch in `src/ai/mod.rs::build`
 3. Add the name to `src/ai/mod.rs::SUPPORTED`
 4. Update dependencies in `Cargo.toml` as needed
-5. Add defaults for the `[provider.<kind>]` section in `src/config.rs`
+5. Add the `[provider.<kind>]` section to `ProviderRoot` in `src/config/sections.rs`, and the kind to `KNOWN_KINDS` and `Config::provider_entry` in `src/config.rs`; the defaults of its keys belong to the backend's constructor
 6. Create `doc/providers/<kind>.md` documenting auth, recommended models, and supported features
 7. Verify display in `src/commands.rs::providers`
-8. Tests: unit tests for the parser (verify mock HTTP flow with `SseAccumulator`)
+8. Tests: unit tests for the parser in `tests/unit/ai/<kind>.rs`, named by the module line in `src/ai/<kind>.rs`; the HTTP flow against the stub server in `tests/unit/ai/wire_tests.rs`
 9. Ensure `agent-cli doctor` runs without errors
 
 ## Adding a New Tool
@@ -87,7 +100,7 @@ When a change alters behaviour that an existing document already describes, **re
 2. Add to the table in `src/tools/mod.rs::ToolRegistry::build`
 3. Consider adding to `tools.enabled` in the default config `src/config/load.rs::DEFAULT_CONFIG`
 4. Document argument schema, return values, and limitations in `doc/tools.md`
-5. Tests: `tokio::test` for success and error cases
+5. Tests: `tokio::test` for success and error cases in `tests/unit/tools/<name>.rs`, named by the module line in `src/tools/<name>.rs`
 6. Verify that the tool can be controlled via persona `allowed_tools` / `denied_tools`
 7. Give the tool a **gated argument** in `permissions::subject_of`, or record
    that it has none. A tool missing from that table can only ever be named by a

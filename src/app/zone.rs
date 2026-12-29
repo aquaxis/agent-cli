@@ -132,6 +132,13 @@ pub(super) fn zone_csi_clear_row(row: u16) -> String {
     format!("{}\x1b[2K", zone_csi_move(0, row))
 }
 
+/// Add a painted row to a pass: `line` in place of what stands at `row`.
+fn zone_push_row(seq: &mut String, row: u16, line: &str) {
+    seq.push_str(&zone_csi_move(0, row));
+    seq.push_str("\x1b[2K");
+    seq.push_str(line);
+}
+
 pub(super) fn lock_zone() -> std::sync::MutexGuard<'static, Option<TurnZone>> {
     TURN_ZONE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -266,9 +273,7 @@ pub(super) fn zone_disarm_frame(width: usize, height: u16, painted_top: u16) -> 
         if let Some(rows) = crate::scroll::tail_for_region(width, plan.budget) {
             let first = plan.tail_floor + 1 - rows.len() as u16;
             for (i, line) in rows.iter().enumerate() {
-                seq.push_str(&zone_csi_move(0, first + i as u16));
-                seq.push_str("\x1b[2K");
-                seq.push_str(line);
+                zone_push_row(&mut seq, first + i as u16, line);
             }
         }
     }
@@ -377,17 +382,7 @@ pub(super) fn zone_beat(block_rows: &[String]) {
         return;
     }
     let block_n = block_rows.len() as u16;
-    // The band's glyph: the phase rides this session's run (the beat already
-    // advanced it), or the display-only idle clock when no run holds a phase.
-    let glyph = {
-        let mut ind = lock_indicator(&session.indicator);
-        ind.peer_clock_advance();
-        ind.peer_spinner_glyph()
-    };
-    let peers = live_peer_lines(&session.registry_dir, &session.self_id, None, width, glyph)
-        .into_iter()
-        .map(|l| session.theme.err(Role::Peer, &l).into_owned())
-        .collect::<Vec<_>>();
+    let peers = zone_peer_band(&session, width);
     let peers_n = peers.len() as u16;
     // The composition reads bottom-up from the span: the clock block (the run
     // display) on the rows above the span, the peers' band above the block —
@@ -396,10 +391,55 @@ pub(super) fn zone_beat(block_rows: &[String]) {
     // subagent rows / prompt. The geometry is the pure plan's (the pin below
     // binds the same arithmetic the beat paints).
     let plan = zone_beat_plan(span_top, block_n, peers_n);
-    let (block_home, peers_top, sweep_to) = (plan.block_home, plan.peers_top, plan.sweep_to);
     let _screen = lock_screen();
     let out = std::io::stdout();
     let mut out = out.lock();
+    let (seq, tail_top) = zone_beat_frame(&plan, width, block_rows, &peers);
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+    drop(out);
+    // Bookkeeping: the clock's extent for the click rule, and the topmost row
+    // the tail repainted — the disarm's erase and replay begin there, so a
+    // shrunk band or block never leaves a survivor above the span.
+    {
+        let mut guard = lock_zone();
+        if let Some(z) = guard.as_mut() {
+            z.clock_top = plan.block_home;
+            z.clock_rows = block_n;
+            z.painted_top = z.painted_top.min(tail_top);
+        }
+    }
+    zone_park();
+}
+
+/// The peers' band as the beat paints it, one styled row for each peer.
+fn zone_peer_band(session: &ZoneSession, width: usize) -> Vec<String> {
+    // The band's glyph: the phase rides this session's run (the beat already
+    // advanced it), or the display-only idle clock when no run holds a phase.
+    let glyph = {
+        let mut ind = lock_indicator(&session.indicator);
+        ind.peer_clock_advance();
+        ind.peer_spinner_glyph()
+    };
+    live_peer_lines(&session.registry_dir, &session.self_id, None, width, glyph)
+        .into_iter()
+        .map(|l| session.theme.err(Role::Peer, &l).into_owned())
+        .collect()
+}
+
+/// The one pass a beat writes, and the topmost row its tail repaints. It reads
+/// the record, so the beat composes it under the screen lock.
+fn zone_beat_frame(
+    plan: &ZoneBeatPlan,
+    width: usize,
+    block_rows: &[String],
+    peers: &[String],
+) -> (String, u16) {
+    let ZoneBeatPlan {
+        block_home,
+        peers_top,
+        sweep_to,
+    } = *plan;
     // Everything above the span belongs to the beat: erase the whole region
     // and repaint it in one queued pass, so no row a previous beat painted —
     // a taller block, a friendlier band — survives a beat that composes less.
@@ -420,18 +460,14 @@ pub(super) fn zone_beat(block_rows: &[String]) {
         if row >= sweep_to {
             break;
         }
-        seq.push_str(&zone_csi_move(0, row));
-        seq.push_str("\x1b[2K");
-        seq.push_str(line);
+        zone_push_row(&mut seq, row, line);
     }
     for (i, line) in peers.iter().enumerate() {
         let row = peers_top.saturating_add(i as u16);
         if row >= block_home.min(sweep_to) {
             break;
         }
-        seq.push_str(&zone_csi_move(0, row));
-        seq.push_str("\x1b[2K");
-        seq.push_str(line);
+        zone_push_row(&mut seq, row, line);
     }
     // The tail: as much of the record as the region above the composition
     // holds, wrapped to the terminal's width and ending at the composition's
@@ -443,30 +479,14 @@ pub(super) fn zone_beat(block_rows: &[String]) {
             let n = rows.len() as u16;
             tail_top = peers_top - n;
             for (i, line) in rows.iter().enumerate() {
-                seq.push_str(&zone_csi_move(0, tail_top + i as u16));
-                seq.push_str("\x1b[2K");
-                seq.push_str(line);
+                zone_push_row(&mut seq, tail_top + i as u16, line);
             }
         }
     }
     // No colour may outlive the beat's last row: every later write re-states
     // its own style, but the park lands on the user's line.
     seq.push_str("\x1b[0m");
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
-    drop(out);
-    // Bookkeeping: the clock's extent for the click rule, and the topmost row
-    // the tail repainted — the disarm's erase and replay begin there, so a
-    // shrunk band or block never leaves a survivor above the span.
-    {
-        let mut guard = lock_zone();
-        if let Some(z) = guard.as_mut() {
-            z.clock_top = block_home;
-            z.clock_rows = block_n;
-            z.painted_top = z.painted_top.min(tail_top);
-        }
-    }
-    zone_park();
+    (seq, tail_top)
 }
 
 /// The renderer (or the arm) reports where the caret now stands and how many
@@ -607,9 +627,7 @@ pub(super) fn zone_paint_span(
     let mut out = out.lock();
     let mut seq = String::new();
     for (i, line) in rows.iter().enumerate() {
-        seq.push_str(&zone_csi_move(0, (base + i) as u16));
-        seq.push_str("\x1b[2K");
-        seq.push_str(line);
+        zone_push_row(&mut seq, (base + i) as u16, line);
     }
     // The caret parks on the same absolute row the anchor reported — one
     // truth for the span's edit position (the clamp matches `zone_reanchor`).

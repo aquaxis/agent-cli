@@ -55,6 +55,94 @@ impl Identity {
         };
         RegistryHandle::register(&self.registry_dir, &entry).await
     }
+
+    /// Open the socket and enter the process into the registry. With a `refusal`
+    /// the socket answers every prompt with that.
+    ///
+    /// The signals are heard before the socket is there: from then on there is
+    /// something to clean up.
+    pub(super) async fn become_reachable(
+        &self,
+        config: &Config,
+        model: &str,
+        persona: &Persona,
+        refusal: Option<String>,
+    ) -> Result<Reachable> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let signal_task = shut_down_on_signal(shutdown_tx.clone());
+        let mut ipc_server = match refusal {
+            None => IpcServer::bind(self.socket.clone()).await?,
+            Some(refusal) => IpcServer::bind_refusing(self.socket.clone(), refusal).await?,
+        };
+        let ipc_rx = ipc_server
+            .take_rx()
+            .expect("IpcServer rx should be available immediately after bind");
+        let registry_handle = Arc::new(self.register(config, model, persona).await?);
+        Ok(Reachable {
+            shutdown_tx,
+            shutdown_rx,
+            signal_task,
+            ipc_server,
+            ipc_rx,
+            registry_handle,
+        })
+    }
+}
+
+/// What a process holds once the other agents can reach it. Taken apart in this
+/// order, it is dropped from the bottom to the top if the start fails later.
+pub(super) struct Reachable {
+    pub(super) shutdown_tx: watch::Sender<bool>,
+    pub(super) shutdown_rx: watch::Receiver<bool>,
+    pub(super) signal_task: tokio::task::JoinHandle<()>,
+    pub(super) ipc_server: IpcServer,
+    pub(super) ipc_rx: mpsc::Receiver<IpcMessage>,
+    pub(super) registry_handle: Arc<RegistryHandle>,
+}
+
+/// Abort a task and wait until it is gone, with all that it held.
+pub(super) async fn abort_and_wait<T>(task: tokio::task::JoinHandle<T>) {
+    task.abort();
+    let _ = task.await;
+}
+
+/// Log it if the persona is the builtin one or the project's own.
+pub(super) fn log_persona_source(resolution: &PersonaResolution) {
+    if resolution.builtin_used {
+        tracing::info!("using builtin default persona");
+    }
+    if resolution.project_used {
+        if let Some(p) = &resolution.persona.source_path {
+            tracing::info!("using project persona {}", p.display());
+        }
+    }
+}
+
+/// Let the persona, and the way of starting, act on the settings.
+pub(super) fn configure_start(config: &mut Config, at_prompt: bool, persona: &Persona) {
+    config.start = config::Start::new(at_prompt, persona);
+    // Reflect persona-derived model / temperature into Provider settings
+    config.apply_persona_overrides(
+        persona.frontmatter.model.as_deref(),
+        persona.frontmatter.temperature,
+    );
+}
+
+/// The agent's tools, without those of the MCP servers if the shutdown comes
+/// before all of them are connected.
+pub(super) async fn tools_with_mcp(
+    config: &Config,
+    persona: &Persona,
+    shutdown_rx: watch::Receiver<bool>,
+) -> ToolRegistry {
+    let allowed = persona.frontmatter.allowed_tools.as_deref();
+    let denied = persona.frontmatter.denied_tools.as_deref();
+    let mut tools = ToolRegistry::build(config, allowed, denied);
+    // Connect declared MCP servers and register their tools (fail-soft: a bad
+    // server is logged and skipped, never aborting startup).
+    let mcp_tools = connect_mcp(config, shutdown_rx).await;
+    tools.attach(mcp_tools, allowed, denied);
+    tools
 }
 
 /// SIGINT, SIGTERM and SIGHUP. None ends the process by itself any more once this is

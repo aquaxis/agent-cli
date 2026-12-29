@@ -101,37 +101,7 @@ pub(super) fn handle_key(
             let line = input.submit();
             Some(KeyAction::Submit(line))
         }
-        KeyCode::Char(c) if ctrl => match c {
-            'a' => {
-                input.move_home();
-                Some(KeyAction::Continue)
-            }
-            'e' => {
-                input.move_end();
-                Some(KeyAction::Continue)
-            }
-            'c' => {
-                // Ctrl+C: raw mode suppresses the terminal's SIGINT, so handle it
-                // explicitly. With pending input, first clear the line; on an empty
-                // line, exit cleanly (matches the documented "Ctrl+C ... exit" and
-                // the previous cooked-mode SIGINT behavior).
-                if input.line.is_empty() {
-                    Some(KeyAction::Eof)
-                } else {
-                    input.clear_line();
-                    Some(KeyAction::ClearLine)
-                }
-            }
-            'd' => {
-                // Ctrl+D: EOF if line is empty, otherwise no-op
-                if input.line.is_empty() {
-                    Some(KeyAction::Eof)
-                } else {
-                    Some(KeyAction::Continue)
-                }
-            }
-            _ => None,
-        },
+        KeyCode::Char(c) if ctrl => handle_ctrl_key(c, input),
         KeyCode::Char(c) => {
             input.insert_char(c);
             Some(KeyAction::Continue)
@@ -185,6 +155,41 @@ pub(super) fn handle_key(
             // needs the custom-command list); reaching here means there was
             // nothing to complete, so just redraw.
             Some(KeyAction::Continue)
+        }
+        _ => None,
+    }
+}
+
+/// [`handle_key`] for a character typed with Ctrl.
+fn handle_ctrl_key(c: char, input: &mut InputState) -> Option<KeyAction> {
+    match c {
+        'a' => {
+            input.move_home();
+            Some(KeyAction::Continue)
+        }
+        'e' => {
+            input.move_end();
+            Some(KeyAction::Continue)
+        }
+        'c' => {
+            // Ctrl+C: raw mode suppresses the terminal's SIGINT, so handle it
+            // explicitly. With pending input, first clear the line; on an empty
+            // line, exit cleanly (matches the documented "Ctrl+C ... exit" and
+            // the previous cooked-mode SIGINT behavior).
+            if input.line.is_empty() {
+                Some(KeyAction::Eof)
+            } else {
+                input.clear_line();
+                Some(KeyAction::ClearLine)
+            }
+        }
+        'd' => {
+            // Ctrl+D: EOF if line is empty, otherwise no-op
+            if input.line.is_empty() {
+                Some(KeyAction::Eof)
+            } else {
+                Some(KeyAction::Continue)
+            }
         }
         _ => None,
     }

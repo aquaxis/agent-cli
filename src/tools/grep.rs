@@ -1,4 +1,8 @@
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
+use globset::{GlobBuilder, GlobMatcher};
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -39,6 +43,111 @@ fn default_true() -> bool {
     true
 }
 
+impl GrepArgs {
+    /// The expression to search for, or the error for the model.
+    fn line_pattern(&self) -> std::result::Result<Regex, String> {
+        RegexBuilder::new(&self.pattern)
+            .case_insensitive(self.case_insensitive)
+            .build()
+            .map_err(|e| format!("invalid regex: {e}"))
+    }
+
+    /// The filter for the file names, if one is given, or the error for the model.
+    fn name_filter(&self) -> std::result::Result<Option<GlobMatcher>, String> {
+        let Some(glob) = self.glob.as_deref() else {
+            return Ok(None);
+        };
+        GlobBuilder::new(glob)
+            .literal_separator(true)
+            .build()
+            .map(|g| Some(g.compile_matcher()))
+            .map_err(|e| format!("invalid glob: {e}"))
+    }
+
+    /// How many lines to show before and after a match.
+    fn context_lines(&self) -> (usize, usize) {
+        let around = self.context.unwrap_or(0);
+        (
+            around.max(self.before.unwrap_or(0)) as usize,
+            around.max(self.after.unwrap_or(0)) as usize,
+        )
+    }
+}
+
+/// The file itself, or every file below the directory.
+fn files_under(base: &Path) -> Vec<PathBuf> {
+    if base.is_file() {
+        return vec![base.to_path_buf()];
+    }
+    walkdir::WalkDir::new(base)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().to_path_buf())
+        .collect()
+}
+
+/// What the search has found so far, for each of the output modes.
+#[derive(Default)]
+struct Found {
+    files: Vec<String>,
+    lines: Vec<String>,
+    count: usize,
+}
+
+impl Found {
+    /// Search the content of one file, which the output names `display`.
+    fn search_file(&mut self, content: &str, display: String, re: &Regex, args: &GrepArgs) {
+        let (before, after) = args.context_lines();
+        let all_lines: Vec<&str> = content.lines().collect();
+        let mut file_matched = false;
+        for (i, line) in all_lines.iter().enumerate() {
+            if !re.is_match(line) {
+                continue;
+            }
+            self.count += 1;
+            file_matched = true;
+            if args.output_mode == "content" {
+                let lo = i.saturating_sub(before);
+                let hi = (i + 1).saturating_add(after).min(all_lines.len());
+                for (j, ctx_line) in all_lines[lo..hi].iter().enumerate() {
+                    let ln = lo + j + 1;
+                    if args.line_numbers {
+                        self.lines.push(format!("{}:{}:{}", display, ln, ctx_line));
+                    } else {
+                        self.lines.push(format!("{}:{}", display, ctx_line));
+                    }
+                }
+            }
+        }
+        if file_matched {
+            self.files.push(display);
+        }
+    }
+
+    /// The result in the output mode that was asked for.
+    fn into_output(self, args: &GrepArgs) -> ToolOutput {
+        let body = match args.output_mode.as_str() {
+            "count" => self.count.to_string(),
+            "files_with_matches" => {
+                let mut v = self.files;
+                v.sort();
+                v.dedup();
+                v.join("\n")
+            }
+            "content" => {
+                let mut v = self.lines;
+                if let Some(limit) = args.head_limit {
+                    v.truncate(limit as usize);
+                }
+                v.join("\n")
+            }
+            other => return ToolOutput::err(format!("invalid output_mode: {other}")),
+        };
+        ToolOutput::ok(body)
+    }
+}
+
 #[async_trait]
 impl Tool for GrepTool {
     fn name(&self) -> &str {
@@ -70,50 +179,23 @@ impl Tool for GrepTool {
 
     async fn invoke(&self, args: Value, _ctx: &ToolCtx) -> Result<ToolOutput> {
         let parsed: GrepArgs = serde_json::from_value(args)?;
-        let re = {
-            let mut b = regex::RegexBuilder::new(&parsed.pattern);
-            b.case_insensitive(parsed.case_insensitive);
-            match b.build() {
-                Ok(r) => r,
-                Err(e) => return Ok(ToolOutput::err(format!("invalid regex: {e}"))),
-            }
+        let re = match parsed.line_pattern() {
+            Ok(re) => re,
+            Err(why) => return Ok(ToolOutput::err(why)),
         };
-        let glob_matcher = parsed.glob.as_deref().map(|g| {
-            globset::GlobBuilder::new(g)
-                .literal_separator(true)
-                .build()
-                .map(|g| g.compile_matcher())
-        });
-        let glob_matcher = match glob_matcher {
-            Some(Ok(m)) => Some(m),
-            Some(Err(e)) => return Ok(ToolOutput::err(format!("invalid glob: {e}"))),
-            None => None,
+        let name_filter = match parsed.name_filter() {
+            Ok(filter) => filter,
+            Err(why) => return Ok(ToolOutput::err(why)),
         };
 
         let base = match &parsed.path {
             Some(p) => expand_path(p)?,
             None => std::env::current_dir()?,
         };
-        let after = parsed.context.unwrap_or(0).max(parsed.after.unwrap_or(0)) as usize;
-        let before = parsed.context.unwrap_or(0).max(parsed.before.unwrap_or(0)) as usize;
 
-        let mut files: Vec<String> = Vec::new();
-        let mut lines_out: Vec<String> = Vec::new();
-        let mut count: usize = 0;
-
-        let entries: Vec<std::path::PathBuf> = if base.is_file() {
-            vec![base.clone()]
-        } else {
-            walkdir::WalkDir::new(&base)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-                .map(|e| e.path().to_path_buf())
-                .collect()
-        };
-
-        for path in entries {
-            if let Some(m) = &glob_matcher {
+        let mut found = Found::default();
+        for path in files_under(&base) {
+            if let Some(m) = &name_filter {
                 let name = path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -126,10 +208,6 @@ impl Tool for GrepTool {
                 Ok(c) => c,
                 Err(_) => continue, // skip binary/unreadable
             };
-            if std::str::from_utf8(content.as_bytes()).is_err() {
-                continue;
-            }
-            let all_lines: Vec<&str> = content.lines().collect();
             // A single file is named as the caller named it: it has no name
             // relative to itself.
             let display = match &parsed.path {
@@ -140,172 +218,12 @@ impl Tool for GrepTool {
                     .to_string_lossy()
                     .to_string(),
             };
-            let mut file_matched = false;
-            for (i, line) in all_lines.iter().enumerate() {
-                if re.is_match(line) {
-                    count += 1;
-                    file_matched = true;
-                    if matches!(parsed.output_mode.as_str(), "content") {
-                        let lo = i.saturating_sub(before);
-                        let hi = (i + 1).saturating_add(after).min(all_lines.len());
-                        for (j, ctx_line) in all_lines[lo..hi].iter().enumerate() {
-                            let ln = lo + j + 1;
-                            if parsed.line_numbers {
-                                lines_out.push(format!("{}:{}:{}", display, ln, ctx_line));
-                            } else {
-                                lines_out.push(format!("{}:{}", display, ctx_line));
-                            }
-                        }
-                    }
-                }
-            }
-            if file_matched {
-                files.push(display);
-            }
+            found.search_file(&content, display, &re, &parsed);
         }
-
-        let body = match parsed.output_mode.as_str() {
-            "count" => count.to_string(),
-            "files_with_matches" => {
-                let mut v = files;
-                v.sort();
-                v.dedup();
-                v.join("\n")
-            }
-            "content" => {
-                let mut v = lines_out;
-                if let Some(limit) = parsed.head_limit {
-                    v.truncate(limit as usize);
-                }
-                v.join("\n")
-            }
-            other => return Ok(ToolOutput::err(format!("invalid output_mode: {other}"))),
-        };
-        Ok(ToolOutput::ok(body))
+        Ok(found.into_output(&parsed))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::test_ctx as ctx;
-    use tempfile::TempDir;
-
-    async fn setup() -> TempDir {
-        let dir = TempDir::new().unwrap();
-        tokio::fs::write(dir.path().join("a.txt"), "alpha\nbeta\nGAMMA\n")
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("b.log"), "gamma here\n")
-            .await
-            .unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn grep_content_mode() {
-        let dir = setup().await;
-        let out = GrepTool
-            .invoke(
-                json!({"pattern": "beta", "path": dir.path().to_str().unwrap()}),
-                &ctx(),
-            )
-            .await
-            .unwrap();
-        assert!(out.ok);
-        assert!(out.content.contains("a.txt:2:beta"), "{}", out.content);
-    }
-
-    #[tokio::test]
-    async fn grep_files_with_matches_mode() {
-        let dir = setup().await;
-        let out = GrepTool
-            .invoke(
-                json!({"pattern": "gamma", "path": dir.path().to_str().unwrap(), "output_mode": "files_with_matches"}),
-                &ctx(),
-            )
-            .await
-            .unwrap();
-        assert!(out.ok);
-        // case-sensitive: only b.log has lowercase "gamma"
-        assert!(out.content.contains("b.log"));
-        assert!(!out.content.contains("a.txt"));
-    }
-
-    #[tokio::test]
-    async fn grep_count_mode() {
-        let dir = setup().await;
-        let out = GrepTool
-            .invoke(
-                json!({"pattern": "gamma", "path": dir.path().to_str().unwrap(), "output_mode": "count", "-i": true}),
-                &ctx(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(out.content, "2");
-    }
-
-    #[tokio::test]
-    async fn grep_case_insensitive() {
-        let dir = setup().await;
-        let out = GrepTool
-            .invoke(
-                json!({"pattern": "gamma", "path": dir.path().to_str().unwrap(), "-i": true}),
-                &ctx(),
-            )
-            .await
-            .unwrap();
-        assert!(out.content.contains("GAMMA"));
-    }
-
-    #[tokio::test]
-    async fn grep_glob_filter() {
-        let dir = setup().await;
-        let out = GrepTool
-            .invoke(
-                json!({"pattern": "gamma", "path": dir.path().to_str().unwrap(), "-i": true, "glob": "*.txt", "output_mode": "files_with_matches"}),
-                &ctx(),
-            )
-            .await
-            .unwrap();
-        assert!(out.content.contains("a.txt"));
-        assert!(!out.content.contains("b.log"));
-    }
-
-    #[tokio::test]
-    async fn grep_with_huge_numbers() {
-        let dir = setup().await;
-        let file = dir.path().join("a.txt").display().to_string();
-        for (option, expected) in [
-            ("-A", "beta\nGAMMA"),
-            ("-B", "alpha\nbeta"),
-            ("-C", "alpha\nbeta\nGAMMA"),
-            ("head_limit", "beta"),
-        ] {
-            let mut args = json!({"pattern": "beta", "path": file, "-n": false});
-            args[option] = json!(u64::MAX);
-            let out = GrepTool.invoke(args, &ctx()).await.unwrap();
-            let found = out.content.replace(&format!("{file}:"), "");
-            assert_eq!(found, expected, "{option}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_single_file_is_named_as_it_was_given() {
-        let dir = setup().await;
-        let file = dir.path().join("a.txt").display().to_string();
-        for (mode, expected) in [
-            ("content", format!("{file}:2:beta")),
-            ("files_with_matches", file.clone()),
-        ] {
-            let out = GrepTool
-                .invoke(
-                    json!({"pattern": "beta", "path": file, "output_mode": mode}),
-                    &ctx(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(out.content, expected);
-        }
-    }
-}
+#[path = "../../tests/unit/tools/grep.rs"]
+mod tests;

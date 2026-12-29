@@ -512,15 +512,16 @@ pub struct WebSearchConfig {
     /// Search endpoint URL (provider-specific).
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Search provider identifier (e.g. "tavily", "brave"). Default: "tavily".
+    /// Search provider identifier. Only "tavily" is supported, which is also
+    /// the default.
     #[serde(default)]
     pub provider: Option<String>,
 }
 
 /// Model Context Protocol (MCP) client configuration. agent-cli connects to the
-/// declared servers at startup (stdio transport), discovers their tools, and
-/// registers each as `mcp__<server>__<tool>`. Omitting the section (no servers)
-/// leaves behaviour unchanged.
+/// declared servers at startup (stdio or HTTP transport), discovers their tools,
+/// and registers each as `mcp__<server>__<tool>`. Omitting the section (no
+/// servers) leaves behaviour unchanged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpConfig {
     /// Declared MCP servers (`[[mcp.servers]]`).

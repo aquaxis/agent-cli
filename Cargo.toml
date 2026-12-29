@@ -11,6 +11,14 @@ repository = "https://github.com/aquaxis/agent-cli"
 name = "agent-cli"
 path = "src/main.rs"
 
+# The smoke test. It asks a real provider, so `cargo test` alone does not start it:
+#   cargo test --test selftest -- [--provider NAME]
+[[test]]
+name = "selftest"
+path = "tests/selftest/main.rs"
+harness = false
+test = false
+
 [dependencies]
 # CLI
 clap = { version = "4", features = ["derive", "env"] }

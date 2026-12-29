@@ -1174,4 +1174,5 @@ pub(super) fn approved_call_line(sub: &str, tool: &str, args: &serde_json::Value
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/app/team.rs"]
 mod tests;
