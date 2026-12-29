@@ -147,6 +147,26 @@ fn unknown_names_are_reported_once_and_the_rest_is_offered() {
     assert!(notices[0].contains("no tools of [mcp] servers"));
 }
 
+/// Only what an `[mcp]` server may still bring waits for the first request; a
+/// name that merely begins alike is wrong at the start already.
+#[test]
+fn with_servers_only_the_names_of_their_tools_wait() {
+    let listed = key(&["mcp", "mcp__gh__issue", "mcpfoo", "mcp_gh_issue", "send_to"]);
+    let server = "[[mcp.servers]]\nname = \"gh\"\ncommand = \"x\"";
+    for (config, waiting) in [(server, 2), ("", 0)] {
+        let cfg: Config =
+            toml::from_str(&format!("[provider]\nkind = \"codex-cli\"\n{config}")).unwrap();
+        let (names, tools) = known_at_start(&listed, &cfg);
+        assert_eq!(names, listed[waiting..]);
+        let (_, notices) = Offer::select(Program::Codex, Some(&names), true, &tools);
+        let wrong: Vec<&String> = names.iter().filter(|n| *n != "send_to").collect();
+        assert_eq!(notices.len(), wrong.len(), "{notices:?}");
+        for (notice, name) in notices.iter().zip(wrong) {
+            assert!(notice.contains(&format!("\"{name}\"")), "{notice}");
+        }
+    }
+}
+
 #[test]
 fn no_tools_at_all_offers_nothing_silently() {
     for list in [None, Some(key(&["all", "send_to"]))] {

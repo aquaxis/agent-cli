@@ -537,7 +537,11 @@ pub(super) fn zone_hide() {
 /// the record on its next tick, and the caret is parked. When the turn ended
 /// while the screen was hidden (`closed`), this is the deferred disarm — the
 /// handoff runs here, now that the screen's own coordinates are writable.
+///
+/// The screen is taken before the zone and kept until the caret is written, so
+/// that the caret does not move within what another writer puts out.
 pub(super) fn zone_show() {
+    let _screen = lock_screen();
     let mut guard = lock_zone();
     match guard.as_mut() {
         Some(z) if z.closed => {

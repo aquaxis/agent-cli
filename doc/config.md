@@ -583,7 +583,7 @@ interactive start this applies to the conversation of each sub-agent.
 |------|----|------|------|
 | `enabled` | bool | `false` | Master switch. When false, no summarization or trimming occurs |
 | `max_context_tokens` | int | `24000` | Approx. budget (estimated tokens ≈ chars/4). Compaction runs when exceeded. In the interactive start it is also the most that is passed along to a sub-agent of the conversation it does not know, **even with `enabled = false`** |
-| `keep_recent_turns` | int | `6` | Most-recent messages always kept verbatim (system/persona prefix is always kept too) |
+| `keep_recent_turns` | int | `6` | Most-recent messages always kept, verbatim unless a huge tool result among them has to be cut (§11; the system/persona prefix is always kept too) |
 
 See §11 for the compaction algorithm.
 
@@ -1061,8 +1061,13 @@ Before each turn, if the estimated context (≈ chars/4) exceeds
 1. **Summarize:** the "old span" (everything after the system/persona prefix
    and before the last `keep_recent_turns` messages) is summarized by the LLM
    into a single summary message that replaces that span.
-2. **Drop:** if still over budget, the oldest old-span messages are dropped
-   one at a time until under budget.
+   If the rest of the history is over budget even without the summary, tool
+   results in the kept messages that take more than half of the budget are cut.
+   If the history is still over budget with the summary, the summary is left out
+   and the old span is lost.
+2. **Drop:** if there is no summary, the oldest old-span messages are dropped
+   one at a time until under budget. If that is not enough, tool results are cut
+   as in step 1.
 
 The system/persona prefix and the most recent `keep_recent_turns` messages are
 never summarized or dropped. A summary an earlier compaction left behind
@@ -1071,7 +1076,8 @@ the old span, so a later compaction folds it into the new summary or drops it,
 and a long session's history stays within the budget. Summarization is best-effort: a failed
 summarization call degrades to drop-only and never fails the turn. A summary that was cut off or
 broke off counts as failed. The REPL
-prints an `[info]` line reporting what was compacted (not in the interactive
+prints an `[info]` line that tells whether the old messages were summarized or
+dropped, and another one if tool results were cut (not in the interactive
 start, where each sub-agent compacts its own conversation). Works with any provider.
 
 > Provider-side note: at the network layer every send is still an independent

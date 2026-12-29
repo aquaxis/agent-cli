@@ -452,11 +452,13 @@ fn notification(request_id: &Value, method: &str, params: &Value) -> Control {
 /// What can be said of `agent_tools` when the backend is built: the names to
 /// check and the tools to check them against. In the interactive start the turns
 /// run in a sub-agent, whose stderr nobody sees, so a wrong name has to be told
-/// by then. The tools of `[mcp]` servers are known only with the first request.
+/// by then. The tools of `[mcp]` servers are known only with the first request;
+/// where there are servers, `mcp` and the names of such tools wait for it.
 pub(crate) fn known_at_start(names: &[String], cfg: &Config) -> (Vec<String>, Vec<ToolSpec>) {
+    let of_a_server = |name: &str| name == MCP || name.starts_with(MCP_PREFIX);
     let names = names
         .iter()
-        .filter(|n| cfg.mcp.servers.is_empty() || !n.starts_with(MCP))
+        .filter(|n| cfg.mcp.servers.is_empty() || !of_a_server(n))
         .cloned()
         .collect();
     let start = &cfg.start;

@@ -119,3 +119,38 @@ async fn a_single_file_is_named_as_it_was_given() {
         assert_eq!(out.content, expected);
     }
 }
+
+/// The refusal is there at once: the first read of a file would have to be
+/// waited for.
+#[tokio::test]
+async fn an_unknown_output_mode_is_refused_before_the_search() {
+    use futures::FutureExt;
+    let dir = setup().await;
+    let out = GrepTool
+        .invoke(
+            json!({"pattern": "beta", "path": dir.path().to_str().unwrap(), "output_mode": "lines"}),
+            &ctx(),
+        )
+        .now_or_never()
+        .expect("no file is read")
+        .unwrap();
+    assert!(!out.ok);
+    assert_eq!(out.content, "invalid output_mode: lines");
+}
+
+/// The model is told what the limit counts, and it counts only that.
+#[tokio::test]
+async fn head_limit_is_for_the_lines_of_content_mode() {
+    let schema = GrepTool.schema();
+    assert_eq!(
+        schema["properties"]["head_limit"]["description"],
+        "Limit number of result lines (`content` mode only)"
+    );
+    let dir = setup().await;
+    for (mode, expected) in [("content", 1), ("files_with_matches", 2)] {
+        let args = json!({"pattern": "a", "path": dir.path().to_str().unwrap(),
+            "output_mode": mode, "head_limit": 1});
+        let out = GrepTool.invoke(args, &ctx()).await.unwrap();
+        assert_eq!(out.content.lines().count(), expected, "{mode}");
+    }
+}

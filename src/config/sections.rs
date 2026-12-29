@@ -792,8 +792,9 @@ pub struct HistoryConfig {
     /// estimated history exceeds this, compaction runs.
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
-    /// Number of most-recent turns always kept verbatim (never summarized or
-    /// dropped). Leading system/persona messages are always kept too.
+    /// Number of most-recent messages always kept (never summarized or dropped),
+    /// verbatim unless a huge tool result among them has to be cut. Leading
+    /// system/persona messages are always kept too.
     #[serde(default = "default_keep_recent_turns")]
     pub keep_recent_turns: usize,
 }

@@ -43,7 +43,25 @@ fn default_true() -> bool {
     true
 }
 
+/// What the result consists of.
+#[derive(Clone, Copy, PartialEq)]
+enum OutputMode {
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
 impl GrepArgs {
+    /// The output mode, or the error for the model.
+    fn mode(&self) -> std::result::Result<OutputMode, String> {
+        match self.output_mode.as_str() {
+            "content" => Ok(OutputMode::Content),
+            "files_with_matches" => Ok(OutputMode::FilesWithMatches),
+            "count" => Ok(OutputMode::Count),
+            other => Err(format!("invalid output_mode: {other}")),
+        }
+    }
+
     /// The expression to search for, or the error for the model.
     fn line_pattern(&self) -> std::result::Result<Regex, String> {
         RegexBuilder::new(&self.pattern)
@@ -97,7 +115,14 @@ struct Found {
 
 impl Found {
     /// Search the content of one file, which the output names `display`.
-    fn search_file(&mut self, content: &str, display: String, re: &Regex, args: &GrepArgs) {
+    fn search_file(
+        &mut self,
+        content: &str,
+        display: String,
+        re: &Regex,
+        mode: OutputMode,
+        args: &GrepArgs,
+    ) {
         let (before, after) = args.context_lines();
         let all_lines: Vec<&str> = content.lines().collect();
         let mut file_matched = false;
@@ -107,7 +132,7 @@ impl Found {
             }
             self.count += 1;
             file_matched = true;
-            if args.output_mode == "content" {
+            if mode == OutputMode::Content {
                 let lo = i.saturating_sub(before);
                 let hi = (i + 1).saturating_add(after).min(all_lines.len());
                 for (j, ctx_line) in all_lines[lo..hi].iter().enumerate() {
@@ -126,23 +151,22 @@ impl Found {
     }
 
     /// The result in the output mode that was asked for.
-    fn into_output(self, args: &GrepArgs) -> ToolOutput {
-        let body = match args.output_mode.as_str() {
-            "count" => self.count.to_string(),
-            "files_with_matches" => {
+    fn into_output(self, mode: OutputMode, head_limit: Option<u64>) -> ToolOutput {
+        let body = match mode {
+            OutputMode::Count => self.count.to_string(),
+            OutputMode::FilesWithMatches => {
                 let mut v = self.files;
                 v.sort();
                 v.dedup();
                 v.join("\n")
             }
-            "content" => {
+            OutputMode::Content => {
                 let mut v = self.lines;
-                if let Some(limit) = args.head_limit {
+                if let Some(limit) = head_limit {
                     v.truncate(limit as usize);
                 }
                 v.join("\n")
             }
-            other => return ToolOutput::err(format!("invalid output_mode: {other}")),
         };
         ToolOutput::ok(body)
     }
@@ -171,7 +195,7 @@ impl Tool for GrepTool {
                 "-A": {"type": "integer", "description": "Lines of context after a match"},
                 "-B": {"type": "integer", "description": "Lines of context before a match"},
                 "-C": {"type": "integer", "description": "Lines of context around a match"},
-                "head_limit": {"type": "integer", "description": "Limit number of result entries"}
+                "head_limit": {"type": "integer", "description": "Limit number of result lines (`content` mode only)"}
             },
             "required": ["pattern"]
         })
@@ -185,6 +209,10 @@ impl Tool for GrepTool {
         };
         let name_filter = match parsed.name_filter() {
             Ok(filter) => filter,
+            Err(why) => return Ok(ToolOutput::err(why)),
+        };
+        let mode = match parsed.mode() {
+            Ok(mode) => mode,
             Err(why) => return Ok(ToolOutput::err(why)),
         };
 
@@ -218,9 +246,9 @@ impl Tool for GrepTool {
                     .to_string_lossy()
                     .to_string(),
             };
-            found.search_file(&content, display, &re, &parsed);
+            found.search_file(&content, display, &re, mode, &parsed);
         }
-        Ok(found.into_output(&parsed))
+        Ok(found.into_output(mode, parsed.head_limit))
     }
 }
 

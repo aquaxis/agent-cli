@@ -153,9 +153,10 @@ pub fn render_transcript(messages: &[Message]) -> String {
 }
 
 /// Truncate **oversized `ToolResult` contents inside the kept window** — the
-/// compact path's last resort. Summarization and the drop loop can only
-/// touch the old span; the kept tail (the most recent turns) is preserved
-/// verbatim by the contract, so one enormous tool result sitting in it —
+/// compact path's step for a kept tail that is too long by itself.
+/// Summarization and the drop loop can only touch the old span; the kept tail
+/// (the most recent turns) is preserved verbatim by the contract, so one
+/// enormous tool result sitting in it —
 /// pages of a beat log, a build dump — was previously unremovable and drove
 /// the real request past the provider's context window ("prompt too long").
 ///

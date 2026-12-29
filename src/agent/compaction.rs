@@ -9,13 +9,15 @@ use crate::ai::{Message, ProviderEvent};
 impl Agent {
     /// Hybrid history-window management (opt-in `[history]`). When the
     /// estimated context exceeds `max_context_tokens`, summarize the old span
-    /// via the LLM into one system message; if still over budget, drop the
-    /// oldest old-span messages. Best-effort: any summarization failure
-    /// degrades to drop-only and never fails the turn. A summary that was cut
-    /// off counts as failed: it would replace the whole span, also the part it
-    /// did not get to, while dropping takes only the oldest messages. The leading
-    /// system/persona prefix and the most recent `keep_recent_turns` are
-    /// always preserved verbatim.
+    /// via the LLM into one system message. Best-effort: any summarization
+    /// failure degrades to dropping the oldest old-span messages and never
+    /// fails the turn. A summary that was cut off counts as failed: it would
+    /// replace the whole span, also the part it did not get to, while dropping
+    /// takes only the oldest messages. What happens when the history is still
+    /// over budget with the summary: see [`Self::replace_with_summary`]. The
+    /// leading system/persona prefix is always preserved verbatim, and so are
+    /// the most recent `keep_recent_turns` unless they are over the budget
+    /// without the old span; see [`Self::truncate_kept_tail`].
     ///
     /// A cancellation does not wait for the summary; the history
     /// is then left as it was.
@@ -37,24 +39,55 @@ impl Agent {
             return;
         };
 
-        if !summary.is_empty() {
-            let replacement = Message::System {
-                content: format!(
-                    "{}{n_old} earlier message(s)]\n{summary}",
-                    crate::history::SUMMARY_LEAD
-                ),
-            };
-            self.history
-                .splice(span.clone(), std::iter::once(replacement));
+        let (summarized, dropped, truncated) = if summary.is_empty() {
+            let dropped = self.drop_oldest(max, keep);
+            (0, dropped, self.truncate_kept_tail(max, keep))
+        } else {
+            let (used, truncated) = self.replace_with_summary(span, &summary, max, keep);
+            let (summarized, dropped) = if used { (n_old, 0) } else { (0, n_old) };
+            (summarized, dropped, truncated)
+        };
+        let notices = [
+            (summarized > 0).then(|| format!("{summarized} message(s) summarized")),
+            (dropped > 0).then(|| format!("{dropped} oldest message(s) dropped")),
+            truncated.then(|| "oversized tool result(s) in the kept window truncated".to_string()),
+        ];
+        for what in notices.into_iter().flatten() {
             let _ = event_tx
                 .send(AgentEvent::Info {
-                    message: format!("history compacted: {n_old} message(s) summarized"),
+                    message: format!("history compacted: {what}"),
                 })
                 .await;
         }
+    }
 
-        self.drop_oldest(max, keep, event_tx).await;
-        self.truncate_kept_tail(max, keep, event_tx).await;
+    /// Put `summary` in the place of the old messages in `span`. If the rest of
+    /// the history is over `max` by itself, its oversized tool results are cut
+    /// first; only if the history is too long even then is the summary left
+    /// out, and the old messages are lost. Returns whether the summary is used
+    /// and whether tool results were cut.
+    fn replace_with_summary(
+        &mut self,
+        span: std::ops::Range<usize>,
+        summary: &str,
+        max: usize,
+        keep: usize,
+    ) -> (bool, bool) {
+        let (at, n_old) = (span.start, span.len());
+        self.history.drain(span);
+        let truncated = self.truncate_kept_tail(max, keep);
+        let replacement = Message::System {
+            content: format!(
+                "{}{n_old} earlier message(s)]\n{summary}",
+                crate::history::SUMMARY_LEAD
+            ),
+        };
+        self.history.insert(at, replacement);
+        let fits = crate::history::estimate_tokens(&self.history) <= max;
+        if !fits {
+            self.history.remove(at);
+        }
+        (fits, truncated)
     }
 
     /// The summary of `transcript`, empty when there is none to use; `None`
@@ -77,45 +110,38 @@ impl Agent {
             _ = self.cancel.cancelled(), if interruptible => return None,
             summary = self.request_summary(&summ_msgs) => summary,
         };
+        let summary = summary.unwrap_or_else(|why| {
+            tracing::warn!("the summary of the history is not used: {why}");
+            String::new()
+        });
         Some(summary.trim().to_string())
     }
 
-    /// Send the request for the summary and collect its text. An answer that
-    /// failed or was cut off gives an empty text.
-    async fn request_summary(&self, summ_msgs: &[Message]) -> String {
+    /// Send the request for the summary and collect its text. A request that
+    /// was refused and an answer that failed or was cut off give the reason.
+    pub(super) async fn request_summary(&self, summ_msgs: &[Message]) -> Result<String, String> {
+        let mut stream = self
+            .provider
+            .complete_stream(summ_msgs, &[])
+            .await
+            .map_err(|e| e.to_string())?;
         let mut summary = String::new();
-        let mut failure = None;
-        let mut complete = false;
-        if let Ok(mut stream) = self.provider.complete_stream(summ_msgs, &[]).await {
-            while let Some(ev) = stream.next().await {
-                match ev {
-                    ProviderEvent::Text { delta } => summary.push_str(&delta),
-                    ProviderEvent::CutOff { message } => failure = Some(message),
-                    ProviderEvent::Error { message } => {
-                        failure = Some(message);
-                        break;
-                    }
-                    ProviderEvent::Done => {
-                        complete = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !complete {
-                failure.get_or_insert("the stream ended early".to_string());
+        let mut cut_off = None;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                ProviderEvent::Text { delta } => summary.push_str(&delta),
+                ProviderEvent::CutOff { message } => cut_off = Some(message),
+                ProviderEvent::Error { message } => return Err(message),
+                ProviderEvent::Done => return cut_off.map_or(Ok(summary), Err),
+                _ => {}
             }
         }
-        if let Some(why) = failure {
-            tracing::warn!("the summary of the history is not used: {why}");
-            summary.clear();
-        }
-        summary
+        Err(cut_off.unwrap_or_else(|| "the stream ended early".to_string()))
     }
 
     /// While the history is over `max`, drop the oldest eligible messages one
-    /// at a time.
-    async fn drop_oldest(&mut self, max: usize, keep: usize, event_tx: &mpsc::Sender<AgentEvent>) {
+    /// at a time. Returns how many.
+    fn drop_oldest(&mut self, max: usize, keep: usize) -> usize {
         let mut dropped = 0usize;
         while crate::history::estimate_tokens(&self.history) > max {
             match crate::history::old_span(&self.history, keep) {
@@ -126,48 +152,31 @@ impl Agent {
                 _ => break,
             }
         }
-        if dropped > 0 {
-            let _ = event_tx
-                .send(AgentEvent::Info {
-                    message: format!("history compacted: {dropped} oldest message(s) dropped"),
-                })
-                .await;
-        }
+        dropped
     }
 
-    /// Last resort: the kept tail itself over the budget — a single huge
+    /// The kept tail itself over the budget, with the old span gone — a single huge
     /// ToolResult (a full debug log one tool call returned) can exceed the
     /// provider's whole context window on its own, and neither the
     /// summarize nor the drop may touch the tail (the
     /// keep_recent_turns contract). Truncate that one message's content to
     /// fit the remainder of the budget: the turn then fits, the tool result
     /// is still present (its head), and nothing else moves. Applies only
-    /// when `[history] enabled` — this whole pass is opt-in.
-    async fn truncate_kept_tail(
-        &mut self,
-        max: usize,
-        keep: usize,
-        event_tx: &mpsc::Sender<AgentEvent>,
-    ) {
-        if crate::history::estimate_tokens(&self.history) > max {
-            // A single result may consume at most half of the configured
-            // token budget: half of the tokens, in weighted characters
-            // (tokens ≈ weighted chars / 4 — the same rule the counting
-            // walks). `saturating_mul` keeps an extreme `max_context_tokens`
-            // from wrapping. A result over the cutoff is cut, a result at
-            // or under it is left alone.
-            let budget_chars = max.saturating_mul(4) / 2;
-            let before = crate::history::estimate_tokens(&self.history);
-            crate::history::truncate_tail_tool_results(&mut self.history, keep, budget_chars);
-            if crate::history::estimate_tokens(&self.history) < before {
-                let _ = event_tx
-                    .send(AgentEvent::Info {
-                        message:
-                            "history compacted: oversized tool result(s) in the kept window truncated"
-                                .to_string(),
-                    })
-                    .await;
-            }
+    /// when `[history] enabled` — this whole pass is opt-in. Returns whether
+    /// anything was cut.
+    fn truncate_kept_tail(&mut self, max: usize, keep: usize) -> bool {
+        let before = crate::history::estimate_tokens(&self.history);
+        if before <= max {
+            return false;
         }
+        // A single result may consume at most half of the configured
+        // token budget: half of the tokens, in weighted characters
+        // (tokens ≈ weighted chars / 4 — the same rule the counting
+        // walks). `saturating_mul` keeps an extreme `max_context_tokens`
+        // from wrapping. A result over the cutoff is cut, a result at
+        // or under it is left alone.
+        let budget_chars = max.saturating_mul(4) / 2;
+        crate::history::truncate_tail_tool_results(&mut self.history, keep, budget_chars);
+        crate::history::estimate_tokens(&self.history) < before
     }
 }

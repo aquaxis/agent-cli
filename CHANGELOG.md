@@ -2,6 +2,18 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Leaving the scrolled view no longer moves the caret within another writer's output.** The return to the live screen wrote the caret's position without the lock of the screen. It now takes that lock first and keeps it until the position is written.
+- **With `[history] enabled = true`, a huge tool result among the kept messages no longer costs the summary just made.** The summary was dropped first and the tool result cut afterwards; now the tool result is cut first, and the summary is left out only if the history is still over `max_context_tokens`. One `[info]` line tells what became of the old messages, summarized or dropped with their real number; before, both could appear for the same messages.
+- **The log names the reason when the request for the summary of the history is refused.** Only failures within the answer were logged.
+- **`grep` refuses an unknown `output_mode` before it searches.** It read every file first and gave the error then. The description of `head_limit` the model gets now says what the option does: it limits the result lines, in `content` mode only.
+- **With `[mcp]` servers configured, a wrong name in `agent_tools` that merely begins with `mcp` is reported at startup.** Only `mcp` and names that begin with `mcp__` wait for the first request, because the tools of the servers are known only then.
+
+Docs updated: doc/config.md, doc/architecture.md, doc/troubleshooting.md.
+
 ## [0.84.0]
 
 ### Changed

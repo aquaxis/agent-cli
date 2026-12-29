@@ -1243,6 +1243,124 @@ async fn an_incomplete_summary_is_not_used() {
     }
 }
 
+/// One compaction with a budget of 1000 tokens and the answer `summary`: ten old
+/// messages, then the six of the `tail`. Returns what is kept after the persona
+/// and the notices.
+async fn compacted(summary: &str, tail: &[Message]) -> (Vec<Message>, Vec<String>) {
+    assert_eq!(tail.len(), 6);
+    let mut history = vec![Message::System {
+        content: "persona".into(),
+    }];
+    history.extend((0..10).map(|i| Message::User {
+        content: format!("old {i} {}", "x".repeat(500)),
+    }));
+    history.extend_from_slice(tail);
+    let mut agent = build_test_agent(vec![vec![text(summary), ProviderEvent::Done]], history);
+    agent.config.history.enabled = true;
+    agent.config.history.max_context_tokens = 1000;
+    agent.config.history.keep_recent_turns = 6;
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    agent.maybe_compact_history(&ev_tx).await;
+    drop(ev_tx);
+    let mut shown = Vec::new();
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            AgentEvent::Info { message } => shown.push(message),
+            other => panic!("{other:?}"),
+        }
+    }
+    let persona = agent.history.remove(0);
+    assert!(matches!(persona, Message::System { content } if content == "persona"));
+    (agent.history, shown)
+}
+
+/// Six messages, one of them a tool result of `len` characters.
+fn tail_with_result(len: usize) -> Vec<Message> {
+    let user = |i: usize| Message::User {
+        content: format!("new {i}"),
+    };
+    let mut tail: Vec<Message> = (0..4).map(user).collect();
+    tail.push(Message::Assistant {
+        content: String::new(),
+        tool_calls: vec![crate::ai::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        }],
+        reasoning_content: None,
+    });
+    tail.push(Message::ToolResult {
+        tool_use_id: "c1".into(),
+        content: "r".repeat(len),
+        is_error: false,
+    });
+    tail
+}
+
+/// The huge tool result has to be cut in any case. That makes room for the
+/// summary, which was asked for and paid for.
+#[tokio::test]
+async fn a_huge_tool_result_does_not_cost_the_fresh_summary() {
+    let (left, shown) = compacted("the summary", &tail_with_result(50_000)).await;
+    assert_eq!(
+        shown,
+        [
+            "history compacted: 10 message(s) summarized",
+            "history compacted: oversized tool result(s) in the kept window truncated",
+        ]
+    );
+    assert_eq!(left.len(), 7);
+    assert!(matches!(&left[0], Message::System { content }
+        if content == "[Summary of 10 earlier message(s)]\nthe summary"));
+    assert!(texts(&left).contains("by history compaction]"));
+    assert!(crate::history::estimate_tokens(&left) <= 1000);
+}
+
+/// What fits by itself stays as it is: here the summary is what is too long.
+/// Its loss is told as that of the messages it stood for, and as nothing else.
+#[tokio::test]
+async fn a_summary_that_does_not_fit_is_told_as_the_loss_of_the_old_messages() {
+    let dropped = ["history compacted: 10 oldest message(s) dropped"];
+    // More than half of the budget, from where on a result would be cut.
+    let tail = tail_with_result(3000);
+    let (left, shown) = compacted(&"s".repeat(2000), &tail).await;
+    assert_eq!(shown, dropped);
+    assert_eq!(texts(&left), texts(&tail));
+
+    // Nothing to cut in a tail that is too long by itself.
+    let tail: Vec<Message> = (0..6)
+        .map(|i| Message::User {
+            content: format!("new {i} {}", "y".repeat(1000)),
+        })
+        .collect();
+    let (left, shown) = compacted("the summary", &tail).await;
+    assert_eq!(shown, dropped);
+    assert_eq!(texts(&left), texts(&tail));
+}
+
+/// Whatever goes wrong with the request has a reason, which is logged; also
+/// when there is no answer at all.
+#[tokio::test]
+async fn a_summary_that_fails_gives_the_reason() {
+    let error = ProviderEvent::Error {
+        message: "overloaded".into(),
+    };
+    for (step, expected) in [
+        (Step::Refused("401"), Err("401")),
+        (Step::Answer(vec![text("half"), error]), Err("overloaded")),
+        (
+            Step::Answer(vec![text("half")]),
+            Err("the stream ended early"),
+        ),
+        (say("whole"), Ok("whole")),
+    ] {
+        let mut agent = build_test_agent(Vec::new(), Vec::new());
+        agent.provider = Box::new(StepProvider::new(vec![step]));
+        let summary = agent.request_summary(&[]).await;
+        assert_eq!(summary, expected.map(String::from).map_err(String::from));
+    }
+}
+
 /// The quiet exit: a flagged agent whose input channel goes quiet after
 /// the last processed turn ends its loop by itself — the task finishes
 /// with `Ok(())`, which is what a headless owner's wait (or the serve
