@@ -139,6 +139,9 @@ fn zone_push_row(seq: &mut String, row: u16, line: &str) {
     seq.push_str(line);
 }
 
+/// Lock the zone. The screen comes first: a thread that writes takes
+/// `lock_screen` before this lock, and none asks for the screen while it holds
+/// this one. The other way round two writers wait for each other for good.
 pub(super) fn lock_zone() -> std::sync::MutexGuard<'static, Option<TurnZone>> {
     TURN_ZONE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -223,7 +226,11 @@ pub(super) fn zone_arm(state: &Arc<ReplState>) {
 /// record so the log ends above the fresh prompt row. The outcome line the
 /// indicator's `finish` recorded at the terminal event stands as the record's
 /// newest line; the shipped render below draws the prompt underneath.
+///
+/// The screen is taken before the zone, and both are kept until the pass is
+/// written: no other writer finds the zone gone before its rows are.
 pub(super) fn zone_disarm() {
+    let _screen = lock_screen();
     let mut guard = lock_zone();
     // Hidden (the overlay's alternate screen): the turn ended while the other
     // screen owned the terminal — erasing its own coordinates now would hit
@@ -241,7 +248,6 @@ pub(super) fn zone_disarm() {
         return;
     };
     let seq = zone_disarm_frame(z.width.max(1) as usize, z.height, z.painted_top);
-    let _screen = lock_screen();
     let out = std::io::stdout();
     let mut out = out.lock();
     let _ = out.write_all(seq.as_bytes());
@@ -645,3 +651,7 @@ pub(super) fn prompt_block_rows(text: &str, caret: usize, sug_rows: u16, width: 
     let (end_row, cursor_row, _) = layout_cursor(text, caret, width);
     sug_rows + end_row.max(cursor_row) as u16 + 1
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/app/zone.rs"]
+mod tests;

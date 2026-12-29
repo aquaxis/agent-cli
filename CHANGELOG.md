@@ -6,7 +6,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) fo
 
 ### Changed
 
-- **The source is reorganised without changing behaviour: test code is separated from the program.** The unit tests and their helpers moved out of `src/` into `tests/unit/`, a tree that mirrors `src/`; a source file keeps only the line that names its test module. Long functions are divided into named steps. Apart from the entry below, commands, configuration keys, defaults and output stay the same. In `example/config.example.toml` the comments of `[ui] logo_theme` and `logo_animation` have the form of the others, and the note on `temperature` says for which Claude models it is not sent. The usage text of `scripts/manual_acceptance.sh` names the option the script accepts, `--work-dir`.
+- **The source is reorganised without changing behaviour: test code is separated from the program.** The unit tests and their helpers moved out of `src/` into `tests/unit/`, a tree that mirrors `src/`; a source file keeps only the line that names its test module. Long functions are divided into named steps. Apart from the two entries below, commands, configuration keys, defaults and output stay the same. In `example/config.example.toml` the comments of `[ui] logo_theme` and `logo_animation` have the form of the others, and the note on `temperature` says for which Claude models it is not sent. The usage text of `scripts/manual_acceptance.sh` names the option the script accepts, `--work-dir`.
+
+### Fixed
+
+- **An interactive session can no longer freeze at the end of a turn because two locks were taken in opposite orders.** The hand-over of the screen at the end of a turn took the lock of the pinned prompt's zone and then that of the screen, while the writers take them the other way round; when both met, each waited for the other for good. Both now take the screen first.
 
 ### Removed
 

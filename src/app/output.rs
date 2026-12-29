@@ -27,6 +27,10 @@ thread_local! {
 
 /// Take the screen for the rest of this scope: one whole frame, one printed
 /// line, one repaint. Nested takes in the same thread do not block.
+///
+/// The order of the locks: the indicator, the screen, the zone (`lock_zone`),
+/// then the transcript and the standard streams. Never ask for the screen while
+/// holding the zone.
 pub(super) fn lock_screen() -> ScreenGuard {
     let depth = SCREEN_HELD.with(|cell| {
         let mut state = cell.borrow_mut();
